@@ -1,0 +1,56 @@
+# Release-Pipeline für MindGrid
+#
+# Auslösen: Tag im Format v* pushen, z.B.
+#   git tag v1.0.1 && git push origin v1.0.1
+#
+# Der Workflow baut App und Installer im Release-Modus, führt die Tests aus
+# und erstellt eine GitHub Release mit mindgrid-setup.exe und mindgrid.exe.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust-Toolchain installieren
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo-Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Tests ausführen
+        run: cargo test --locked
+
+      - name: App bauen (mindgrid.exe)
+        run: cargo build --release --locked
+
+      - name: Installer bauen (mindgrid-setup.exe, bettet die App-EXE ein)
+        run: cargo build --release --locked
+        working-directory: installer
+
+      - name: Artefakte sammeln
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/mindgrid.exe dist/
+          Copy-Item installer/target/release/mindgrid-setup.exe dist/
+          Get-ChildItem dist
+
+      - name: GitHub Release erstellen
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mindgrid.exe
+            dist/mindgrid-setup.exe
+          generate_release_notes: true
