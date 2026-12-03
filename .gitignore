@@ -1,0 +1,9 @@
+# Build-Artefakte
+/target
+/installer/target
+/dist
+*.exe
+
+# IDE / Editor
+.vs/
+.vscode/

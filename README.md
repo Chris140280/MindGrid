@@ -1,0 +1,52 @@
+# MindGrid
+
+Modernes **Open-Source-Notizprogramm (MIT)** für **Windows 11 (x64 / AMD64)**, entwickelt in Rust (`eframe` / `egui` + `rusqlite`).
+
+**Ersteller:** CHFDev (Christian Franke)
+
+## Funktionen
+
+- **Zwei-Fenster-Layout**:
+  - **Links**: Hierarchische Datumsübersicht (**Jahr → Monat → Tag** mit Eintragszähler, umschaltbar zwischen *neueste zuerst* und *älteste zuerst*), Volltextsuche, Symbol-Filter, frei wählbare Treffer-Sortierung (Datum, Inhalt, Symbol, Autor) und direkter Datumssprung. Suchtreffer können per Rechtsklick gelöscht werden.
+  - **Rechts**: Tagesnotizen mit Uhrzeit (`HH:MM`), Markdown-Vorschau, Inline-Bearbeitung, Kopierfunktion und Schnell-Editor (`Strg+Enter` zum Speichern).
+- **Notizen nachträglich bearbeiten**: Jede gespeicherte Notiz bleibt jederzeit editierbar — über den *Bearbeiten*-Button an der Notiz, per Rechtsklick (*Bearbeiten*) oder per Doppelklick auf die Notizkarte (öffnet den frei vergrößerbaren Editor). Beim Bearbeiten lassen sich Datum, Uhrzeit, Symbol, Sprache und Inhalt ändern; ein geändertes Datum verschiebt die Notiz auf den anderen Tag (die Ansicht springt mit).
+- **Kalender**: Umschaltbare Monatskalender-Ansicht (Button *Kalender* in der Kopfzeile; Einstellung wird gespeichert). Das Grid (Woche ab Montag) zeigt pro Tag farbige Termin-Balken mit Uhrzeit und Titel sowie eine Notizanzahl; Heute und der gewählte Tag sind hervorgehoben. Monatsnavigation mit Pfeilen und *Heute*-Sprung. Das rechte Tagespanel listet alle Termine und Notizen des gewählten Tags mit Markdown-Vorschau und Bearbeiten/Löschen direkt vor Ort.
+- **Termine**: Eigene Terminverwaltung in der SQLite-Datenbank (Tabelle `appointments`) mit Titel, Datum, Start- und optionaler Endzeit sowie Markdown-Notizen zum Termin. Termine werden im Termin-Editor-Fenster angelegt und bearbeitet; Endzeiten müssen nach den Startzeiten liegen.
+- **Frei vergrößerbare Editor-Fenster**: Notizen (neu und bestehend, inkl. Code-Editor mit Syntax-Hervorhebung) und Termine lassen sich in eigenen Fenstern bearbeiten, die sich an den Rändern frei in der Größe ziehen lassen; der Notiz-Editor hat zusätzlich einen *Maximieren*-Knopf für Vollbildbreite. Der große Editor bearbeitet denselben Text wie der Inline-Editor, `Strg+Enter` speichert auch dort.
+- **Auto-Speichern beim Beenden**: Beim Schließen der App werden offene Eingaben automatisch in die Datenbank geschrieben — eine angefangene neue Notiz (inkl. angehängter Dateien), eine laufende Notiz-Bearbeitung und ein offener Termin-Entwurf gehen so nicht verloren. Nicht auswertbare Felder (z. B. ungültige Uhrzeit) werden mit sinnvollen Fallbacks gesichert bzw. übersprungen.
+- **Zwischenablage**: Notiz-Inhalte kopieren (Schaltfläche, Rechtsklick-Menü oder `Strg+C` in Textfeldern) und per Schaltfläche oder `Strg+V` einfügen — ein Bild in der Zwischenablage wird automatisch als Anhang übernommen.
+- **Anhänge**: Bilder (PNG, JPG, GIF, WebP, BMP), PDFs und andere Dokumente pro Notiz ablegen (Symbolleisten-Button oder Rechtsklick-Menü). Bilder erscheinen als Vorschau, Dokumente als Karteikarte; Öffnen mit dem jeweils verknüpften Windows-Programm. Anhänge werden als BLOB in der SQLite-Datenbank gespeichert und mit der Notiz (inkl. Tageslöschung) automatisch mitgelöscht.
+- **Code-Editor**: Pro Notiz eine von 16 Sprachen wählbar (Rust, Python, JavaScript, TypeScript, Java, C, C++, C#, Go, SQL, Bash/Shell, HTML, XML, CSS, JSON, YAML). Der Editor bietet monospaced Eingabe mit live gesetzter Syntax-Hervorhebung (Schlüsselwörter, Typen, Strings, Zahlen, Kommentare, HTML-Tags, JSON-/YAML-Schlüssel) und horizontalem Scrollen statt Zeilenumbruch; die Notiz-Karte zeigt den Code als farbige Vorschau mit Zeilennummern. Sprachauswahl über ComboBox (`Text (Markdown)` = normales Textverhalten); die Sprache wird in der Datenbank (`notes.code_language`) gespeichert und beim Markdown-Export/Import als leeres Feld behandelt.
+- **Theming**: 8 integrierte Themes (*Dunkel (Slate)*, *Hell (Modern)*, *Nord*, *Sepia*, *Tokyo Night*, *Catppuccin Mocha*, *Dracula*, *Solarized Light*) sowie 5 wählbare Akzentfarben (*Indigo*, *Smaragd*, *Bernstein*, *Rose*, *Himmelblau*).
+- **Wissensdatenbank (Wiki)**: Umschaltbare Artikel-Ansicht (Button *Wissen* in der Kopfzeile; Einstellung wird gespeichert). Artikel bestehen aus Titel (eindeutig, wie in Wikipedia), optionaler Kategorie und Markdown-Inhalt. `[[Doppelklammern]]` im Text verlinken andere Artikel — klickbare Links direkt im Fließtext; fehlende Artikel lassen sich beim Klick sofort anlegen. Unter jedem Artikel stehen **Verweise** (ausgehende Links) und **Backlinks** („Wird verlinkt von"). Artikel werden in der SQLite-Tabelle `articles` gespeichert, sind durchsuchbar (Titel, Kategorie, Inhalt) und mehrclientsicher (optimistische Sperre wie bei Notizen).
+- **Symbole für Notizen**: 12 vordefinierte Symbole (`📝`, `💡`, `✅`, `⚠️`, `🔥`, `📌`, `📅`, `💬`, `🐛`, `🔍`, `⭐`, `🎯`) zum Kategorisieren und Filtern.
+- **Markdown (`.md`) Import & Export**:
+  - Export des ausgewählten Tages oder aller Notizen als strukturierte `.md`-Datei (`# JJJJ-MM-TT`, `## HH:MM Symbol`).
+  - Import beliebiger `.md`-Dateien (inkl. automatischer Erkennung von Datums- und Zeitüberschriften).
+  - Beim ZIP-Import wird die Ordner- und Datumsstruktur des Archivs ausgelesen (`2024/03/15-Notizen.md`, `2024-03/15/foo.md`, `Journal/2024-03-15/tagebuch.md`, auch mit Monatsnamen wie `2024/März`), sodass importierte Notizen nach Jahr, Monat und Tag chronologisch einsortiert werden. Rangfolge: Datum im Dateinamen → Ordnerstruktur → Datumsüberschrift im Inhalt → ausgewählter Tag.
+- **SiYuan-Import (`.sy.zip`)**: Über den Datenbank-Button in der Symbolleiste lassen sich SiYuan-Exports („Exportieren → .sy.zip") importieren. Jedes Dokument (`.sy`-Datei) wird zu einer MindGrid-Notiz: Der SiYuan-Block-DOM wird in Markdown umgewandelt (Überschriften, Listen/Aufgaben, Zitate, Codeblöcke mit Sprache, Tabellen, Formeln, Fett/Kursiv/Code/Links/Tags), der Dokumenttitel wird als erste Überschrift übernommen, das Erstellungsdatum des Dokuments bestimmt Notiz-Datum und -Uhrzeit; fehlen die Metadaten, wird Datum und Uhrzeit aus der Ordnerstruktur des Exports gelesen (Dokument-ID-Präfix `20240315103000-abc` bzw. Tagesnotiz-Ordner `2024-03-15`). Bilder aus dem `assets/`-Ordner des Exports werden automatisch als Anhänge an die jeweilige Notiz gehängt.
+- **Netzlaufwerk- & Multi-Client-Unterstützung**:
+  - Speicherung in einer Open-Source-SQLite-Datenbank (Public Domain), direkt in die `.exe` kompiliert.
+  - Konfiguriert für gemeinsamen Zugriff mehrerer Clients auf Netzlaufwerken (SMB / UNC-Pfade wie `Z:\MindGrid\mindgrid.db` oder `\\SERVER\Share\mindgrid.db`) mit `PRAGMA journal_mode = DELETE`, `PRAGMA synchronous = FULL` und `PRAGMA busy_timeout = 5000`.
+  - Automatische Erkennung externer Änderungen (`PRAGMA data_version`) im konfigurierbaren Intervall.
+
+## Kompilieren (Windows 11 x64)
+
+```powershell
+cargo test
+cargo build --release
+```
+
+Die fertige native x64-Datei liegt anschließend unter:
+`target\release\mindgrid.exe`
+
+## Setup-Installer bauen
+
+```powershell
+cargo build --release
+cd installer
+cargo build --release
+```
+
+Die fertige Setupdatei liegt anschließend unter:
+`installer\target\release\mindgrid-setup.exe`

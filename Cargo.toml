@@ -1,0 +1,25 @@
+[package]
+name = "mindgrid"
+version = "1.0.1"
+edition = "2021"
+authors = ["CHFDev (Christian Franke)"]
+description = "MindGrid – Modernes Open-Source-Notizprogramm für Windows 11 (x64) mit täglichen Notizen, Datums-Hierarchie, Theming, Symbolen, Markdown-Import/Export und Netzlaufwerk-SQLite-Datenbank."
+license = "MIT"
+
+[dependencies]
+eframe = "0.31"
+rusqlite = { version = "0.32", features = ["bundled", "functions"] }
+chrono = { version = "0.4", features = ["serde"] }
+rfd = "0.15"
+open = "5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+directories = "6.0"
+arboard = "3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+zip = { version = ">=9.8.2, <10", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
