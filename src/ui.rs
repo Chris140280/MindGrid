@@ -1,0 +1,5741 @@
+use chrono::{Datelike, Local, NaiveDate, NaiveTime};
+use eframe::egui::{
+    self, pos2, Align, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense,
+    Stroke, Vec2,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::code_editor::{self, CodeColors};
+use crate::config::{AppConfig, OverviewSort, SearchSort};
+use crate::db::NoteDb;
+use crate::icons::{paint_symbol_icon, paint_ui_icon, UiIcon};
+use crate::markdown::{
+    export_all_to_markdown, export_day_to_markdown, export_notes_to_zip_bytes, import_markdown,
+    import_markdown_zip, ImportedNote,
+};
+use crate::models::{
+    german_month_name, german_weekday_name, Article, ArticleSummary, Appointment, Attachment,
+    AttachmentKind, DaySummary, Note, SYMBOLS,
+};
+use crate::theme::{apply_theme, AccentId, ThemeId, ThemePalette};
+
+pub struct MindGridApp {
+    config: AppConfig,
+    db: Option<NoteDb>,
+    db_error: Option<String>,
+
+    selected_date: NaiveDate,
+    date_jump_input: String,
+    day_notes: Vec<Note>,
+    date_summaries: Vec<DaySummary>,
+    total_notes: usize,
+
+    // Composer state
+    new_time_str: String,
+    new_symbol: String,
+    new_content: String,
+    new_code_language: String,
+
+    // Inline edit state
+    editing_id: Option<i64>,
+    edit_date_str: String,
+    edit_time_str: String,
+    edit_symbol: String,
+    edit_content: String,
+    edit_code_language: String,
+    // updated_at beim Beginn der Bearbeitung, für die optimistische Sperre
+    edit_updated_at: String,
+
+    // Search & filter
+    search_query: String,
+    symbol_filter: Option<String>,
+    search_results: Vec<Note>,
+
+    // Tree expansion state
+    expanded_years: BTreeSet<i32>,
+    expanded_months: BTreeSet<(i32, u32)>,
+
+    // Settings modal
+    show_settings: bool,
+    settings_db_path_input: String,
+    settings_error: Option<String>,
+
+    // Day delete confirmation (from left sidebar context menu)
+    pending_day_delete: Option<(NaiveDate, usize)>,
+
+    // Attachments of the notes shown for the selected day (metadata only, data loaded on demand)
+    note_attachments: HashMap<i64, Vec<Attachment>>,
+    // Decoded image previews keyed by attachment id
+    attachment_textures: HashMap<i64, egui::TextureHandle>,
+    // Attachments whose image data could not be decoded (avoid per-frame retry)
+    failed_image_attachments: HashSet<i64>,
+    // Attachments added in the composer, stored with the note on save
+    pending_attachments: Vec<PendingAttachment>,
+
+    // Wissensdatenbank (Wiki)
+    wiki_articles: Vec<ArticleSummary>,
+    wiki_query: String,
+    wiki_current_id: Option<i64>,
+    wiki_current: Option<Article>,
+    wiki_backlinks: Vec<ArticleSummary>,
+    wiki_editing: bool,
+    wiki_edit_title: String,
+    wiki_edit_category: String,
+    wiki_edit_content: String,
+    // updated_at des geladenen Artikels, für die optimistische Sperre
+    wiki_edit_updated_at: String,
+    wiki_pending_new_title: Option<String>,
+
+    // Sync & status
+    last_sync_check: Instant,
+    status_message: Option<(String, bool, Instant)>,
+    current_author: String,
+
+    // Kalender-Ansicht
+    calendar_month: (i32, u32),
+    day_appointments: Vec<Appointment>,
+    month_appointments: Vec<Appointment>,
+
+    // Termin-Editor (frei vergrößerbares Fenster)
+    appointment_draft: Option<AppointmentDraft>,
+
+    // Notiz-Editor-Fenster (frei vergrößerbar, maximierbar)
+    show_editor_window: bool,
+    editor_window_target: Option<EditorWindowTarget>,
+    editor_window_maximized: bool,
+}
+
+/// Ziel des frei vergrößerbaren Notiz-Editor-Fensters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorWindowTarget {
+    Composer,
+    EditNote(i64),
+}
+
+/// Formular-Zustand des Termin-Editors.
+#[derive(Debug, Clone)]
+struct AppointmentDraft {
+    id: Option<i64>,
+    date_str: String,
+    start_str: String,
+    end_str: String,
+    title: String,
+    details: String,
+    // updated_at des geladenen Termins, für die optimistische Sperre
+    updated_at: String,
+}
+
+/// Anhang, der im Editor (Composer) angehängt wurde und beim Speichern mit der
+/// neuen Notiz abgelegt wird.
+#[derive(Debug, Clone)]
+struct PendingAttachment {
+    file_name: String,
+    kind: AttachmentKind,
+    data: Vec<u8>,
+}
+
+/// Ziel eines Einfügens aus der Zwischenablage.
+#[derive(Debug, Clone, Copy)]
+enum PasteTarget {
+    Composer,
+    Edit,
+}
+
+impl MindGridApp {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        cleanup_stale_attachment_temp_dirs();
+        let config = AppConfig::load();
+        let today = Local::now().date_naive();
+        let now_time = Local::now().time();
+
+        let username = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "Client".to_string());
+        let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+        let current_author = if computer.is_empty() {
+            username
+        } else {
+            format!("{username}@{computer}")
+        };
+
+        let mut expanded_years = BTreeSet::new();
+        expanded_years.insert(today.year());
+        let mut expanded_months = BTreeSet::new();
+        expanded_months.insert((today.year(), today.month()));
+
+        let settings_db_path_input = config.db_path.to_string_lossy().to_string();
+
+        let mut app = Self {
+            config,
+            db: None,
+            db_error: None,
+            selected_date: today,
+            date_jump_input: today.format("%Y-%m-%d").to_string(),
+            day_notes: Vec::new(),
+            date_summaries: Vec::new(),
+            total_notes: 0,
+            new_time_str: now_time.format("%H:%M").to_string(),
+            new_symbol: SYMBOLS[0].icon.to_string(),
+            new_content: String::new(),
+            new_code_language: String::new(),
+            editing_id: None,
+            edit_date_str: String::new(),
+            edit_time_str: String::new(),
+            edit_symbol: String::new(),
+            edit_content: String::new(),
+            edit_code_language: String::new(),
+            edit_updated_at: String::new(),
+            search_query: String::new(),
+            symbol_filter: None,
+            search_results: Vec::new(),
+            expanded_years,
+            expanded_months,
+            show_settings: false,
+            settings_db_path_input,
+            settings_error: None,
+            pending_day_delete: None,
+            note_attachments: HashMap::new(),
+            attachment_textures: HashMap::new(),
+            failed_image_attachments: HashSet::new(),
+            pending_attachments: Vec::new(),
+            wiki_articles: Vec::new(),
+            wiki_query: String::new(),
+            wiki_current_id: None,
+            wiki_current: None,
+            wiki_backlinks: Vec::new(),
+            wiki_editing: false,
+            wiki_edit_title: String::new(),
+            wiki_edit_category: String::new(),
+            wiki_edit_content: String::new(),
+            wiki_edit_updated_at: String::new(),
+            wiki_pending_new_title: None,
+            last_sync_check: Instant::now(),
+            status_message: None,
+            current_author,
+            calendar_month: (today.year(), today.month()),
+            day_appointments: Vec::new(),
+            month_appointments: Vec::new(),
+            appointment_draft: None,
+            show_editor_window: false,
+            editor_window_target: None,
+            editor_window_maximized: false,
+        };
+
+        let db_path = app.config.db_path.clone();
+        app.connect_db(&db_path);
+        app
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_message = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    fn connect_db(&mut self, path: &Path) {
+        match NoteDb::open(path) {
+            Ok(db) => {
+                self.db = Some(db);
+                self.db_error = None;
+                self.refresh_all();
+                self.set_status(format!("Verbunden: {}", path.display()), false);
+            }
+            Err(e) => {
+                self.db = None;
+                self.db_error = Some(e.clone());
+                self.set_status(e, true);
+            }
+        }
+    }
+
+    fn refresh_all(&mut self) {
+        let mut first_err: Option<String> = None;
+        if let Some(db) = self.db.as_ref() {
+            match db.get_notes_for_date(self.selected_date, self.config.sort_newest_first) {
+                Ok(notes) => self.day_notes = notes,
+                Err(e) => {
+                    // Nichts anzeigen statt Notizen des vorherigen Tages
+                    // unter dem neuen Datum.
+                    self.day_notes.clear();
+                    first_err = Some(e);
+                }
+            }
+            match db.get_all_date_counts() {
+                Ok(summaries) => self.date_summaries = summaries,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            if let Ok(total) = db.total_note_count() {
+                self.total_notes = total;
+            }
+            self.note_attachments.clear();
+            // Bild-Texturen nur für den aktuell sichtbaren Tag vorhalten;
+            // sonst wächst der Speicher mit jedem betrachteten Bild.
+            self.attachment_textures.clear();
+            self.failed_image_attachments.clear();
+            for note in &self.day_notes {
+                match db.get_attachments_for_note(note.id) {
+                    Ok(list) => {
+                        if !list.is_empty() {
+                            self.note_attachments.insert(note.id, list);
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if !self.search_query.trim().is_empty() || self.symbol_filter.is_some() {
+                match db.search_notes(&self.search_query, self.symbol_filter.as_deref()) {
+                    Ok((mut hits, has_more)) => {
+                        sort_search_results(&mut hits, self.config.search_sort);
+                        self.search_results = hits;
+                        if has_more {
+                            self.set_status(
+                                "Mehr als 200 Treffer — es werden nur die neuesten 200 angezeigt.",
+                                false,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        // Alte Treffer wären nach einem Fehler irreführend.
+                        self.search_results.clear();
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            } else {
+                self.search_results.clear();
+            }
+        }
+        if let Some(err) = first_err {
+            self.set_status(err, true);
+        }
+        self.refresh_appointments();
+        self.refresh_wiki();
+    }
+
+    fn select_date(&mut self, date: NaiveDate) {
+        self.selected_date = date;
+        self.date_jump_input = date.format("%Y-%m-%d").to_string();
+        self.expanded_years.insert(date.year());
+        self.expanded_months.insert((date.year(), date.month()));
+        self.calendar_month = (date.year(), date.month());
+        self.editing_id = None;
+        self.refresh_all();
+    }
+
+    /// Lädt die Termine des ausgewählten Tages und des angezeigten Kalendermonats.
+    fn refresh_appointments(&mut self) {
+        let mut errors: Vec<String> = Vec::new();
+        if let Some(db) = self.db.as_ref() {
+            match db.get_appointments_for_date(self.selected_date) {
+                Ok(list) => self.day_appointments = list,
+                Err(e) => errors.push(e),
+            }
+            let (year, month) = self.calendar_month;
+            if let Some(first) = NaiveDate::from_ymd_opt(year, month, 1) {
+                let last = month_end(year, month);
+                match db.get_appointments_between(first, last) {
+                    Ok(list) => self.month_appointments = list,
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
+        for e in errors {
+            self.set_status(e, true);
+        }
+    }
+
+    /// Blättert im Kalender einen Monat vor oder zurück (delta = ±1).
+    fn shift_calendar_month(&mut self, delta: i32) {
+        let (mut year, mut month) = self.calendar_month;
+        let total = year * 12 + (month as i32 - 1) + delta;
+        year = total.div_euclid(12);
+        month = (total.rem_euclid(12) + 1) as u32;
+        self.calendar_month = (year, month);
+        self.refresh_appointments();
+    }
+
+    fn parse_time_input(raw: &str) -> Result<NaiveTime, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Local::now().time());
+        }
+        NaiveTime::parse_from_str(trimmed, "%H:%M:%S")
+            .or_else(|_| NaiveTime::parse_from_str(trimmed, "%H:%M"))
+            .map_err(|_| "Ungültige Uhrzeit (Format HH:MM, z. B. 09:30).".to_string())
+    }
+
+    fn save_new_note(&mut self) {
+        let content = self.new_content.trim().to_string();
+        if content.is_empty() {
+            self.set_status("Bitte einen Notiztext eingeben.", true);
+            return;
+        }
+        let time = match Self::parse_time_input(&self.new_time_str) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        let symbol = self.new_symbol.clone();
+        let author = self.current_author.clone();
+        let date = self.selected_date;
+
+        let pending = std::mem::take(&mut self.pending_attachments);
+        let mut saved = false;
+        let mut failures: Vec<String> = Vec::new();
+        {
+            let Some(db) = self.db.as_mut() else {
+                self.pending_attachments = pending;
+                self.set_status("Keine Datenbankverbindung aktiv.", true);
+                return;
+            };
+            match db.insert_note(date, time, &symbol, &content, &author, &self.new_code_language) {
+                Ok(note_id) => {
+                    // Fehlgeschlagene (und nicht versuchte) Anhänge zurück in die
+                    // Eingabe legen, damit sie nicht verloren gehen.
+                    let mut unsaved: Vec<PendingAttachment> = Vec::new();
+                    for attachment in pending {
+                        if let Err(e) = db.add_attachment(
+                            note_id,
+                            &attachment.file_name,
+                            attachment.kind,
+                            &attachment.data,
+                        ) {
+                            failures
+                                .push(format!("{}: {}", attachment.file_name, e));
+                            unsaved.push(attachment);
+                        }
+                    }
+                    if !unsaved.is_empty() {
+                        self.pending_attachments = unsaved;
+                    }
+                    self.new_content.clear();
+                    self.new_time_str = Local::now().format("%H:%M").to_string();
+                    saved = true;
+                }
+                Err(e) => {
+                    self.pending_attachments = pending;
+                    failures.push(e);
+                }
+            }
+        }
+        if saved {
+            self.refresh_all();
+        }
+        match failures.first() {
+            Some(e) => {
+                let prefix = if saved {
+                    "Notiz gespeichert, aber Anhänge fehlen: "
+                } else {
+                    ""
+                };
+                self.set_status(format!("{prefix}{e}"), true);
+            }
+            None if saved => self.set_status("Notiz gespeichert.", false),
+            None => {}
+        }
+    }
+
+    fn save_edited_note(&mut self, id: i64) {
+        // Schutz gegen auseinandergelaufene Zustände: Das Editor-Fenster darf
+        // nur unter der Notiz speichern, die gerade wirklich bearbeitet wird.
+        if self.editing_id != Some(id) {
+            return;
+        }
+        let content = self.edit_content.trim().to_string();
+        if content.is_empty() {
+            self.set_status("Notiztext darf nicht leer sein.", true);
+            return;
+        }
+        let time = match Self::parse_time_input(&self.edit_time_str) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        // Ungültige Datumseingabe: Speichern abbrechen statt still umzubuchen.
+        let date = match Self::parse_date_input(&self.edit_date_str) {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        let symbol = self.edit_symbol.clone();
+        let code_language = self.edit_code_language.clone();
+        let expected = Some(self.edit_updated_at.as_str()).filter(|s| !s.is_empty());
+
+        if let Some(db) = self.db.as_mut() {
+            match db.update_note(id, date, time, &symbol, &content, &code_language, expected) {
+                Ok(_) => {
+                    self.editing_id = None;
+                    if date != self.selected_date {
+                        self.select_date(date);
+                        self.set_status(
+                            format!("Notiz aktualisiert und auf {} verschoben.", date.format("%d.%m.%Y")),
+                            false,
+                        );
+                    } else {
+                        self.refresh_all();
+                        self.set_status("Notiz aktualisiert.", false);
+                    }
+                }
+                Err(e) => {
+                    self.refresh_all();
+                    self.set_status(e, true);
+                }
+            }
+        }
+    }
+
+    fn delete_note(&mut self, id: i64) {
+        if let Some(db) = self.db.as_mut() {
+            match db.delete_note(id) {
+                Ok(_) => {
+                    if self.editing_id == Some(id) {
+                        self.editing_id = None;
+                    }
+                    self.refresh_all();
+                    self.set_status("Notiz gelöscht.", false);
+                }
+                Err(e) => {
+                    if self.editing_id == Some(id) {
+                        self.editing_id = None;
+                    }
+                    self.refresh_all();
+                    self.set_status(e, true);
+                }
+            }
+        }
+    }
+
+    fn delete_all_notes_for_date(&mut self, date: NaiveDate) {
+        self.pending_day_delete = None;
+        if let Some(db) = self.db.as_mut() {
+            match db.delete_notes_for_date(date) {
+                Ok(count) => {
+                    if self.selected_date == date {
+                        self.editing_id = None;
+                    }
+                    self.refresh_all();
+                    self.set_status(
+                        format!(
+                            "{count} Notiz(en) vom {} gelöscht.",
+                            date.format("%d.%m.%Y")
+                        ),
+                        false,
+                    );
+                }
+                Err(e) => self.set_status(e, true),
+            }
+        }
+    }
+
+    /// Legt einen neuen Termin für das übergebene Datum im Editor-Fenster an.
+    fn open_new_appointment(&mut self, date: NaiveDate) {
+        self.appointment_draft = Some(AppointmentDraft {
+            id: None,
+            date_str: date.format("%Y-%m-%d").to_string(),
+            start_str: "09:00".to_string(),
+            end_str: String::new(),
+            title: String::new(),
+            details: String::new(),
+            updated_at: String::new(),
+        });
+    }
+
+    /// Öffnet den Termin-Editor mit den Daten eines bestehenden Termins.
+    fn open_edit_appointment(&mut self, appointment: &Appointment) {
+        self.appointment_draft = Some(AppointmentDraft {
+            id: Some(appointment.id),
+            date_str: appointment.appt_date.format("%Y-%m-%d").to_string(),
+            start_str: appointment.start_time.format("%H:%M").to_string(),
+            end_str: appointment
+                .end_time
+                .map(|t| t.format("%H:%M").to_string())
+                .unwrap_or_default(),
+            title: appointment.title.clone(),
+            details: appointment.details.clone(),
+            updated_at: appointment.updated_at.clone(),
+        });
+    }
+
+    /// Parst eine Datums-Eingabe (JJJJ-MM-TT oder TT.MM.JJJJ).
+    fn parse_date_input(raw: &str) -> Result<NaiveDate, String> {
+        let trimmed = raw.trim();
+        NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+            .or_else(|_| NaiveDate::parse_from_str(trimmed, "%d.%m.%Y"))
+            .map_err(|_| {
+                "Ungültiges Datum (Format JJJJ-MM-TT, z. B. 2026-03-15).".to_string()
+            })
+    }
+
+    /// Parst eine optionale Zeit-Eingabe; leer = None (für Endzeiten).
+    fn parse_optional_time(raw: &str) -> Result<Option<NaiveTime>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        Self::parse_time_input(trimmed).map(Some)
+    }
+
+    /// Speichert den Termin aus dem Editor-Fenster (neu oder aktualisiert).
+    fn save_appointment_draft(&mut self) {
+        let Some(draft) = self.appointment_draft.clone() else {
+            return;
+        };
+        let title = draft.title.trim().to_string();
+        if title.is_empty() {
+            self.set_status("Bitte einen Termin-Titel eingeben.", true);
+            return;
+        }
+        let date = match Self::parse_date_input(&draft.date_str) {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        let start = match Self::parse_time_input(&draft.start_str) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        let end = match Self::parse_optional_time(&draft.end_str) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        if let Some(end) = end {
+            if end <= start {
+                self.set_status("Die Endzeit muss nach der Startzeit liegen.", true);
+                return;
+            }
+        }
+        let details = draft.details.clone();
+        let was_new = draft.id.is_none();
+        if let Some(db) = self.db.as_mut() {
+            let result = match draft.id {
+                Some(id) => db.update_appointment(
+                    id,
+                    date,
+                    start,
+                    end,
+                    &title,
+                    &details,
+                    Some(draft.updated_at.as_str()).filter(|s| !s.is_empty()),
+                ),
+                None => db
+                    .insert_appointment(date, start, end, &title, &details)
+                    .map(|_| ()),
+            };
+            match result {
+                Ok(_) => {
+                    self.appointment_draft = None;
+                    if date == self.selected_date {
+                        self.select_date(date);
+                    } else {
+                        self.refresh_all();
+                    }
+                    self.set_status(
+                        if was_new {
+                            "Termin gespeichert."
+                        } else {
+                            "Termin aktualisiert."
+                        },
+                        false,
+                    );
+                }
+                Err(e) => self.set_status(e, true),
+            }
+        }
+    }
+
+    fn delete_appointment(&mut self, id: i64) {
+        if let Some(db) = self.db.as_mut() {
+            match db.delete_appointment(id) {
+                Ok(_) => {
+                    self.refresh_all();
+                    self.set_status("Termin gelöscht.", false);
+                }
+                Err(e) => {
+                    self.refresh_all();
+                    self.set_status(e, true);
+                }
+            }
+        }
+    }
+
+    /// Öffnet das frei vergrößerbare Notiz-Editor-Fenster.
+    fn open_editor_window(&mut self, target: EditorWindowTarget) {
+        self.editor_window_target = Some(target);
+        self.show_editor_window = true;
+        self.editor_window_maximized = false;
+    }
+
+    // ---------- Wissensdatenbank (Wiki) ----------
+
+    /// Lädt die Artikelliste (gefiltert nach dem Suchbegriff) und den aktuell
+    /// geöffneten Artikel inklusive Backlinks neu.
+    fn refresh_wiki(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            self.wiki_articles.clear();
+            self.wiki_current = None;
+            self.wiki_backlinks.clear();
+            return;
+        };
+        let list = db.search_articles(&self.wiki_query);
+
+        let mut deferred_err: Option<String> = None;
+        match list {
+            Ok(l) => self.wiki_articles = l,
+            Err(e) => deferred_err = Some(e),
+        }
+        if let Some(id) = self.wiki_current_id {
+            match db.get_article(id) {
+                Ok(article) => {
+                    self.wiki_backlinks =
+                        db.get_backlinks(&article.title).unwrap_or_default();
+                    self.wiki_current = Some(article);
+                }
+                Err(e) => {
+                    // Nur zurücksetzen, wenn der Artikel wirklich gelöscht
+                    // wurde — ein temporärer DB-Fehler (z. B. Netzlaufwerk)
+                    // darf einen laufenden Wiki-Edit nicht verwerfen.
+                    let deleted = db
+                        .get_article_summaries()
+                        .map(|l| !l.iter().any(|a| a.id == id))
+                        .unwrap_or(false);
+                    if deleted {
+                        self.wiki_current_id = None;
+                        self.wiki_current = None;
+                        self.wiki_backlinks.clear();
+                        self.wiki_editing = false;
+                    } else {
+                        deferred_err = Some(e);
+                    }
+                }
+            }
+        } else {
+            self.wiki_current = None;
+            self.wiki_backlinks.clear();
+        }
+        if let Some(e) = deferred_err {
+            self.set_status(e, true);
+        }
+    }
+
+    /// Öffnet einen Artikel per ID.
+    fn wiki_open(&mut self, id: i64) {
+        self.wiki_current_id = Some(id);
+        self.wiki_editing = false;
+        self.wiki_pending_new_title = None;
+        self.refresh_wiki();
+        if let Some(article) = &self.wiki_current {
+            self.wiki_edit_title = article.title.clone();
+            self.wiki_edit_category = article.category.clone();
+            self.wiki_edit_content = article.content.clone();
+            self.wiki_edit_updated_at = article.updated_at.clone();
+        }
+    }
+
+    /// Beginnt einen neuen Artikel, optional mit vorbelegtem Titel (per Wikilink).
+    fn wiki_start_new(&mut self, title: Option<String>) {
+        self.wiki_current_id = None;
+        self.wiki_current = None;
+        self.wiki_backlinks.clear();
+        self.wiki_editing = true;
+        self.wiki_edit_title = title.clone().unwrap_or_default();
+        self.wiki_edit_category = String::new();
+        self.wiki_edit_content = String::new();
+        self.wiki_edit_updated_at = String::new();
+        self.wiki_pending_new_title = title;
+    }
+
+    /// Öffnet den Bearbeiten-Modus für den aktuellen Artikel.
+    fn wiki_begin_edit(&mut self) {
+        let Some(article) = &self.wiki_current else {
+            return;
+        };
+        self.wiki_editing = true;
+        self.wiki_edit_title = article.title.clone();
+        self.wiki_edit_category = article.category.clone();
+        self.wiki_edit_content = article.content.clone();
+        self.wiki_edit_updated_at = article.updated_at.clone();
+        self.wiki_pending_new_title = None;
+    }
+
+    fn wiki_cancel_edit(&mut self) {
+        self.wiki_editing = false;
+        self.wiki_pending_new_title = None;
+        // Felder aus dem geladenen Artikel wiederherstellen.
+        if let Some(article) = &self.wiki_current {
+            self.wiki_edit_title = article.title.clone();
+            self.wiki_edit_category = article.category.clone();
+            self.wiki_edit_content = article.content.clone();
+            self.wiki_edit_updated_at = article.updated_at.clone();
+        }
+    }
+
+    /// Speichert den Artikel (neu oder aktualisiert, mit optimistischer Sperre).
+    fn wiki_save(&mut self) {
+        let title = self.wiki_edit_title.trim().to_string();
+        if title.is_empty() {
+            self.set_status("Bitte einen Artikeltitel eingeben.", true);
+            return;
+        }
+        let content = self.wiki_edit_content.clone();
+        let category = self.wiki_edit_category.trim().to_string();
+        let was_new = self.wiki_current_id.is_none();
+        let Some(db) = self.db.as_mut() else {
+            self.set_status("Keine Datenbankverbindung aktiv.", true);
+            return;
+        };
+        let result = match self.wiki_current_id {
+            Some(id) => db
+                .update_article(
+                    id,
+                    &title,
+                    &content,
+                    &category,
+                    Some(self.wiki_edit_updated_at.as_str()).filter(|s| !s.is_empty()),
+                )
+                .map(|_| id),
+            None => db.insert_article(&title, &content, &category),
+        };
+        match result {
+            Ok(id) => {
+                self.wiki_editing = false;
+                self.wiki_pending_new_title = None;
+                self.wiki_current_id = Some(id);
+                self.refresh_all();
+                self.set_status(
+                    if was_new {
+                        "Artikel erstellt."
+                    } else {
+                        "Artikel gespeichert."
+                    },
+                    false,
+                );
+            }
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    fn wiki_delete_current(&mut self, id: i64) {
+        if let Some(db) = self.db.as_mut() {
+            match db.delete_article(id) {
+                Ok(_) => {
+                    self.wiki_current_id = None;
+                    self.wiki_editing = false;
+                    self.refresh_all();
+                    self.set_status("Artikel gelöscht.", false);
+                }
+                Err(e) => {
+                    self.refresh_all();
+                    self.set_status(e, true);
+                }
+            }
+        }
+    }
+
+    /// Folgt einem Wikilink: existierenden Artikel öffnen oder neu anlegen.
+    fn wiki_navigate(&mut self, link: &str) {
+        let title = link.trim();
+        if title.is_empty() {
+            return;
+        }
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        match db.get_article_by_title(title) {
+            Ok(Some(article)) => self.wiki_open(article.id),
+            Ok(None) => {
+                self.wiki_start_new(Some(title.to_string()));
+                self.set_status(
+                    format!("Artikel „{title}“ existiert noch nicht — hier anlegen."),
+                    false,
+                );
+            }
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    /// Befüllt den Bearbeitungs-Zustand mit den Daten einer bestehenden Notiz.
+    fn begin_note_edit(&mut self, note: &Note) {
+        self.editing_id = Some(note.id);
+        self.edit_date_str = note.note_date.format("%Y-%m-%d").to_string();
+        self.edit_time_str = note.note_time.format("%H:%M").to_string();
+        self.edit_symbol = note.symbol.clone();
+        self.edit_content = note.content.clone();
+        self.edit_code_language = note.code_language.clone();
+        self.edit_updated_at = note.updated_at.clone();
+        // Läuft bereits ein Editor-Fenster für eine Notiz, wandert es mit zur
+        // neu gewählten Notiz — sonst speichert das Fenster unter der alten
+        // Target-ID und überschreibt die falsche Notiz.
+        if matches!(
+            self.editor_window_target,
+            Some(EditorWindowTarget::EditNote(_))
+        ) {
+            self.editor_window_target = Some(EditorWindowTarget::EditNote(note.id));
+        }
+    }
+
+    /// Sichert beim Beenden der App alle noch offenen Eingaben: eine angefangene
+    /// neue Notiz, eine laufende Notiz-Bearbeitung und einen offenen Termin-Entwurf.
+    fn save_all_on_exit(&mut self) {
+        self.save_composer_on_exit();
+        self.save_editing_note_on_exit();
+        self.save_appointment_draft_on_exit();
+        let _ = self.config.save();
+    }
+
+    fn save_composer_on_exit(&mut self) {
+        let content = self.new_content.trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        let time = Self::parse_time_input(&self.new_time_str)
+            .unwrap_or_else(|_| Local::now().time());
+        let symbol = self.new_symbol.clone();
+        let code_language = self.new_code_language.clone();
+        let author = self.current_author.clone();
+        let date = self.selected_date;
+        let pending = std::mem::take(&mut self.pending_attachments);
+        if let Some(db) = self.db.as_mut() {
+            match db.insert_note(date, time, &symbol, &content, &author, &code_language) {
+                Ok(note_id) => {
+                    for attachment in &pending {
+                        let _ = db.add_attachment(
+                            note_id,
+                            &attachment.file_name,
+                            attachment.kind,
+                            &attachment.data,
+                        );
+                    }
+                    self.new_content.clear();
+                }
+                Err(_) => {
+                    self.pending_attachments = pending;
+                }
+            }
+        }
+    }
+
+    fn save_editing_note_on_exit(&mut self) {
+        let Some(id) = self.editing_id else {
+            return;
+        };
+        let content = self.edit_content.trim().to_string();
+        if content.is_empty() {
+            self.editing_id = None;
+            return;
+        }
+        let time = Self::parse_time_input(&self.edit_time_str)
+            .unwrap_or_else(|_| Local::now().time());
+        let symbol = self.edit_symbol.clone();
+        let code_language = self.edit_code_language.clone();
+        let expected = Some(self.edit_updated_at.as_str()).filter(|s| !s.is_empty());
+        if let Some(db) = self.db.as_mut() {
+            // Ungültige Datumseingabe: Notiz bleibt auf ihrem bisherigen Tag
+            // statt still auf den angezeigten Tag verschoben zu werden.
+            let date = match Self::parse_date_input(&self.edit_date_str) {
+                Ok(d) => Some(d),
+                Err(_) => db.get_note_date(id),
+            };
+            if let Some(date) = date {
+                let result = db.update_note(
+                    id,
+                    date,
+                    time,
+                    &symbol,
+                    &content,
+                    &code_language,
+                    expected,
+                );
+                if let Err(e) = result {
+                    // Beim Beenden ist keine Meldung mehr darstellbar; die
+                    // Inhalte landen stattdessen in einer Wiederherstellungsdatei.
+                    Self::write_recovery_copy(date, time, &symbol, &content, &code_language, &e);
+                }
+            } else {
+                let fallback_date = Local::now().date_naive();
+                Self::write_recovery_copy(
+                    fallback_date,
+                    time,
+                    &symbol,
+                    &content,
+                    &code_language,
+                    "Datum konnte nicht ermittelt werden",
+                );
+            }
+        }
+        self.editing_id = None;
+    }
+
+    /// Schreibt nicht speicherbare Inhalte beim Beenden als Markdown-Datei
+    /// (im Importformat der App) in den App-Datenordner, damit nichts still
+    /// verloren geht.
+    fn write_recovery_copy(
+        date: NaiveDate,
+        time: NaiveTime,
+        symbol: &str,
+        content: &str,
+        code_language: &str,
+        reason: &str,
+    ) {
+        let dir = crate::config::app_data_dir().join("recovered_notes");
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let stamp = Local::now().format("%Y%m%d-%H%M%S%.3f");
+        // Format exakt wie export_day_to_markdown, damit die Datei über den
+        // Markdown-Import zurückgelesen werden kann.
+        let mut out = String::new();
+        out.push_str(&format!("# {}\n\n", date.format("%Y-%m-%d")));
+        out.push_str(&format!("## {} {}\n\n", time.format("%H:%M"), symbol));
+        if !code_language.is_empty() {
+            out.push_str(&format!("```{}\n", code_language));
+            out.push_str(content.trim_end());
+            out.push_str("\n```\n");
+        } else {
+            out.push_str(content.trim_end());
+            out.push('\n');
+        }
+        out.push_str(&format!("\n<!-- Wiederhergestellt: {reason} -->\n"));
+        let _ = fs::write(dir.join(format!("wiederhergestellt-{stamp}.md")), out);
+    }
+
+    fn save_appointment_draft_on_exit(&mut self) {
+        let Some(draft) = self.appointment_draft.clone() else {
+            return;
+        };
+        self.appointment_draft = None;
+        let title = draft.title.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let (Ok(date), Ok(start)) = (
+            Self::parse_date_input(&draft.date_str),
+            Self::parse_time_input(&draft.start_str),
+        ) else {
+            return;
+        };
+        let end = Self::parse_optional_time(&draft.end_str)
+            .ok()
+            .flatten()
+            .filter(|end| *end > start);
+        let details = draft.details.clone();
+        if let Some(db) = self.db.as_mut() {
+            match draft.id {
+                Some(id) => {
+                    let _ = db.update_appointment(
+                        id,
+                        date,
+                        start,
+                        end,
+                        &title,
+                        &details,
+                        Some(draft.updated_at.as_str()).filter(|s| !s.is_empty()),
+                    );
+                }
+                None => {
+                    let _ = db.insert_appointment(date, start, end, &title, &details);
+                }
+            }
+        }
+    }
+
+    /// Liest Text aus der System-Zwischenablage (leer gilt als keiner).
+    fn read_clipboard_text(&self) -> Option<String> {
+        let mut clipboard = arboard::Clipboard::new().ok()?;
+        clipboard
+            .get_text()
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    /// Liest ein Bild aus der System-Zwischenablage und kodiert es als PNG
+    /// für die Speicherung als Anhang.
+    fn read_clipboard_image(&self) -> Option<(String, Vec<u8>)> {
+        let mut clipboard = arboard::Clipboard::new().ok()?;
+        let img = clipboard.get_image().ok()?;
+        let raw = img.bytes.into_owned();
+        let rgba = image::RgbaImage::from_raw(img.width as u32, img.height as u32, raw)?;
+        let png = image::DynamicImage::ImageRgba8(rgba);
+        let mut png_bytes = Vec::new();
+        png.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .ok()?;
+        let name = format!("Zwischenablage_{}.png", Local::now().format("%H%M%S"));
+        Some((name, png_bytes))
+    }
+
+    /// Fügt Text aus der Zwischenablage in den gewählten Editor ein.
+    fn paste_clipboard_text(&mut self, target: PasteTarget) {
+        if let Some(text) = self.read_clipboard_text() {
+            let content = match target {
+                PasteTarget::Composer => &mut self.new_content,
+                PasteTarget::Edit => &mut self.edit_content,
+            };
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&text);
+            self.set_status("Text aus der Zwischenablage eingefügt.", false);
+        } else if let Some((name, png)) = self.read_clipboard_image() {
+            self.pending_attachments.push(PendingAttachment {
+                file_name: name,
+                kind: AttachmentKind::Image,
+                data: png,
+            });
+            self.set_status(
+                "Bild aus der Zwischenablage als Anhang eingefügt.",
+                false,
+            );
+        } else {
+            self.set_status(
+                "Zwischenablage enthält keinen verwertbaren Text oder kein Bild.",
+                true,
+            );
+        }
+    }
+
+    /// Liest Dateien über den Systemdialog und legt sie direkt bei einer
+    /// gespeicherten Notiz ab.
+    fn handle_add_attachments_to_note(&mut self, note_id: i64) {
+        let Some(paths) = rfd::FileDialog::new().pick_files() else {
+            return;
+        };
+        let mut added = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        {
+            let Some(db) = self.db.as_mut() else {
+                self.set_status("Keine Datenbankverbindung aktiv.", true);
+                return;
+            };
+            for path in &paths {
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                match fs::read(path) {
+                    Ok(data) => {
+                        let kind = AttachmentKind::from_file_name(file_name);
+                        match db.add_attachment(note_id, file_name, kind, &data) {
+                            Ok(_) => added += 1,
+                            Err(e) => failures.push(format!("{file_name}: {e}")),
+                        }
+                    }
+                    Err(e) => {
+                        failures.push(format!("{file_name} konnte nicht gelesen werden: {e}"));
+                    }
+                }
+            }
+        }
+        if added > 0 {
+            self.refresh_all();
+            self.set_status(format!("{added} Anhang/Anhänge hinzugefügt."), false);
+        }
+        if !failures.is_empty() {
+            self.set_status(failures.join("; "), true);
+        }
+    }
+
+    /// Legt Dateien aus dem Systemdialog als ausstehende Anhänge des
+    /// Composer-Editors ab (werden beim Speichern mitgespeichert).
+    fn handle_add_pending_attachments(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+            for path in &paths {
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                match fs::read(path) {
+                    Ok(data) => {
+                        self.pending_attachments.push(PendingAttachment {
+                            file_name: file_name.to_string(),
+                            kind: AttachmentKind::from_file_name(file_name),
+                            data,
+                        });
+                    }
+                    Err(e) => {
+                        self.set_status(
+                            format!("{file_name} konnte nicht gelesen werden: {e}"),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_attachment(&self, attachment_id: i64) -> Option<Attachment> {
+        self.note_attachments
+            .values()
+            .flatten()
+            .find(|a| a.id == attachment_id)
+            .cloned()
+    }
+
+    fn open_attachment(&mut self, attachment_id: i64) {
+        let Some(att) = self.find_attachment(attachment_id) else {
+            return;
+        };
+        let data_result = self
+            .db
+            .as_ref()
+            .map(|db| db.get_attachment_data(att.id));
+        let Some(Ok(data)) = data_result else {
+            if data_result.is_none() {
+                self.set_status("Keine Datenbankverbindung aktiv.", true);
+            } else if let Some(Err(e)) = data_result {
+                self.set_status(e, true);
+            }
+            return;
+        };
+        match open_bytes_externally(&att.file_name, &data) {
+            Ok(_) => self.set_status(format!("Anhang geöffnet: {}", att.file_name), false),
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    fn delete_attachment(&mut self, attachment_id: i64) {
+        if let Some(db) = self.db.as_mut() {
+            match db.delete_attachment(attachment_id) {
+                Ok(_) => {
+                    self.attachment_textures.remove(&attachment_id);
+                    self.refresh_all();
+                    self.set_status("Anhang gelöscht.", false);
+                }
+                Err(e) => self.set_status(e, true),
+            }
+        }
+    }
+
+    fn render_day_delete_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {        let Some((date, count)) = self.pending_day_delete else {
+            return;
+        };
+
+        let mut confirm = false;
+        let mut cancel = false;
+
+        let modal_resp = egui::Modal::new(egui::Id::new("day_delete_confirm")).show(ctx, |ui| {
+            ui.set_width(390.0);
+            ui.horizontal(|ui| {
+                Frame::new()
+                    .fill(p.danger_soft)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        draw_ui_icon(ui, 24.0, UiIcon::Delete, Some(p.danger));
+                    });
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Notizen löschen")
+                            .strong()
+                            .size(17.0)
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(date.format("%d.%m.%Y").to_string())
+                            .size(12.5)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(format!(
+                    "Sollen alle {count} Notiz(en) vom {} wirklich gelöscht werden? \
+                     Dies kann nicht rückgängig gemacht werden.",
+                    date.format("%d.%m.%Y")
+                ))
+                .color(p.text_primary),
+            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if danger_icon_button(ui, p, UiIcon::Delete, 17.5, "Endgültig löschen").clicked() {
+                    confirm = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new("Abbrechen")
+                            .corner_radius(CornerRadius::same(9)),
+                    )
+                    .clicked()
+                {
+                    cancel = true;
+                }
+            });
+        });
+
+        if confirm {
+            self.delete_all_notes_for_date(date);
+        } else if cancel || modal_resp.should_close() {
+            self.pending_day_delete = None;
+        }
+    }
+
+    fn handle_export_day(&mut self) {
+        let default_name = format!("MindGrid_{}.md", self.selected_date.format("%Y-%m-%d"));
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Markdown", &["md"])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            let md = export_day_to_markdown(self.selected_date, &self.day_notes);
+            match fs::write(&path, md) {
+                Ok(_) => self.set_status(format!("Exportiert: {}", path.display()), false),
+                Err(e) => self.set_status(format!("Export fehlgeschlagen: {e}"), true),
+            }
+        }
+    }
+
+    fn handle_export_all(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let all_notes = match db.get_all_notes() {
+            Ok(n) => n,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Markdown", &["md"])
+            .set_file_name("MindGrid_Alle.md")
+            .save_file()
+        {
+            let md = export_all_to_markdown(&all_notes);
+            match fs::write(&path, md) {
+                Ok(_) => self.set_status(
+                    format!("{} Notizen exportiert: {}", all_notes.len(), path.display()),
+                    false,
+                ),
+                Err(e) => self.set_status(format!("Export fehlgeschlagen: {e}"), true),
+            }
+        }
+    }
+
+    fn handle_export_zip(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let all_notes = match db.get_all_notes() {
+            Ok(n) => n,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("ZIP-Archiv", &["zip"])
+            .set_file_name("MindGrid_Alle.zip")
+            .save_file()
+        {
+            match export_notes_to_zip_bytes(&all_notes).and_then(|bytes| {
+                fs::write(&path, bytes).map_err(|e| format!("Export fehlgeschlagen: {e}"))
+            }) {
+                Ok(_) => self.set_status(
+                    format!(
+                        "{} Notizen als ZIP exportiert: {}",
+                        all_notes.len(),
+                        path.display()
+                    ),
+                    false,
+                ),
+                Err(e) => self.set_status(e, true),
+            }
+        }
+    }
+
+    fn insert_imported_entries(&mut self, entries: Vec<ImportedNote>) -> Option<usize> {
+        let author = self.current_author.clone();
+        let inserted = {
+            let Some(db) = self.db.as_mut() else {
+                self.set_status("Keine Datenbankverbindung aktiv.", true);
+                return None;
+            };
+            match db.insert_notes_batch(&entries, &author) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.set_status(e, true);
+                    return None;
+                }
+            }
+        };
+        self.refresh_all();
+        Some(inserted)
+    }
+
+    fn handle_import_md_or_zip(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Markdown & ZIP", &["md", "txt", "zip"])
+            .add_filter("Markdown", &["md", "txt"])
+            .add_filter("ZIP-Archiv", &["zip"])
+            .pick_file()
+        {
+            let now_time = Local::now().time();
+            let is_zip = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+
+            if is_zip {
+                let file = match fs::File::open(&path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.set_status(format!("ZIP-Datei konnte nicht geöffnet werden: {e}"), true);
+                        return;
+                    }
+                };
+                match import_markdown_zip(file, self.selected_date, now_time) {
+                    Ok((entries, file_count)) => {
+                        if entries.is_empty() {
+                            self.set_status("Keine Markdown-Notizen im ZIP-Archiv gefunden.", true);
+                            return;
+                        }
+                        if let Some(count) = self.insert_imported_entries(entries) {
+                            self.set_status(
+                                format!(
+                                    "{count} Notiz(en) aus {file_count} Datei(en) ({}) importiert.",
+                                    path.display()
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    Err(e) => self.set_status(e, true),
+                }
+            } else {
+                match fs::read_to_string(&path) {
+                    Ok(raw) => {
+                        let entries = import_markdown(&raw, self.selected_date, now_time);
+                        if entries.is_empty() {
+                            self.set_status("Keine Notizen in der Datei gefunden.", true);
+                            return;
+                        }
+                        if let Some(count) = self.insert_imported_entries(entries) {
+                            self.set_status(
+                                format!("{count} Notiz(en) aus {} importiert.", path.display()),
+                                false,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Datei konnte nicht gelesen werden: {e}"), true)
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_import_siyuan_zip(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("SiYuan-Export (.sy.zip)", &["zip"])
+            .pick_file()
+        {
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.set_status(
+                        format!("Datei konnte nicht gelesen werden: {e}"),
+                        true,
+                    );
+                    return;
+                }
+            };
+            let now_time = Local::now().time();
+            let (docs, skipped) = match crate::siyuan::import_siyuan_zip(
+                Cursor::new(&bytes),
+                self.selected_date,
+                now_time,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.set_status(e, true);
+                    return;
+                }
+            };
+            if docs.is_empty() {
+                self.set_status(
+                    "Keine SiYuan-Dokumente (.sy-Dateien) im Archiv gefunden.",
+                    true,
+                );
+                return;
+            }
+
+            let author = self.current_author.clone();
+            let Some(db) = self.db.as_mut() else {
+                self.set_status("Keine Datenbankverbindung aktiv.", true);
+                return;
+            };
+            let mut notes_ok = 0usize;
+            let mut attachments_ok = 0usize;
+            let mut failures: Vec<String> = Vec::new();
+            for doc in &docs {
+                match db.insert_note(doc.date, doc.time, "📝", &doc.content, &author, "") {
+                    Ok(note_id) => {
+                        notes_ok += 1;
+                        for att in &doc.attachments {
+                            let kind = AttachmentKind::from_file_name(&att.file_name);
+                            match db.add_attachment(note_id, &att.file_name, kind, &att.data) {
+                                Ok(_) => attachments_ok += 1,
+                                Err(e) => failures.push(e),
+                            }
+                        }
+                    }
+                    Err(e) => failures.push(e),
+                }
+            }
+            self.refresh_all();
+            let mut msg = format!(
+                "{notes_ok} SiYuan-Notiz(en) aus {} importiert, {attachments_ok} Anhang/Anhänge übernommen.",
+                path.display()
+            );
+            if skipped > 0 {
+                msg.push_str(&format!(
+                    " {skipped} Eintrag/Einträge übersprungen (defektes JSON oder leerer Inhalt)."
+                ));
+            }
+            if failures.is_empty() {
+                let is_warning = skipped > 0;
+                self.set_status(msg, is_warning);
+            } else {
+                self.set_status(format!("{msg} Fehler: {}", failures.join("; ")), true);
+            }
+        }
+    }
+
+    fn check_periodic_sync(&mut self, ctx: &egui::Context) {
+        if let Some((_, _, when)) = &self.status_message {
+            let elapsed = when.elapsed();
+            if elapsed < Duration::from_secs(8) {
+                ctx.request_repaint_after(Duration::from_secs(8).saturating_sub(elapsed));
+            }
+        }
+
+        if self.config.auto_sync_secs == 0 {
+            return;
+        }
+        let interval = Duration::from_secs(self.config.auto_sync_secs);
+        if self.last_sync_check.elapsed() >= interval {
+            self.last_sync_check = Instant::now();
+            let check_result = self.db.as_mut().map(|db| db.check_external_changes());
+            match check_result {
+                Some(Ok(true)) => {
+                    self.refresh_all();
+                    self.set_status("Änderungen von anderem Client synchronisiert.", false);
+                }
+                Some(Ok(false)) => {}
+                Some(Err(e)) => {
+                    self.db = None;
+                    self.db_error = Some(e.clone());
+                    self.set_status(format!("Datenbankverbindung unterbrochen: {e}"), true);
+                }
+                None => {}
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn render_top_bar(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                Frame::new()
+                    .fill(p.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .inner_margin(Margin::symmetric(16, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+                    // Brand pill
+                    Frame::new()
+                        .fill(p.accent)
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            draw_ui_icon(ui, 20.0, UiIcon::BrandSpark, Some(Color32::WHITE));
+                        });
+                    ui.label(
+                        RichText::new("MindGrid")
+                            .size(19.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.separator();
+
+                    if icon_button(ui, p, UiIcon::Today, 18.0, "Heute", false).clicked() {
+                        self.select_date(Local::now().date_naive());
+                    }
+
+                    ui.separator();
+                    // Ansicht-Umschalter: klassische Notiz-Ansicht / Monatskalender
+                    if icon_button(
+                        ui,
+                        p,
+                        UiIcon::SidebarOverview,
+                        18.0,
+                        "Notizen",
+                        !self.config.show_calendar,
+                    )
+                    .on_hover_text("Klassische Notiz-Ansicht mit Tagesliste")
+                    .clicked()
+                    {
+                        if self.config.show_calendar || self.config.show_wiki {
+                            self.config.show_calendar = false;
+                            self.config.show_wiki = false;
+                            let _ = self.config.save();
+                        }
+                    }
+                    if icon_button(
+                        ui,
+                        p,
+                        UiIcon::Today,
+                        18.0,
+                        "Kalender",
+                        self.config.show_calendar,
+                    )
+                    .on_hover_text("Monatskalender mit Terminen und Notizen")
+                    .clicked()
+                    {
+                        if !self.config.show_calendar || self.config.show_wiki {
+                            self.config.show_calendar = true;
+                            self.config.show_wiki = false;
+                            let _ = self.config.save();
+                            let selected = self.selected_date;
+                            self.select_date(selected);
+                        }
+                    }
+                    if icon_button(
+                        ui,
+                        p,
+                        UiIcon::Book,
+                        18.0,
+                        "Wissen",
+                        self.config.show_wiki,
+                    )
+                    .on_hover_text(
+                        "Wissensdatenbank: Artikel mit Markdown und [[Wikilinks]]",
+                    )
+                    .clicked()
+                    {
+                        if !self.config.show_wiki {
+                            self.config.show_wiki = true;
+                            self.config.show_calendar = false;
+                            let _ = self.config.save();
+                            self.refresh_wiki();
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("Design:").size(13.0).color(p.text_muted));
+                    let mut theme_changed = false;
+                    egui::ComboBox::from_id_salt("theme_combo")
+                        .selected_text(self.config.theme.label())
+                        .show_ui(ui, |ui| {
+                            for &t in ThemeId::ALL {
+                                if ui
+                                    .selectable_value(&mut self.config.theme, t, t.label())
+                                    .changed()
+                                {
+                                    theme_changed = true;
+                                }
+                            }
+                        });
+
+                    for &acc in AccentId::ALL {
+                        let selected = self.config.accent == acc;
+                        let diameter = if selected { 18.0 } else { 14.5 };
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                        if resp.hovered() && !selected {
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                diameter * 0.5 + 2.5,
+                                Stroke::new(1.5_f32, p.border),
+                            );
+                        }
+                        ui.painter()
+                            .circle_filled(rect.center(), diameter * 0.5, acc.color());
+                        if selected {
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                diameter * 0.5 + 2.5,
+                                Stroke::new(1.8_f32, p.text_primary),
+                            );
+                        }
+                        if resp.on_hover_text(acc.label()).clicked() {
+                            self.config.accent = acc;
+                            theme_changed = true;
+                        }
+                    }
+                    if theme_changed {
+                        let _ = self.config.save();
+                    }
+
+                    ui.separator();
+                    if icon_button(ui, p, UiIcon::Import, 18.0, "Import .md/.zip", false)
+                        .on_hover_text(
+                            "Markdown-Dateien (.md, .txt) oder ZIP-Archive mit .md-Dateien importieren",
+                        )
+                        .clicked()
+                    {
+                        self.handle_import_md_or_zip();
+                    }
+                    if icon_button(ui, p, UiIcon::Database, 18.0, "SiYuan .sy.zip", false)
+                        .on_hover_text(
+                            "SiYuan-Export (.sy.zip) importieren: Dokumente werden als Markdown-Notizen übernommen, Bilder als Anhänge",
+                        )
+                        .clicked()
+                    {
+                        self.handle_import_siyuan_zip();
+                    }
+                    if icon_button(ui, p, UiIcon::ExportDay, 18.0, "Tag .md", false).clicked() {
+                        self.handle_export_day();
+                    }
+                    if icon_button(ui, p, UiIcon::ExportAll, 18.0, "Alle .md", false).clicked() {
+                        self.handle_export_all();
+                    }
+                    if icon_button(ui, p, UiIcon::ExportZip, 18.0, "Alle .zip", false)
+                        .on_hover_text(
+                            "Alle Notizen als einzelne .md-Dateien in einem ZIP-Archiv exportieren",
+                        )
+                        .clicked()
+                    {
+                        self.handle_export_zip();
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, p, UiIcon::Settings, 18.0, "Datenbank & Sync", false)
+                            .clicked()
+                        {
+                            self.settings_db_path_input =
+                                self.config.db_path.to_string_lossy().to_string();
+                            self.settings_error = None;
+                            self.show_settings = true;
+                        }
+                        if icon_button(ui, p, UiIcon::Refresh, 18.0, "Aktualisieren", false)
+                            .clicked()
+                        {
+                            if self.db.is_none() {
+                                let db_path = self.config.db_path.clone();
+                                self.connect_db(&db_path);
+                            } else {
+                                self.refresh_all();
+                                self.set_status("Datenbank aktualisiert.", false);
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_left_panel(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        egui::SidePanel::left("date_hierarchy_panel")
+            .resizable(true)
+            .default_width(310.0)
+            .min_width(250.0)
+            .max_width(460.0)
+            .frame(
+                Frame::new()
+                    .fill(p.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    draw_ui_icon(ui, 20.0, UiIcon::SidebarOverview, None);
+                    ui.label(
+                        RichText::new("Übersicht & Suche")
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                });
+                ui.add_space(8.0);
+
+                // Search input inside modern rounded container
+                let mut search_changed = false;
+                Frame::new()
+                    .fill(p.bg_input)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            draw_ui_icon(ui, 17.0, UiIcon::Search, None);
+                            let clear_reserve = if self.search_query.is_empty() { 0.0 } else { 28.0 };
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.search_query)
+                                    .frame(false)
+                                    .hint_text("Notizen durchsuchen...")
+                                    .desired_width(ui.available_width() - clear_reserve),
+                            );
+                            if resp.changed() {
+                                search_changed = true;
+                            }
+                            if !self.search_query.is_empty()
+                                && icon_only_button(
+                                    ui,
+                                    p,
+                                    UiIcon::Clear,
+                                    14.0,
+                                    Vec2::splat(24.0),
+                                    Some(p.text_muted),
+                                    p.bg_hover,
+                                    "Suche leeren",
+                                )
+                                .clicked()
+                            {
+                                self.search_query.clear();
+                                search_changed = true;
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+
+                // Symbol filter header + large symbol tiles
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Symbolfilter")
+                            .size(12.5)
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let all_active = self.symbol_filter.is_none();
+                        let pill_fill = if all_active { p.accent_soft } else { p.bg_card };
+                        let pill_stroke = if all_active {
+                            Stroke::new(1.3_f32, p.accent)
+                        } else {
+                            Stroke::new(1.0_f32, p.border)
+                        };
+                        let pill_text = if all_active { p.accent } else { p.text_muted };
+                        let btn = egui::Button::new(
+                            RichText::new("Alle").size(12.0).strong().color(pill_text),
+                        )
+                        .fill(pill_fill)
+                        .stroke(pill_stroke)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(44.0, 24.0));
+                        if ui.add(btn).clicked() {
+                            self.symbol_filter = None;
+                            search_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for sym in SYMBOLS {
+                        let active = self.symbol_filter.as_deref() == Some(sym.icon);
+                        if symbol_tile(
+                            ui,
+                            p,
+                            sym.icon,
+                            sym.label,
+                            active,
+                            Vec2::new(36.0, 34.0),
+                            23.0,
+                            p.bg_card,
+                        )
+                        .clicked()
+                        {
+                            if active {
+                                self.symbol_filter = None;
+                            } else {
+                                self.symbol_filter = Some(sym.icon.to_string());
+                            }
+                            search_changed = true;
+                        }
+                    }
+                });
+
+                if search_changed {
+                    self.refresh_all();
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                let filtering = !self.search_query.trim().is_empty() || self.symbol_filter.is_some();
+
+                if filtering {
+                    let hit_heading = if self.search_results.len() >= 200 {
+                        "Treffer (200+, Limit erreicht)".to_string()
+                    } else {
+                        format!("Treffer ({})", self.search_results.len())
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(hit_heading)
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let mut sort_changed = false;
+                            egui::ComboBox::from_id_salt("search_sort_combo")
+                                .selected_text(self.config.search_sort.label())
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for &s in SearchSort::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.config.search_sort,
+                                                s,
+                                                s.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            sort_changed = true;
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Sortierung der Treffer");
+                            if sort_changed {
+                                let _ = self.config.save();
+                                let mut hits = std::mem::take(&mut self.search_results);
+                                sort_search_results(&mut hits, self.config.search_sort);
+                                self.search_results = hits;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let mut jump_to: Option<NaiveDate> = None;
+                    let mut search_note_delete: Option<i64> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("search_results_scroll")
+                        .show(ui, |ui| {
+                            if self.search_results.is_empty() {
+                                ui.label(
+                                    RichText::new("Keine passenden Notizen gefunden.")
+                                        .color(p.text_muted),
+                                );
+                            }
+                            for note in &self.search_results {
+                                let preview: String = note
+                                    .content
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(44)
+                                    .collect();
+                                let is_sel = note.note_date == self.selected_date;
+                                let bg = if is_sel { p.accent_soft } else { p.bg_card };
+                                let border = if is_sel { p.accent } else { p.border_subtle };
+
+                                let resp = Frame::new()
+                                    .fill(bg)
+                                    .stroke(Stroke::new(1.0_f32, border))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            draw_symbol_icon(ui, 24.0, &note.symbol);
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} • {}",
+                                                        note.note_date.format("%d.%m.%Y"),
+                                                        note.note_time.format("%H:%M")
+                                                    ))
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(if is_sel {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_primary
+                                                    }),
+                                                );
+                                                ui.label(
+                                                    RichText::new(preview)
+                                                        .size(12.5)
+                                                        .color(p.text_muted),
+                                                );
+                                            });
+                                        });
+                                    })
+                                    .response
+                                    .interact(Sense::click());
+                                if resp.clicked() {
+                                    jump_to = Some(note.note_date);
+                                }
+                                resp.context_menu(|ui| {
+                                    if custom_icon_button(
+                                        ui,
+                                        p,
+                                        UiIcon::Delete,
+                                        16.0,
+                                        Some(p.danger),
+                                        "Notiz löschen",
+                                        Color32::TRANSPARENT,
+                                        p.danger_soft,
+                                        Stroke::NONE,
+                                        Stroke::NONE,
+                                        p.danger,
+                                        8,
+                                    )
+                                    .clicked()
+                                    {
+                                        search_note_delete = Some(note.id);
+                                        ui.close_menu();
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                    if let Some(d) = jump_to {
+                        self.select_date(d);
+                    }
+                    if let Some(note_id) = search_note_delete {
+                        self.delete_note(note_id);
+                    }
+                } else {
+                    // Date jump bar
+                    ui.horizontal(|ui| {
+                        if icon_only_button(
+                            ui,
+                            p,
+                            UiIcon::PrevDay,
+                            18.0,
+                            Vec2::splat(32.0),
+                            Some(p.accent),
+                            p.bg_hover,
+                            "Vorheriger Tag",
+                        )
+                        .clicked()
+                        {
+                            if let Some(prev) = self.selected_date.pred_opt() {
+                                self.select_date(prev);
+                            }
+                        }
+                        let jump_w = (ui.available_width() - 40.0).max(95.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.date_jump_input)
+                                .desired_width(jump_w)
+                                .hint_text("JJJJ-MM-TT"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            match NaiveDate::parse_from_str(self.date_jump_input.trim(), "%Y-%m-%d")
+                            {
+                                Ok(d) => self.select_date(d),
+                                Err(_) => self.set_status(
+                                    "Ungültiges Datum (Format JJJJ-MM-TT, z. B. 2026-12-02).",
+                                    true,
+                                ),
+                            }
+                        }
+                        if icon_only_button(
+                            ui,
+                            p,
+                            UiIcon::NextDay,
+                            18.0,
+                            Vec2::splat(32.0),
+                            Some(p.accent),
+                            p.bg_hover,
+                            "Nächster Tag",
+                        )
+                        .clicked()
+                        {
+                            if let Some(next) = self.selected_date.succ_opt() {
+                                self.select_date(next);
+                            }
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    let overview_newest_first =
+                        self.config.overview_sort == OverviewSort::NewestFirst;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Chronologische Übersicht")
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let sort_icon = if overview_newest_first {
+                                UiIcon::SortDesc
+                            } else {
+                                UiIcon::SortAsc
+                            };
+                            let sort_tip = format!(
+                                "Sortierung: {} (klicken zum Umschalten)",
+                                self.config.overview_sort.label()
+                            );
+                            if icon_only_button(
+                                ui,
+                                p,
+                                sort_icon,
+                                15.0,
+                                Vec2::new(28.0, 24.0),
+                                None,
+                                p.bg_hover,
+                                &sort_tip,
+                            )
+                            .clicked()
+                            {
+                                self.config.overview_sort = if overview_newest_first {
+                                    OverviewSort::OldestFirst
+                                } else {
+                                    OverviewSort::NewestFirst
+                                };
+                                let _ = self.config.save();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    // Build hierarchy: Year (desc) -> Month (desc) -> Days (desc)
+                    let mut tree: BTreeMap<i32, BTreeMap<u32, Vec<DaySummary>>> = BTreeMap::new();
+                    let today = Local::now().date_naive();
+                    let mut has_selected = false;
+
+                    for s in &self.date_summaries {
+                        if s.date == self.selected_date {
+                            has_selected = true;
+                        }
+                        tree.entry(s.date.year())
+                            .or_default()
+                            .entry(s.date.month())
+                            .or_default()
+                            .push(s.clone());
+                    }
+
+                    // Ensure selected_date appears in the tree even if empty so user sees where they are
+                    if !has_selected {
+                        tree.entry(self.selected_date.year())
+                            .or_default()
+                            .entry(self.selected_date.month())
+                            .or_default()
+                            .push(DaySummary {
+                                date: self.selected_date,
+                                count: 0,
+                            });
+                    }
+
+                    let mut clicked_date: Option<NaiveDate> = None;
+                    let mut day_delete_request: Option<(NaiveDate, usize)> = None;
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("date_tree_scroll")
+                        .show(ui, |ui| {
+                            let mut year_entries: Vec<(&i32, &BTreeMap<u32, Vec<DaySummary>>)> =
+                                tree.iter().collect();
+                            if overview_newest_first {
+                                year_entries.reverse();
+                            }
+                            for (&year, months) in year_entries {
+                                let year_total: usize = months
+                                    .values()
+                                    .flat_map(|days| days.iter())
+                                    .map(|d| d.count)
+                                    .sum();
+                                let year_open = self.expanded_years.contains(&year);
+                                let year_arrow = if year_open { "▾" } else { "▸" };
+                                if sidebar_tree_row(
+                                    ui,
+                                    p,
+                                    &format!("{year_arrow}  {year}"),
+                                    year_total,
+                                    None,
+                                    false,
+                                    14.5,
+                                    true,
+                                    30.0,
+                                )
+                                .clicked()
+                                {
+                                    if year_open {
+                                        self.expanded_years.remove(&year);
+                                    } else {
+                                        self.expanded_years.insert(year);
+                                    }
+                                }
+
+                                if year_open {
+                                    ui.indent(format!("yr_{year}"), |ui| {
+                                        let mut month_entries: Vec<(&u32, &Vec<DaySummary>)> =
+                                            months.iter().collect();
+                                        if overview_newest_first {
+                                            month_entries.reverse();
+                                        }
+                                        for (&month, days) in month_entries {
+                                            let month_total: usize =
+                                                days.iter().map(|d| d.count).sum();
+                                            let month_open =
+                                                self.expanded_months.contains(&(year, month));
+                                            let m_arrow = if month_open { "▾" } else { "▸" };
+                                            let m_name = german_month_name(month);
+
+                                            if sidebar_tree_row(
+                                                ui,
+                                                p,
+                                                &format!("{m_arrow}  {m_name}"),
+                                                month_total,
+                                                None,
+                                                false,
+                                                13.5,
+                                                false,
+                                                28.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                if month_open {
+                                                    self.expanded_months.remove(&(year, month));
+                                                } else {
+                                                    self.expanded_months.insert((year, month));
+                                                }
+                                            }
+
+                                            if month_open {
+                                                let mut sorted_days = days.clone();
+                                                if overview_newest_first {
+                                                    sorted_days
+                                                        .sort_by_key(|a| std::cmp::Reverse(a.date));
+                                                } else {
+                                                    sorted_days.sort_by_key(|a| a.date);
+                                                }
+                                                ui.indent(format!("mo_{year}_{month}"), |ui| {
+                                                    for day in sorted_days {
+                                                        let is_sel = day.date == self.selected_date;
+                                                        let is_today = day.date == today;
+                                                        let wd = german_weekday_name(
+                                                            day.date.weekday(),
+                                                        );
+                                                        let short_wd: String =
+                                                            wd.chars().take(2).collect();
+                                                        let label = format!(
+                                                            "{} ({short_wd})",
+                                                            day.date.format("%d.%m."),
+                                                        );
+                                                        let badge = if is_today {
+                                                            Some("Heute")
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let day_response = sidebar_tree_row(
+                                                            ui,
+                                                            p,
+                                                            &label,
+                                                            day.count,
+                                                            badge,
+                                                            is_sel,
+                                                            13.5,
+                                                            is_sel,
+                                                            29.0,
+                                                        );
+                                                        if day_response.clicked() {
+                                                            clicked_date = Some(day.date);
+                                                        }
+                                                        if day.count > 0 {
+                                                            day_response.context_menu(|ui| {
+                                                                let label = format!(
+                                                                    "Alle Notizen ({}) löschen",
+                                                                    day.count
+                                                                );
+                                                                if custom_icon_button(
+                                                                    ui,
+                                                                    p,
+                                                                    UiIcon::Delete,
+                                                                    16.0,
+                                                                    Some(p.danger),
+                                                                    &label,
+                                                                    Color32::TRANSPARENT,
+                                                                    p.danger_soft,
+                                                                    Stroke::NONE,
+                                                                    Stroke::NONE,
+                                                                    p.danger,
+                                                                    8,
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    day_delete_request =
+                                                                        Some((day.date, day.count));
+                                                                    ui.close_menu();
+                                                                }
+                                                            });
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+
+                    if let Some(d) = clicked_date {
+                        self.select_date(d);
+                    }
+                    if let Some((d, count)) = day_delete_request {
+                        self.select_date(d);
+                        self.pending_day_delete = Some((d, count));
+                    }
+                }
+            });
+    }
+
+    fn render_right_panel(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(p.bg_main)
+                    .inner_margin(Margin::symmetric(24, 18)),
+            )
+            .show(ctx, |ui| {
+                // Header
+                let weekday = german_weekday_name(self.selected_date.weekday());
+                let month = german_month_name(self.selected_date.month());
+                let date_title = format!(
+                    "{weekday}, {}. {month} {}",
+                    self.selected_date.day(),
+                    self.selected_date.year()
+                );
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(date_title)
+                            .size(25.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    let count_text = if self.day_notes.len() == 1 {
+                        "1 Eintrag".to_string()
+                    } else {
+                        format!("{} Einträge", self.day_notes.len())
+                    };
+                    render_pill(ui, &count_text, 12.5, p.accent, p.accent_soft, Some(p.accent_border));
+
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let (sort_icon, sort_label) = if self.config.sort_newest_first {
+                            (UiIcon::SortDesc, "Neueste zuerst")
+                        } else {
+                            (UiIcon::SortAsc, "Älteste zuerst")
+                        };
+                        if icon_button(ui, p, sort_icon, 17.5, sort_label, false).clicked() {
+                            self.config.sort_newest_first = !self.config.sort_newest_first;
+                            let _ = self.config.save();
+                            self.refresh_all();
+                        }
+                    });
+                });
+
+                ui.add_space(14.0);
+
+                // Composer Card
+                Frame::new()
+                    .fill(p.bg_card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(p.shadow)
+                    .inner_margin(Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            draw_ui_icon(ui, 18.0, UiIcon::Clock, None);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_time_str)
+                                    .desired_width(62.0),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Jetzt").size(13.0))
+                                        .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
+                                self.new_time_str = Local::now().format("%H:%M").to_string();
+                            }
+
+                            if icon_button(ui, p, UiIcon::Edit, 17.0, "Editor-Fenster", false)
+                                .on_hover_text(
+                                    "Notiz im frei vergrößerbaren Editor-Fenster schreiben",
+                                )
+                                .clicked()
+                            {
+                                self.open_editor_window(EditorWindowTarget::Composer);
+                            }
+
+                            ui.separator();
+
+                            // Active symbol preview pill
+                            Frame::new()
+                                .fill(p.accent_soft)
+                                .stroke(Stroke::new(1.0_f32, p.accent_border))
+                                .corner_radius(CornerRadius::same(9))
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        draw_symbol_icon(ui, 21.0, &self.new_symbol);
+                                        ui.label(
+                                            RichText::new(symbol_label(&self.new_symbol))
+                                                .size(13.0)
+                                                .strong()
+                                                .color(p.accent),
+                                        );
+                                    });
+                                });
+                        });
+
+                        ui.add_space(10.0);
+
+                        // Large symbol picker row
+                        render_symbol_picker(
+                            ui,
+                            p,
+                            &mut self.new_symbol,
+                            Vec2::splat(38.0),
+                            25.0,
+                            p.bg_input,
+                        );
+
+                        ui.add_space(10.0);
+
+                        // Code-Sprache wählen (leer = normale Markdown-Notiz)
+                        ui.horizontal(|ui| {
+                            draw_ui_icon(ui, 16.0, UiIcon::Document, None);
+                            ui.label(
+                                RichText::new("Sprache:")
+                                    .size(13.0)
+                                    .color(p.text_muted),
+                            );
+                            render_code_language_picker(
+                                ui,
+                                "composer_code_language",
+                                &mut self.new_code_language,
+                            );
+                            if !self.new_code_language.is_empty() {
+                                ui.label(
+                                    RichText::new("Code-Editor aktiv (Syntax-Hervorhebung)")
+                                        .size(12.0)
+                                        .color(p.accent),
+                                );
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        if self.new_code_language.is_empty() {
+                            Frame::new()
+                                .fill(p.bg_input)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    let editor_resp = ui.add(
+                                        egui::TextEdit::multiline(&mut self.new_content)
+                                            .frame(false)
+                                            .desired_rows(3)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Neue Tagesnotiz schreiben... (Markdown unterstützt, Strg+Enter zum Speichern)"),
+                                    );
+
+                                    if editor_resp.has_focus()
+                                        && ui.input(|i| {
+                                            i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                                        })
+                                    {
+                                        self.save_new_note();
+                                    }
+                                });
+                        } else {
+                            let colors = CodeColors::from_palette(
+                                p.is_dark,
+                                p.accent,
+                                p.success,
+                                p.text_muted,
+                                p.text_primary,
+                            );
+                            let code_resp = code_editor::code_edit_box(
+                                ui,
+                                "composer_code_editor",
+                                &self.new_code_language,
+                                &mut self.new_content,
+                                &colors,
+                                8,
+                                "Code einfügen... (Strg+Enter zum Speichern)",
+                            );
+                            if code_resp.has_focus()
+                                && ui.input(|i| {
+                                    i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                                })
+                            {
+                                self.save_new_note();
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if icon_button(ui, p, UiIcon::Paste, 17.0, "Einfügen", false)
+                                .on_hover_text(
+                                    "Text aus der Zwischenablage einfügen (ein Bild wird als Anhang hinzugefügt)",
+                                )
+                                .clicked()
+                            {
+                                self.paste_clipboard_text(PasteTarget::Composer);
+                            }
+                            if icon_button(ui, p, UiIcon::Paperclip, 17.0, "Anhang", false)
+                                .on_hover_text(
+                                    "Bilder, PDFs und andere Dokumente anhängen",
+                                )
+                                .clicked()
+                            {
+                                self.handle_add_pending_attachments();
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Tipp: # Überschrift, - Liste, [ ] Aufgabe, **Fett**, `Code`",
+                                )
+                                .size(12.0)
+                                .color(p.text_muted),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if primary_icon_button(
+                                    ui,
+                                    p,
+                                    UiIcon::Save,
+                                    18.5,
+                                    "Notiz speichern",
+                                )
+                                .clicked()
+                                {
+                                    self.save_new_note();
+                                }
+                            });
+                        });
+
+                        // Pending composer attachments
+                        if !self.pending_attachments.is_empty() {
+                            ui.add_space(8.0);
+                            let mut remove_idx: Option<usize> = None;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for (idx, pending) in
+                                    self.pending_attachments.iter().enumerate()
+                                {
+                                    let (icon, kind_label) = match pending.kind {
+                                        AttachmentKind::Image => (UiIcon::Picture, "Bild"),
+                                        AttachmentKind::Document => (UiIcon::Document, "Dokument"),
+                                    };
+                                    Frame::new()
+                                        .fill(p.bg_input)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                draw_ui_icon(ui, 16.0, icon, None);
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&pending.file_name)
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(p.text_primary),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{kind_label} • {}",
+                                                            format_size(pending.data.len() as i64)
+                                                        ))
+                                                        .size(10.5)
+                                                        .color(p.text_muted),
+                                                    );
+                                                });
+                                                if icon_only_button(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Clear,
+                                                    12.0,
+                                                    Vec2::new(22.0, 22.0),
+                                                    Some(p.danger),
+                                                    p.danger_soft,
+                                                    "Anhang entfernen",
+                                                )
+                                                .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                            if let Some(idx) = remove_idx {
+                                self.pending_attachments.remove(idx);
+                            }
+                        }
+                    });
+
+                ui.add_space(16.0);
+
+                // Notes List
+                let notes_snapshot = self.day_notes.clone();
+                let mut action_delete: Option<i64> = None;
+                let mut action_save_edit: Option<i64> = None;
+                let mut action_copy: Option<String> = None;
+                let mut action_attach: Option<i64> = None;
+                let mut action_open_attachment: Option<i64> = None;
+                let mut action_delete_attachment: Option<i64> = None;
+                let mut action_edit_note: Option<Note> = None;
+                let mut action_open_editor: Option<Note> = None;
+
+                egui::ScrollArea::vertical()
+                    .id_salt("day_notes_scroll")
+                    .show(ui, |ui| {
+                        if notes_snapshot.is_empty() {
+                            Frame::new()
+                                .fill(p.bg_card)
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::same(32))
+                                .show(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        Frame::new()
+                                            .fill(p.accent_soft)
+                                            .corner_radius(CornerRadius::same(18))
+                                            .inner_margin(Margin::same(14))
+                                            .show(ui, |ui| {
+                                                draw_symbol_icon(ui, 42.0, "📝");
+                                            });
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new("Noch keine Notizen für diesen Tag.")
+                                                .size(16.5)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "Erstelle oben eine neue Notiz oder importiere eine .md-Datei.",
+                                            )
+                                            .size(13.0)
+                                            .color(p.text_muted),
+                                        );
+                                    });
+                                });
+                            return;
+                        }
+
+                        for note in &notes_snapshot {
+                            let is_editing = self.editing_id == Some(note.id);
+                            let note_response = Frame::new()
+                                .fill(p.bg_card)
+                                .stroke(Stroke::new(
+                                    if is_editing { 1.6_f32 } else { 1.0_f32 },
+                                    if is_editing { p.accent } else { p.border_subtle },
+                                ))
+                                .corner_radius(CornerRadius::same(14))
+                                .shadow(p.shadow)
+                                .inner_margin(Margin::same(16))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        // Prominent large colored symbol badge
+                                        let (badge_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(44.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect(
+                                            badge_rect,
+                                            CornerRadius::same(11),
+                                            p.accent_soft,
+                                            Stroke::new(1.0_f32, p.accent_border),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let icon_rect = Rect::from_center_size(
+                                            badge_rect.center(),
+                                            Vec2::splat(29.0),
+                                        );
+                                        paint_symbol_icon(ui.painter(), icon_rect, &note.symbol);
+
+                                        ui.add_space(4.0);
+
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(symbol_label(&note.symbol))
+                                                        .size(14.5)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                );
+                                                Frame::new()
+                                                    .fill(p.accent_soft)
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .inner_margin(Margin::symmetric(8, 3))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                                            draw_ui_icon(
+                                                                ui,
+                                                                14.0,
+                                                                UiIcon::Clock,
+                                                                None,
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    note.note_time
+                                                                        .format("%H:%M")
+                                                                        .to_string(),
+                                                                )
+                                                                .size(12.5)
+                                                                .strong()
+                                                                .color(p.accent),
+                                                            );
+                                                        });
+                                                    });
+                                            });
+                                            if self.config.show_author && !note.author.is_empty() {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    draw_ui_icon(ui, 13.0, UiIcon::User, None);
+                                                    ui.label(
+                                                        RichText::new(&note.author)
+                                                            .size(12.0)
+                                                            .color(p.text_muted),
+                                                    );
+                                                });
+                                            }
+                                        });
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if icon_only_button(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Paperclip,
+                                                    17.5,
+                                                    Vec2::new(34.0, 32.0),
+                                                    None,
+                                                    p.bg_hover,
+                                                    "Bilder/PDFs/Dokumente anhängen",
+                                                )
+                                                .clicked()
+                                                {
+                                                    action_attach = Some(note.id);
+                                                }
+                                                if icon_only_button(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Delete,
+                                                    18.5,
+                                                    Vec2::new(34.0, 32.0),
+                                                    Some(p.danger),
+                                                    p.danger_soft,
+                                                    "Notiz löschen",
+                                                )
+                                                .clicked()
+                                                {
+                                                    action_delete = Some(note.id);
+                                                }
+                                                if icon_only_button(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Copy,
+                                                    18.5,
+                                                    Vec2::new(34.0, 32.0),
+                                                    None,
+                                                    p.bg_hover,
+                                                    "In Zwischenablage kopieren",
+                                                )
+                                                .clicked()
+                                                {
+                                                    action_copy = Some(note.content.clone());
+                                                }
+                                                if is_editing {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new("Abbrechen")
+                                                                .corner_radius(CornerRadius::same(9)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.editing_id = None;
+                                                    }
+                                                } else if icon_button(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Edit,
+                                                    17.0,
+                                                    "Bearbeiten",
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.begin_note_edit(note);
+                                                    self.open_editor_window(
+                                                        EditorWindowTarget::EditNote(note.id),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(10.0);
+
+                                    if is_editing {
+                                        ui.horizontal_wrapped(|ui| {
+                                            draw_ui_icon(ui, 16.5, UiIcon::Clock, None);
+                                            ui.label(
+                                                RichText::new("Datum:")
+                                                    .size(13.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.edit_date_str,
+                                                )
+                                                .desired_width(96.0)
+                                                .hint_text("JJJJ-MM-TT"),
+                                            );
+                                            ui.label(
+                                                RichText::new("Uhrzeit:")
+                                                    .size(13.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.edit_time_str)
+                                                    .desired_width(62.0),
+                                            );
+                                            if icon_only_button(
+                                                ui,
+                                                p,
+                                                UiIcon::Paste,
+                                                15.0,
+                                                Vec2::new(28.0, 26.0),
+                                                None,
+                                                p.bg_hover,
+                                                "Text aus der Zwischenablage einfügen",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.paste_clipboard_text(PasteTarget::Edit);
+                                            }
+                                            if icon_only_button(
+                                                ui,
+                                                p,
+                                                UiIcon::Edit,
+                                                15.0,
+                                                Vec2::new(28.0, 26.0),
+                                                None,
+                                                p.bg_hover,
+                                                "Im frei vergrößerbaren Editor-Fenster bearbeiten",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.open_editor_window(
+                                                    EditorWindowTarget::EditNote(note.id),
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(8.0);
+                                        render_symbol_picker(
+                                            ui,
+                                            p,
+                                            &mut self.edit_symbol,
+                                            Vec2::splat(36.0),
+                                            23.5,
+                                            p.bg_input,
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            draw_ui_icon(ui, 16.0, UiIcon::Document, None);
+                                            ui.label(
+                                                RichText::new("Sprache:")
+                                                    .size(13.0)
+                                                    .color(p.text_muted),
+                                            );
+                                            render_code_language_picker(
+                                                ui,
+                                                "edit_code_language",
+                                                &mut self.edit_code_language,
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        if self.edit_code_language.is_empty() {
+                                            Frame::new()
+                                                .fill(p.bg_input)
+                                                .stroke(Stroke::new(1.0_f32, p.border))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(Margin::symmetric(12, 10))
+                                                .show(ui, |ui| {
+                                                    let edit_resp = ui.add(
+                                                        egui::TextEdit::multiline(
+                                                            &mut self.edit_content,
+                                                        )
+                                                        .frame(false)
+                                                        .desired_rows(4)
+                                                        .desired_width(f32::INFINITY),
+                                                    );
+                                                    if edit_resp.has_focus()
+                                                        && ui.input(|i| {
+                                                            i.modifiers.ctrl
+                                                                && i.key_pressed(egui::Key::Enter)
+                                                        })
+                                                    {
+                                                        action_save_edit = Some(note.id);
+                                                    }
+                                                });
+                                        } else {
+                                            let colors = CodeColors::from_palette(
+                                                p.is_dark,
+                                                p.accent,
+                                                p.success,
+                                                p.text_muted,
+                                                p.text_primary,
+                                            );
+                                            let code_resp = code_editor::code_edit_box(
+                                                ui,
+                                                "edit_code_editor",
+                                                &self.edit_code_language,
+                                                &mut self.edit_content,
+                                                &colors,
+                                                10,
+                                                "Code bearbeiten... (Strg+Enter zum Speichern)",
+                                            );
+                                            if code_resp.has_focus()
+                                                && ui.input(|i| {
+                                                    i.modifiers.ctrl
+                                                        && i.key_pressed(egui::Key::Enter)
+                                                })
+                                            {
+                                                action_save_edit = Some(note.id);
+                                            }
+                                        }
+                                        ui.add_space(8.0);
+                                        if primary_icon_button(
+                                            ui,
+                                            p,
+                                            UiIcon::Check,
+                                            17.5,
+                                            "Änderungen speichern",
+                                        )
+                                        .clicked()
+                                        {
+                                            action_save_edit = Some(note.id);
+                                        }
+                                    } else if !note.code_language.is_empty() {
+                                        ui.horizontal(|ui| {
+                                            draw_ui_icon(ui, 15.0, UiIcon::Document, None);
+                                            Frame::new()
+                                                .fill(p.accent_soft)
+                                                .stroke(Stroke::new(1.0_f32, p.accent_border))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(8, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(code_editor::language_label(
+                                                            &note.code_language,
+                                                        ))
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(p.accent),
+                                                    );
+                                                });
+                                        });
+                                        ui.add_space(4.0);
+                                        let colors = CodeColors::from_palette(
+                                            p.is_dark,
+                                            p.accent,
+                                            p.success,
+                                            p.text_muted,
+                                            p.text_primary,
+                                        );
+                                        egui::ScrollArea::vertical()
+                                            .max_height(320.0)
+                                            .id_salt(("code_preview", note.id))
+                                            .show(ui, |ui| {
+                                                code_editor::render_code_preview(
+                                                    ui,
+                                                    &note.code_language,
+                                                    &note.content,
+                                                    &colors,
+                                                );
+                                            });
+                                    } else {
+                                        render_markdown_preview(ui, &note.content, p);
+                                    }
+
+                                    if !is_editing {
+                                        if let Some(atts) =
+                                            self.note_attachments.get(&note.id).cloned()
+                                        {
+                                            if !atts.is_empty() {
+                                                ui.add_space(8.0);
+                                                render_attachments(
+                                                    ui,
+                                                    p,
+                                                    &atts,
+                                                    &mut self.attachment_textures,
+                                                    &mut self.failed_image_attachments,
+                                                    self.db.as_ref(),
+                                                    &mut action_open_attachment,
+                                                    &mut action_delete_attachment,
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+
+                            if !is_editing {
+                                let card_resp = note_response.response.interact(Sense::click());
+                                if card_resp.double_clicked() {
+                                    action_open_editor = Some(note.clone());
+                                }
+                                card_resp.context_menu(|ui| {
+                                    if custom_icon_button(
+                                        ui,
+                                        p,
+                                        UiIcon::Edit,
+                                        16.0,
+                                        None,
+                                        "Bearbeiten",
+                                        Color32::TRANSPARENT,
+                                        p.bg_hover,
+                                        Stroke::NONE,
+                                        Stroke::NONE,
+                                        p.text_primary,
+                                        8,
+                                    )
+                                    .clicked()
+                                    {
+                                        action_edit_note = Some(note.clone());
+                                        ui.close_menu();
+                                    }
+                                    if custom_icon_button(
+                                            ui,
+                                            p,
+                                            UiIcon::Copy,
+                                            16.0,
+                                            None,
+                                            "Inhalt kopieren",
+                                            Color32::TRANSPARENT,
+                                            p.bg_hover,
+                                            Stroke::NONE,
+                                            Stroke::NONE,
+                                            p.text_primary,
+                                            8,
+                                        )
+                                        .clicked()
+                                        {
+                                            action_copy = Some(note.content.clone());
+                                            ui.close_menu();
+                                        }
+                                        if custom_icon_button(
+                                            ui,
+                                            p,
+                                            UiIcon::Paperclip,
+                                            16.0,
+                                            None,
+                                            "Anhang hinzufügen",
+                                            Color32::TRANSPARENT,
+                                            p.bg_hover,
+                                            Stroke::NONE,
+                                            Stroke::NONE,
+                                            p.text_primary,
+                                            8,
+                                        )
+                                        .clicked()
+                                        {
+                                            action_attach = Some(note.id);
+                                            ui.close_menu();
+                                        }
+                                        if custom_icon_button(
+                                            ui,
+                                            p,
+                                            UiIcon::Delete,
+                                            16.0,
+                                            Some(p.danger),
+                                            "Notiz löschen",
+                                            Color32::TRANSPARENT,
+                                            p.danger_soft,
+                                            Stroke::NONE,
+                                            Stroke::NONE,
+                                            p.danger,
+                                            8,
+                                        )
+                                        .clicked()
+                                        {
+                                            action_delete = Some(note.id);
+                                            ui.close_menu();
+                                        }
+                                    });
+                            }
+                            ui.add_space(10.0);
+                        }
+                    });
+
+                if let Some(id) = action_delete {
+                    self.delete_note(id);
+                }
+                if let Some(note) = action_edit_note {
+                    self.begin_note_edit(&note);
+                }
+                if let Some(note) = action_open_editor {
+                    self.begin_note_edit(&note);
+                    self.open_editor_window(EditorWindowTarget::EditNote(note.id));
+                }
+                if let Some(id) = action_save_edit {
+                    self.save_edited_note(id);
+                }
+                if let Some(text) = action_copy {
+                    ctx.copy_text(text);
+                    self.set_status("Notiz in die Zwischenablage kopiert.", false);
+                }
+                if let Some(note_id) = action_attach {
+                    self.handle_add_attachments_to_note(note_id);
+                }
+                if let Some(attachment_id) = action_open_attachment {
+                    self.open_attachment(attachment_id);
+                }
+                if let Some(attachment_id) = action_delete_attachment {
+                    self.delete_attachment(attachment_id);
+                }
+            });
+    }
+
+    /// Monatskalender: Grid mit Termin- und Notiz-Badges pro Tag.
+    /// Wissensdatenbank: Artikelliste links, Artikelansicht/Editor rechts.
+    fn render_wiki_view(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        egui::SidePanel::left("wiki_list_panel")
+            .resizable(true)
+            .default_width(300.0)
+            .min_width(220.0)
+            .max_width(440.0)
+            .frame(
+                Frame::new()
+                    .fill(p.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    draw_ui_icon(ui, 20.0, UiIcon::Book, None);
+                    ui.label(
+                        RichText::new("Wissen")
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, p, UiIcon::PlusNew, 17.0, "Neuer Artikel", false)
+                            .on_hover_text("Neuen Artikel anlegen")
+                            .clicked()
+                        {
+                            self.wiki_start_new(None);
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                let mut search_changed = false;
+                Frame::new()
+                    .fill(p.bg_input)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            draw_ui_icon(ui, 17.0, UiIcon::Search, None);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.wiki_query)
+                                    .frame(false)
+                                    .hint_text("Artikel durchsuchen...")
+                                    .desired_width(ui.available_width()),
+                            );
+                            if resp.changed() {
+                                search_changed = true;
+                            }
+                        });
+                    });
+                if search_changed {
+                    self.refresh_wiki();
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("{} Artikel", self.wiki_articles.len()))
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
+                ui.add_space(4.0);
+
+                let mut action_open: Option<i64> = None;
+                let mut action_delete: Option<i64> = None;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.wiki_articles.is_empty() {
+                        ui.label(
+                            RichText::new(if self.wiki_query.trim().is_empty() {
+                                "Noch keine Artikel angelegt."
+                            } else {
+                                "Keine Artikel gefunden."
+                            })
+                            .size(13.0)
+                            .color(p.text_muted),
+                        );
+                    }
+                    for article in &self.wiki_articles {
+                        let selected = self.wiki_current_id == Some(article.id);
+                        let label = if article.category.is_empty() {
+                            article.title.clone()
+                        } else {
+                            format!("{}  ·  {}", article.title, article.category)
+                        };
+                        let resp = ui.selectable_label(
+                            selected,
+                            RichText::new(label).size(13.0).color(p.text_primary),
+                        );
+                        if resp.clicked() {
+                            action_open = Some(article.id);
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Löschen").clicked() {
+                                action_delete = Some(article.id);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                });
+
+                if let Some(id) = action_open {
+                    self.wiki_open(id);
+                }
+                if let Some(id) = action_delete {
+                    self.wiki_delete_current(id);
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg_main).inner_margin(Margin::same(22)))
+            .show(ctx, |ui| {
+                if self.wiki_editing {
+                    self.render_wiki_edit_form(ui, p);
+                } else if let Some(article) = self.wiki_current.clone() {
+                    self.render_wiki_article(ui, p, &article);
+                } else {
+                    self.render_wiki_empty(ui, p);
+                }
+            });
+    }
+
+    /// Bearbeiten-Formular für einen neuen oder bestehenden Artikel.
+    fn render_wiki_edit_form(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        if let Some(title) = &self.wiki_pending_new_title {
+            ui.label(
+                RichText::new(format!("Neuer Artikel: „{title}“"))
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+            ui.add_space(4.0);
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Titel:").size(13.0).color(p.text_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.wiki_edit_title)
+                    .desired_width(340.0)
+                    .hint_text("Artikeltitel, z. B. „Rust (Programmiersprache)“"),
+            );
+            ui.add_space(12.0);
+            ui.label(RichText::new("Kategorie:").size(13.0).color(p.text_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.wiki_edit_category)
+                    .desired_width(200.0)
+                    .hint_text("z. B. Programmierung"),
+            );
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "Markdown erlaubt. [[Doppelklammern]] verlinken andere Artikel (Klick legt fehlende an).",
+            )
+            .size(11.5)
+            .color(p.text_muted),
+        );
+        ui.add_space(6.0);
+
+        let save_shortcut = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.wiki_edit_content)
+                    .desired_width(ui.available_width())
+                    .desired_rows(20)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("Artikelinhalt schreiben..."),
+            );
+        });
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            let save = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Speichern").size(14.0).strong().color(Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(110.0, 30.0)),
+                )
+                .on_hover_text("Strg+Enter speichert ebenfalls");
+            if save.clicked() || save_shortcut {
+                self.wiki_save();
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Abbrechen").size(14.0))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(110.0, 30.0)),
+                )
+                .clicked()
+            {
+                self.wiki_cancel_edit();
+            }
+        });
+    }
+
+    /// Artikelansicht: Titel, Metadaten, Markdown-Inhalt, Verweise und Backlinks.
+    fn render_wiki_article(&mut self, ui: &mut egui::Ui, p: &ThemePalette, article: &Article) {
+        ui.horizontal(|ui| {
+            if icon_button(ui, p, UiIcon::Edit, 17.0, "Bearbeiten", false)
+                .on_hover_text("Artikel bearbeiten")
+                .clicked()
+            {
+                self.wiki_begin_edit();
+            }
+            if icon_button(ui, p, UiIcon::Delete, 17.0, "Löschen", false)
+                .on_hover_text("Artikel löschen")
+                .clicked()
+            {
+                self.wiki_delete_current(article.id);
+            }
+        });
+        ui.add_space(2.0);
+
+        ui.label(
+            RichText::new(&article.title)
+                .size(23.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if !article.category.is_empty() {
+                Frame::new()
+                    .fill(p.bg_input)
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&article.category)
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    });
+            }
+            ui.label(
+                RichText::new(format!("Zuletzt geändert: {}", article.updated_at))
+                    .size(11.0)
+                    .color(p.text_muted),
+            );
+        });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        let mut clicked_links: Vec<String> = Vec::new();
+        render_wiki_body(ui, &article.content, p, &mut clicked_links);
+        ui.add_space(8.0);
+
+        let outgoing = extract_wikilinks(&article.content);
+        if !outgoing.is_empty() {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Verweise")
+                    .size(13.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            for target in outgoing {
+                if ui
+                    .link(RichText::new(target.clone()).size(13.0).color(p.accent))
+                    .clicked()
+                {
+                    clicked_links.push(target);
+                }
+            }
+        }
+
+        let backlinks = self.wiki_backlinks.clone();
+        if !backlinks.is_empty() {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Wird verlinkt von")
+                    .size(13.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            for link in backlinks {
+                if ui
+                    .link(RichText::new(link.title.clone()).size(13.0).color(p.accent))
+                    .clicked()
+                {
+                    clicked_links.push(link.title);
+                }
+            }
+        }
+
+        for target in clicked_links {
+            self.wiki_navigate(&target);
+        }
+    }
+
+    /// Startseite, wenn kein Artikel geöffnet ist.
+    fn render_wiki_empty(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(48.0);
+            draw_ui_icon(ui, 48.0, UiIcon::Book, Some(p.accent));
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Wissensdatenbank")
+                    .size(22.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Lege Artikel zu deinen Themen an, verlinke sie mit [[Doppelklammern]]\nwie in Wikipedia und finde alles über die Suche und Backlinks wieder.",
+                )
+                .size(13.5)
+                .color(p.text_muted),
+            );
+            ui.add_space(16.0);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Neuer Artikel")
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(150.0, 32.0)),
+                )
+                .clicked()
+            {
+                self.wiki_start_new(None);
+            }
+        });
+    }
+
+    fn render_calendar_view(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let today = Local::now().date_naive();
+        let (year, month) = self.calendar_month;
+        let selected = self.selected_date;
+
+        let note_counts: HashMap<NaiveDate, usize> = self
+            .date_summaries
+            .iter()
+            .map(|s| (s.date, s.count))
+            .collect();
+        let mut appts_by_date: HashMap<NaiveDate, Vec<Appointment>> = HashMap::new();
+        for appt in &self.month_appointments {
+            appts_by_date
+                .entry(appt.appt_date)
+                .or_default()
+                .push(appt.clone());
+        }
+
+        let mut nav: i32 = 0;
+        let mut action_go_today = false;
+        let mut action_select_day: Option<NaiveDate> = None;
+        let mut action_new_appt = false;
+        let mut action_new_note = false;
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(p.bg_main)
+                    .inner_margin(Margin::symmetric(24, 18)),
+            )
+            .show(ctx, |ui| {
+                // Kopfzeile mit Monatsnavigation
+                ui.horizontal(|ui| {
+                    if icon_only_button(
+                        ui,
+                        p,
+                        UiIcon::PrevDay,
+                        16.0,
+                        Vec2::new(30.0, 30.0),
+                        None,
+                        p.bg_hover,
+                        "Vorheriger Monat",
+                    )
+                    .clicked()
+                    {
+                        nav = -1;
+                    }
+                    if icon_only_button(
+                        ui,
+                        p,
+                        UiIcon::NextDay,
+                        16.0,
+                        Vec2::new(30.0, 30.0),
+                        None,
+                        p.bg_hover,
+                        "Nächster Monat",
+                    )
+                    .clicked()
+                    {
+                        nav = 1;
+                    }
+                    ui.label(
+                        RichText::new(format!("{} {}", german_month_name(month), year))
+                            .size(22.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Heute").size(13.0))
+                                .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        action_go_today = true;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, p, UiIcon::PlusNew, 16.5, "Notiz", false)
+                            .on_hover_text(
+                                "Neue Notiz für den ausgewählten Tag im Editor-Fenster",
+                            )
+                            .clicked()
+                        {
+                            action_new_note = true;
+                        }
+                        if primary_icon_button(ui, p, UiIcon::PlusNew, 16.5, "Termin").clicked() {
+                            action_new_appt = true;
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+
+                let Some(first) = NaiveDate::from_ymd_opt(year, month, 1) else {
+                    return;
+                };
+                let spacing = 6.0;
+                let cell_w = ((ui.available_width() - spacing * 6.0) / 7.0).max(72.0);
+                let cell_h = 96.0;
+                let offset = first.weekday().num_days_from_monday() as usize;
+                let days_in_month = month_end(year, month).day() as usize;
+                let rows = (offset + days_in_month + 6) / 7;
+
+                // Wochentags-Kopfzeile (Woche beginnt Montag)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(spacing, 0.0);
+                    for name in ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"] {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(cell_w, 20.0), Sense::hover());
+                        let galley = ui.painter().layout_no_wrap(
+                            name.to_string(),
+                            FontId::proportional(11.5),
+                            p.text_muted,
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                rect.center().x - galley.size().x * 0.5,
+                                rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            p.text_muted,
+                        );
+                    }
+                });
+                ui.add_space(2.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("calendar_grid_scroll")
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(spacing, spacing);
+                        for row in 0..rows {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(spacing, spacing);
+                                for col in 0..7 {
+                                    let idx = row * 7 + col;
+                                    let day_offset = idx as i64 - offset as i64;
+                                    let date = first + chrono::Duration::days(day_offset);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(cell_w, cell_h),
+                                        Sense::click(),
+                                    );
+
+                                    let is_selected = date == selected;
+                                    let is_today = date == today;
+                                    let in_month =
+                                        date.month() == month && date.year() == year;
+                                    let (fill, stroke) = if is_selected {
+                                        (p.accent_soft, Stroke::new(1.6_f32, p.accent))
+                                    } else if is_today {
+                                        (p.bg_card, Stroke::new(1.4_f32, p.accent_border))
+                                    } else if resp.hovered() {
+                                        (p.bg_hover, Stroke::new(1.0_f32, p.border))
+                                    } else {
+                                        (p.bg_card, Stroke::new(1.0_f32, p.border_subtle))
+                                    };
+                                    ui.painter().rect(
+                                        rect,
+                                        CornerRadius::same(10),
+                                        fill,
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    // Tageszahl (heute mit Akzent-Badge)
+                                    let day_col = if is_selected {
+                                        p.accent
+                                    } else if in_month {
+                                        p.text_primary
+                                    } else {
+                                        p.text_muted
+                                    };
+                                    let day_galley = ui.painter().layout_no_wrap(
+                                        date.day().to_string(),
+                                        FontId::proportional(14.0),
+                                        if is_today { Color32::WHITE } else { day_col },
+                                    );
+                                    if is_today {
+                                        let badge_w = day_galley.size().x + 12.0;
+                                        let badge = Rect::from_min_size(
+                                            pos2(rect.left() + 6.0, rect.top() + 6.0),
+                                            Vec2::new(badge_w, 20.0),
+                                        );
+                                        ui.painter()
+                                            .rect_filled(badge, CornerRadius::same(7), p.accent);
+                                        ui.painter().galley(
+                                            pos2(
+                                                badge.left() + 6.0,
+                                                badge.center().y - day_galley.size().y * 0.5,
+                                            ),
+                                            day_galley,
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        ui.painter().galley(
+                                            pos2(rect.left() + 8.0, rect.top() + 8.0),
+                                            day_galley,
+                                            day_col,
+                                        );
+                                    }
+
+                                    // Termin-Balken (max. 2 sichtbar)
+                                    let appts = appts_by_date.get(&date);
+                                    let mut bar_y = rect.top() + 32.0;
+                                    if let Some(list) = appts {
+                                        for appt in list.iter().take(2) {
+                                            if bar_y + 15.0 > rect.bottom() - 22.0 {
+                                                break;
+                                            }
+                                            let bar_rect = Rect::from_min_size(
+                                                pos2(rect.left() + 6.0, bar_y),
+                                                Vec2::new(rect.width() - 12.0, 15.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                bar_rect,
+                                                CornerRadius::same(4),
+                                                p.accent_soft,
+                                            );
+                                            let label = format!(
+                                                "{} {}",
+                                                appt.start_time.format("%H:%M"),
+                                                appt.title
+                                            );
+                                            let galley = fit_text(
+                                                ui.painter(),
+                                                label,
+                                                FontId::proportional(10.5),
+                                                p.accent,
+                                                bar_rect.width() - 8.0,
+                                            );
+                                            ui.painter().galley(
+                                                pos2(
+                                                    bar_rect.left() + 4.0,
+                                                    bar_rect.center().y - galley.size().y * 0.5,
+                                                ),
+                                                galley,
+                                                p.accent,
+                                            );
+                                            bar_y += 18.0;
+                                        }
+                                        if list.len() > 2 && bar_y + 12.0 <= rect.bottom() - 4.0
+                                        {
+                                            let more = fit_text(
+                                                ui.painter(),
+                                                format!("+{} weitere", list.len() - 2),
+                                                FontId::proportional(10.0),
+                                                p.text_muted,
+                                                rect.width() - 16.0,
+                                            );
+                                            ui.painter()
+                                                .galley(pos2(rect.left() + 7.0, bar_y), more, p.text_muted);
+                                        }
+                                    }
+
+                                    // Notizanzahl unten rechts
+                                    let note_count =
+                                        note_counts.get(&date).copied().unwrap_or(0);
+                                    if note_count > 0 {
+                                        let pill_col = if is_selected {
+                                            p.accent
+                                        } else {
+                                            p.text_muted
+                                        };
+                                        let galley = ui.painter().layout_no_wrap(
+                                            format!("📝 {note_count}"),
+                                            FontId::proportional(10.5),
+                                            pill_col,
+                                        );
+                                        let pill_w = galley.size().x + 10.0;
+                                        let pill_rect = Rect::from_min_size(
+                                            pos2(
+                                                rect.right() - pill_w - 6.0,
+                                                rect.bottom() - 22.0,
+                                            ),
+                                            Vec2::new(pill_w, 16.0),
+                                        );
+                                        ui.painter()
+                                            .rect_filled(pill_rect, CornerRadius::same(8), p.bg_input);
+                                        ui.painter().galley(
+                                            pos2(
+                                                pill_rect.left() + 5.0,
+                                                pill_rect.center().y - galley.size().y * 0.5,
+                                            ),
+                                            galley,
+                                            pill_col,
+                                        );
+                                    }
+
+                                    if resp.clicked() {
+                                        action_select_day = Some(date);
+                                    }
+                                }
+                            });
+                        }
+                    });
+            });
+
+        if nav != 0 {
+            self.shift_calendar_month(nav);
+        }
+        if action_go_today {
+            let today = Local::now().date_naive();
+            self.select_date(today);
+        }
+        if let Some(date) = action_select_day {
+            self.select_date(date);
+        }
+        if action_new_appt {
+            let selected = self.selected_date;
+            self.open_new_appointment(selected);
+        }
+        if action_new_note {
+            self.open_editor_window(EditorWindowTarget::Composer);
+        }
+    }
+
+    /// Rechtes Panel des Kalenders: Termine und Notizen des ausgewählten Tages.
+    fn render_calendar_day_panel(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let selected = self.selected_date;
+        let appointments = self.day_appointments.clone();
+        let notes = self.day_notes.clone();
+        let show_author = self.config.show_author;
+
+        let mut action_new_appt = false;
+        let mut action_new_note = false;
+        let mut action_edit_appt: Option<Appointment> = None;
+        let mut action_delete_appt: Option<i64> = None;
+        let mut action_edit_note: Option<Note> = None;
+
+        egui::SidePanel::right("calendar_day_panel")
+            .resizable(true)
+            .default_width(360.0)
+            .min_width(300.0)
+            .max_width(540.0)
+            .frame(
+                Frame::new()
+                    .fill(p.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                let weekday = german_weekday_name(selected.weekday());
+                ui.label(
+                    RichText::new(format!(
+                        "{weekday}, {}. {} {}",
+                        selected.day(),
+                        german_month_name(selected.month()),
+                        selected.year()
+                    ))
+                    .size(17.0)
+                    .strong()
+                    .color(p.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    render_pill(
+                        ui,
+                        &format!("{} Termin(e)", appointments.len()),
+                        11.5,
+                        p.accent,
+                        p.accent_soft,
+                        Some(p.accent_border),
+                    );
+                    render_pill(
+                        ui,
+                        &format!("{} Notiz(en)", notes.len()),
+                        11.5,
+                        p.text_muted,
+                        p.bg_input,
+                        None,
+                    );
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_icon_button(ui, p, UiIcon::PlusNew, 16.0, "Termin").clicked() {
+                        action_new_appt = true;
+                    }
+                    if icon_button(ui, p, UiIcon::PlusNew, 16.0, "Notiz", false)
+                        .on_hover_text("Neue Notiz im frei vergrößerbaren Editor-Fenster")
+                        .clicked()
+                    {
+                        action_new_note = true;
+                    }
+                });
+                ui.add_space(10.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("calendar_day_scroll")
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Termine")
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        if appointments.is_empty() {
+                            ui.label(
+                                RichText::new("Keine Termine an diesem Tag.")
+                                    .size(12.5)
+                                    .color(p.text_muted),
+                            );
+                        }
+                        for appt in &appointments {
+                            ui.add_space(6.0);
+                            let time_label = match appt.end_time {
+                                Some(end) => format!(
+                                    "{} – {}",
+                                    appt.start_time.format("%H:%M"),
+                                    end.format("%H:%M")
+                                ),
+                                None => appt.start_time.format("%H:%M").to_string(),
+                            };
+                            Frame::new()
+                                .fill(p.bg_card)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        Frame::new()
+                                            .fill(p.accent_soft)
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(Margin::symmetric(8, 3))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(&time_label)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(p.accent),
+                                                );
+                                            });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if icon_only_button(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Delete,
+                                                    15.0,
+                                                    Vec2::new(26.0, 24.0),
+                                                    Some(p.danger),
+                                                    p.danger_soft,
+                                                    "Termin löschen",
+                                                )
+                                                .clicked()
+                                                {
+                                                    action_delete_appt = Some(appt.id);
+                                                }
+                                                if icon_only_button(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Edit,
+                                                    15.0,
+                                                    Vec2::new(26.0, 24.0),
+                                                    None,
+                                                    p.bg_hover,
+                                                    "Termin bearbeiten",
+                                                )
+                                                .clicked()
+                                                {
+                                                    action_edit_appt = Some(appt.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(&appt.title)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    if !appt.details.trim().is_empty() {
+                                        egui::ScrollArea::vertical()
+                                            .max_height(120.0)
+                                            .id_salt(("appt_details", appt.id))
+                                            .show(ui, |ui| {
+                                                render_markdown_preview(ui, &appt.details, p);
+                                            });
+                                    }
+                                });
+                        }
+
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        ui.label(
+                            RichText::new("Notizen")
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        if notes.is_empty() {
+                            ui.label(
+                                RichText::new("Keine Notizen an diesem Tag.")
+                                    .size(12.5)
+                                    .color(p.text_muted),
+                            );
+                        }
+                        for note in &notes {
+                            ui.add_space(6.0);
+                            Frame::new()
+                                .fill(p.bg_card)
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        draw_symbol_icon(ui, 18.0, &note.symbol);
+                                        ui.label(
+                                            RichText::new(
+                                                note.note_time.format("%H:%M").to_string(),
+                                            )
+                                            .size(12.0)
+                                            .strong()
+                                            .color(p.accent),
+                                        );
+                                        if show_author && !note.author.is_empty() {
+                                            ui.label(
+                                                RichText::new(&note.author)
+                                                    .size(11.0)
+                                                    .color(p.text_muted),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if icon_only_button(
+                                                    ui,
+                                                    p,
+                                                    UiIcon::Edit,
+                                                    15.0,
+                                                    Vec2::new(26.0, 24.0),
+                                                    None,
+                                                    p.bg_hover,
+                                                    "Im Editor-Fenster bearbeiten",
+                                                )
+                                                .clicked()
+                                                {
+                                                    action_edit_note = Some(note.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                    egui::ScrollArea::vertical()
+                                        .max_height(110.0)
+                                        .id_salt(("day_note_preview", note.id))
+                                        .show(ui, |ui| {
+                                            render_markdown_preview(ui, &note.content, p);
+                                        });
+                                });
+                        }
+                    });
+            });
+
+        if action_new_appt {
+            self.open_new_appointment(selected);
+        }
+        if action_new_note {
+            self.open_editor_window(EditorWindowTarget::Composer);
+        }
+        if let Some(appt) = action_edit_appt {
+            self.open_edit_appointment(&appt);
+        }
+        if let Some(id) = action_delete_appt {
+            self.delete_appointment(id);
+        }
+        if let Some(note) = action_edit_note {
+            self.begin_note_edit(&note);
+            self.open_editor_window(EditorWindowTarget::EditNote(note.id));
+        }
+    }
+
+    /// Termin-Editor als frei vergrößerbares Fenster.
+    fn render_appointment_editor(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let Some(mut draft) = self.appointment_draft.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut close = false;
+        let mut save = false;
+        let mut delete = false;
+        let is_edit = draft.id.is_some();
+
+        egui::Window::new(
+            RichText::new(if is_edit { "Termin bearbeiten" } else { "Neuer Termin" })
+                .size(16.0)
+                .strong(),
+        )
+        .open(&mut open)
+        .resizable(true)
+        .collapsible(false)
+        .default_size(Vec2::new(520.0, 480.0))
+        .min_width(420.0)
+        .min_height(320.0)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Titel")
+                    .size(12.5)
+                    .strong()
+                    .color(p.text_muted),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.title)
+                    .hint_text("z. B. Team-Meeting")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Datum (JJJJ-MM-TT)")
+                            .size(12.5)
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.date_str).desired_width(120.0),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Start (HH:MM)")
+                            .size(12.5)
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.start_str).desired_width(70.0),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Ende (HH:MM, leer = offen)")
+                            .size(12.5)
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                    ui.add(egui::TextEdit::singleline(&mut draft.end_str).desired_width(70.0));
+                });
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Notizen zum Termin (Markdown)")
+                    .size(12.5)
+                    .strong()
+                    .color(p.text_muted),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut draft.details)
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Agenda, Ort, Teilnehmer ..."),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if primary_icon_button(ui, p, UiIcon::Save, 17.0, "Termin speichern").clicked() {
+                    save = true;
+                }
+                if is_edit
+                    && danger_icon_button(ui, p, UiIcon::Delete, 17.0, "Termin löschen").clicked()
+                {
+                    delete = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(9)),
+                    )
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+
+        if save {
+            self.appointment_draft = Some(draft.clone());
+            self.save_appointment_draft();
+            // Bei Validierungsfehlern bleibt der Entwurf (mit Eingaben) offen.
+        } else if delete {
+            let id = draft.id;
+            self.appointment_draft = None;
+            if let Some(id) = id {
+                self.delete_appointment(id);
+            }
+        } else if close || !open {
+            self.appointment_draft = None;
+        } else {
+            self.appointment_draft = Some(draft);
+        }
+    }
+
+    /// Frei vergrößerbares Editor-Fenster für Notizen (Composer und bestehende Notiz).
+    fn render_note_editor_window(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.show_editor_window {
+            return;
+        }
+        let Some(target) = self.editor_window_target else {
+            self.show_editor_window = false;
+            return;
+        };
+
+        let date_label = self.selected_date.format("%d.%m.%Y").to_string();
+        let title = match target {
+            EditorWindowTarget::Composer => format!("Neue Notiz – {date_label}"),
+            EditorWindowTarget::EditNote(_) => format!("Notiz bearbeiten – {date_label}"),
+        };
+        let maximized = self.editor_window_maximized;
+        let screen = ctx.screen_rect();
+        let mut open = true;
+        let mut save = false;
+        let mut done = false;
+
+        let mut window = egui::Window::new(RichText::new(title).size(15.0).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .min_width(380.0)
+            .min_height(280.0);
+        window = if maximized {
+            window.fixed_size(Vec2::new(
+                (screen.width() - 60.0).max(380.0),
+                (screen.height() - 100.0).max(280.0),
+            ))
+        } else {
+            window
+                .resizable(true)
+                .default_size(Vec2::new(880.0, 620.0))
+        };
+
+        window.show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if maximized { "Verkleinern" } else { "Maximieren" })
+                                .size(12.5),
+                        )
+                        .corner_radius(CornerRadius::same(8)),
+                    )
+                    .clicked()
+                {
+                    self.editor_window_maximized = !self.editor_window_maximized;
+                }
+                if !maximized {
+                    ui.label(
+                        RichText::new(
+                            "Fenster an den Rändern ziehen zum Vergrößern – oder maximieren.",
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| match target {
+                EditorWindowTarget::Composer => {
+                    if self.new_code_language.is_empty() {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut self.new_content)
+                                .frame(false)
+                                .desired_rows(16)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(
+                                    "Neue Tagesnotiz schreiben... (Markdown unterstützt, Strg+Enter zum Speichern)",
+                                ),
+                        );
+                        if resp.has_focus()
+                            && ui.input(|i| {
+                                i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                            })
+                        {
+                            save = true;
+                        }
+                    } else {
+                        let colors = CodeColors::from_palette(
+                            p.is_dark,
+                            p.accent,
+                            p.success,
+                            p.text_muted,
+                            p.text_primary,
+                        );
+                        let resp = code_editor::code_edit_box(
+                            ui,
+                            "window_composer_code",
+                            &self.new_code_language,
+                            &mut self.new_content,
+                            &colors,
+                            20,
+                            "Code einfügen... (Strg+Enter zum Speichern)",
+                        );
+                        if resp.has_focus()
+                            && ui.input(|i| {
+                                i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                            })
+                        {
+                            save = true;
+                        }
+                    }
+                }
+                EditorWindowTarget::EditNote(id) => {
+                    ui.horizontal_wrapped(|ui| {
+                        draw_ui_icon(ui, 15.0, UiIcon::Clock, None);
+                        ui.label(
+                            RichText::new("Datum:")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_date_str)
+                                .desired_width(96.0)
+                                .hint_text("JJJJ-MM-TT"),
+                        );
+                        ui.label(
+                            RichText::new("Uhrzeit:")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_time_str)
+                                .desired_width(58.0),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    if self.edit_code_language.is_empty() {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut self.edit_content)
+                                .frame(false)
+                                .desired_rows(16)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(
+                                    "Notiz bearbeiten... (Markdown unterstützt, Strg+Enter zum Speichern)",
+                                ),
+                        );
+                        if resp.has_focus()
+                            && ui.input(|i| {
+                                i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                            })
+                        {
+                            save = true;
+                        }
+                    } else {
+                        let colors = CodeColors::from_palette(
+                            p.is_dark,
+                            p.accent,
+                            p.success,
+                            p.text_muted,
+                            p.text_primary,
+                        );
+                        let resp = code_editor::code_edit_box(
+                            ui,
+                            "window_edit_code",
+                            &self.edit_code_language,
+                            &mut self.edit_content,
+                            &colors,
+                            20,
+                            "Code bearbeiten... (Strg+Enter zum Speichern)",
+                        );
+                        if resp.has_focus()
+                            && ui.input(|i| {
+                                i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                            })
+                        {
+                            save = true;
+                        }
+                    }
+                    let _ = id;
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if primary_icon_button(ui, p, UiIcon::Save, 17.5, "Speichern").clicked() {
+                    save = true;
+                }
+                if ui
+                    .add(egui::Button::new("Fertig").corner_radius(CornerRadius::same(9)))
+                    .clicked()
+                {
+                    done = true;
+                }
+            });
+        });
+
+        if save {
+            match target {
+                EditorWindowTarget::Composer => self.save_new_note(),
+                EditorWindowTarget::EditNote(id) => self.save_edited_note(id),
+            }
+        }
+        if done || !open {
+            // Beim Schließen eines Notiz-Editor-Fensters endet auch die
+            // Inline-Bearbeitung derselben Notiz (Abbrechen-Semantik).
+            if let EditorWindowTarget::EditNote(id) = target {
+                if self.editing_id == Some(id) {
+                    self.editing_id = None;
+                }
+            }
+            self.show_editor_window = false;
+            self.editor_window_target = None;
+        }
+    }
+
+    fn render_status_bar(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                Frame::new()
+                    .fill(p.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .inner_margin(Margin::symmetric(16, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if self.db.is_some() {
+                        render_pill(ui, "● Verbunden", 12.0, p.success, p.success_soft, None);
+                    } else {
+                        render_pill(ui, "● Getrennt", 12.0, p.danger, p.danger_soft, None);
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("DB: {}", self.config.db_path.display()))
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("Gesamt: {} Notizen", self.total_notes))
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+
+                    if let Some((msg, is_err, when)) = &self.status_message {
+                        if when.elapsed() < Duration::from_secs(8) {
+                            ui.separator();
+                            let (col, bg) = if *is_err {
+                                (p.danger, p.danger_soft)
+                            } else {
+                                (p.accent, p.accent_soft)
+                            };
+                            render_pill(ui, msg, 12.0, col, bg, None);
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Erstellt von CHFDev (Christian Franke) • Open Source (MIT) • Windows 11 x64",
+                            )
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn render_settings_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = self.show_settings;
+        let mut close_requested = false;
+
+        egui::Window::new("Datenbank & Multi-Client-Einstellungen")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    Frame::new()
+                        .fill(p.accent_soft)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            draw_ui_icon(ui, 26.0, UiIcon::Database, None);
+                        });
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Open-Source SQLite-Datenbank (Lokal oder Netzlaufwerk)")
+                                .size(15.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Für mehrere Clients: Netzlaufwerk-Pfad wählen (z. B. Z:\\MindGrid\\mindgrid.db). Nutzt den netzwerksicheren SQLite-Journal-Modus (DELETE) mit 5s Lock-Timeout.",
+                            )
+                            .size(12.0)
+                            .color(p.text_muted),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings_db_path_input)
+                            .desired_width(325.0),
+                    );
+                    if icon_button(ui, p, UiIcon::FolderOpen, 17.5, "Öffnen...", false)
+                        .on_hover_text("Vorhandene Datenbank-Datei auswählen")
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("SQLite Datenbank", &["db", "sqlite", "sqlite3"])
+                            .pick_file()
+                        {
+                            self.settings_db_path_input = path.to_string_lossy().to_string();
+                            self.settings_error = None;
+                        }
+                    }
+                    if icon_button(ui, p, UiIcon::PlusNew, 17.0, "Neu...", false)
+                        .on_hover_text("Neuen Datenbank-Speicherort festlegen")
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("SQLite Datenbank", &["db", "sqlite", "sqlite3"])
+                            .set_file_name("mindgrid.db")
+                            .save_file()
+                        {
+                            self.settings_db_path_input = path.to_string_lossy().to_string();
+                            self.settings_error = None;
+                        }
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label("Auto-Sync Intervall (Sekunden, 0 = Aus):");
+                    ui.add(egui::DragValue::new(&mut self.config.auto_sync_secs).range(0..=120));
+                });
+                ui.checkbox(
+                    &mut self.config.show_author,
+                    "Benutzer/PC-Name bei Notizen anzeigen",
+                );
+
+                if let Some(err) = &self.settings_error {
+                    ui.add_space(8.0);
+                    render_pill(ui, err, 12.0, p.danger, p.danger_soft, None);
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(
+                        "MindGrid v1.0.1 • Ersteller: CHFDev (Christian Franke) • MIT-Lizenz",
+                    )
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if primary_icon_button(ui, p, UiIcon::Save, 18.0, "Speichern & Verbinden")
+                        .clicked()
+                    {
+                        let trimmed_path = self.settings_db_path_input.trim();
+                        if trimmed_path.is_empty() {
+                            self.settings_error =
+                                Some("Bitte einen gültigen Datenbankpfad angeben.".into());
+                        } else {
+                            let new_path = PathBuf::from(trimmed_path);
+                            match NoteDb::open(&new_path) {
+                                Ok(db) => {
+                                    self.db = Some(db);
+                                    self.db_error = None;
+                                    self.settings_error = None;
+                                    self.config.db_path = new_path.clone();
+                                    let _ = self.config.save();
+                                    self.refresh_all();
+                                    self.set_status(
+                                        format!("Verbunden: {}", new_path.display()),
+                                        false,
+                                    );
+                                    close_requested = true;
+                                }
+                                Err(e) => {
+                                    self.settings_error = Some(e.clone());
+                                    self.set_status(e, true);
+                                }
+                            }
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("Schließen")
+                                .corner_radius(CornerRadius::same(9)),
+                        )
+                        .clicked()
+                    {
+                        let _ = self.config.save();
+                        close_requested = true;
+                    }
+                });
+            });
+
+        if close_requested || !open {
+            if !open {
+                let _ = self.config.save();
+            }
+            self.show_settings = false;
+            self.settings_error = None;
+        }
+    }
+}
+
+impl eframe::App for MindGridApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.check_periodic_sync(ctx);
+        let p = apply_theme(ctx, self.config.theme, self.config.accent);
+
+        self.render_top_bar(ctx, &p);
+        self.render_status_bar(ctx, &p);
+        if self.config.show_wiki {
+            self.render_wiki_view(ctx, &p);
+        } else if self.config.show_calendar {
+            self.render_calendar_day_panel(ctx, &p);
+            self.render_calendar_view(ctx, &p);
+        } else {
+            self.render_left_panel(ctx, &p);
+            self.render_right_panel(ctx, &p);
+        }
+        self.render_settings_modal(ctx, &p);
+        self.render_day_delete_modal(ctx, &p);
+        self.render_appointment_editor(ctx, &p);
+        self.render_note_editor_window(ctx, &p);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_all_on_exit();
+        // Entpackte Anhänge aufräumen; offene Dateien in externen Programmen
+        // lassen sich auf Windows evtl. nicht löschen — Fehler ignorieren.
+        let _ = fs::remove_dir_all(attachment_temp_dir());
+    }
+}
+
+/// Letzter Tag des Monats.
+fn month_end(year: i32, month: u32) -> NaiveDate {
+    let first_next = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    };
+    first_next
+        .and_then(|d| d.pred_opt())
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, month, 28).unwrap())
+}
+
+/// Layoutet Text und kürzt ihn mit Auslassungspunkten, bis er in `max_width` passt.
+fn fit_text(
+    painter: &egui::Painter,
+    text: String,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut galley = painter.layout_no_wrap(text.clone(), font.clone(), color);
+    if galley.size().x > max_width {
+        let mut shortened = text;
+        // Grob sprunghaft kürzen statt zeichenweise, damit sehr lange Texte
+        // nicht pro Zelle und Frame hunderte Layout-Durchläufe kosten.
+        while shortened.chars().count() > 1 {
+            let step = (shortened.chars().count() / 4).max(1);
+            for _ in 0..step {
+                shortened.pop();
+            }
+            galley = painter.layout_no_wrap(format!("{shortened}…"), font.clone(), color);
+            if galley.size().x <= max_width {
+                break;
+            }
+        }
+    }
+    galley
+}
+
+fn symbol_label(icon: &str) -> &'static str {
+    SYMBOLS
+        .iter()
+        .find(|s| s.icon == icon)
+        .map(|s| s.label)
+        .unwrap_or("Notiz")
+}
+
+fn draw_ui_icon(ui: &mut egui::Ui, size: f32, icon: UiIcon, tint: Option<Color32>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_ui_icon(ui.painter(), rect, icon, tint);
+}
+
+fn draw_symbol_icon(ui: &mut egui::Ui, size: f32, symbol: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_symbol_icon(ui.painter(), rect, symbol);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn custom_icon_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: UiIcon,
+    icon_size: f32,
+    icon_tint: Option<Color32>,
+    label: &str,
+    fill: Color32,
+    hover_fill: Color32,
+    stroke: Stroke,
+    hover_stroke: Stroke,
+    text_color: Color32,
+    corner_radius: u8,
+) -> egui::Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), FontId::proportional(13.5), text_color);
+    let pad_x = 11.0;
+    let pad_y = 6.0;
+    let gap = if label.is_empty() { 0.0 } else { 7.0 };
+    let w = pad_x * 2.0 + icon_size + gap + galley.size().x;
+    let h = (icon_size.max(galley.size().y) + pad_y * 2.0).max(32.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    let (bg, bd) = if resp.is_pointer_button_down_on() {
+        (p.accent_soft, Stroke::new(1.3_f32, p.accent))
+    } else if resp.hovered() {
+        (hover_fill, hover_stroke)
+    } else {
+        (fill, stroke)
+    };
+
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(corner_radius),
+        bg,
+        bd,
+        egui::StrokeKind::Inside,
+    );
+
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + pad_x + icon_size * 0.5, rect.center().y),
+        Vec2::splat(icon_size),
+    );
+    paint_ui_icon(ui.painter(), icon_rect, icon, icon_tint);
+
+    if !label.is_empty() {
+        let text_pos = pos2(
+            icon_rect.right() + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+
+    resp
+}
+
+fn icon_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: UiIcon,
+    icon_size: f32,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let fill = if active { p.accent_soft } else { p.bg_card };
+    let stroke = if active {
+        Stroke::new(1.3_f32, p.accent)
+    } else {
+        Stroke::new(1.0_f32, p.border)
+    };
+    let color = if active { p.accent } else { p.text_primary };
+    custom_icon_button(
+        ui,
+        p,
+        icon,
+        icon_size,
+        None,
+        label,
+        fill,
+        p.bg_hover,
+        stroke,
+        Stroke::new(1.2_f32, p.accent_border),
+        color,
+        9,
+    )
+}
+
+fn primary_icon_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: UiIcon,
+    icon_size: f32,
+    label: &str,
+) -> egui::Response {
+    custom_icon_button(
+        ui,
+        p,
+        icon,
+        icon_size,
+        Some(Color32::WHITE),
+        label,
+        p.accent,
+        p.accent,
+        Stroke::NONE,
+        Stroke::new(1.2_f32, Color32::WHITE),
+        Color32::WHITE,
+        10,
+    )
+}
+
+fn danger_icon_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: UiIcon,
+    icon_size: f32,
+    label: &str,
+) -> egui::Response {
+    custom_icon_button(
+        ui,
+        p,
+        icon,
+        icon_size,
+        Some(Color32::WHITE),
+        label,
+        p.danger,
+        p.danger,
+        Stroke::NONE,
+        Stroke::new(1.2_f32, Color32::WHITE),
+        Color32::WHITE,
+        9,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icon_only_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: UiIcon,
+    icon_size: f32,
+    box_size: Vec2,
+    tint: Option<Color32>,
+    hover_fill: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(box_size, Sense::click());
+    let fill = if resp.is_pointer_button_down_on() {
+        p.accent_soft
+    } else if resp.hovered() {
+        hover_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if resp.hovered() {
+        Stroke::new(1.0_f32, p.border)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+    paint_ui_icon(ui.painter(), icon_rect, icon, tint);
+    resp.on_hover_text(tooltip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn symbol_tile(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: &str,
+    tooltip: &str,
+    selected: bool,
+    tile_size: Vec2,
+    icon_size: f32,
+    idle_fill: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(tile_size, Sense::click());
+    let (fill, stroke) = if selected {
+        (p.accent_soft, Stroke::new(1.8_f32, p.accent))
+    } else if resp.hovered() {
+        (p.bg_hover, Stroke::new(1.2_f32, p.accent_border))
+    } else {
+        (idle_fill, Stroke::new(1.0_f32, p.border_subtle))
+    };
+
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+    paint_symbol_icon(ui.painter(), icon_rect, icon);
+    resp.on_hover_text(tooltip)
+}
+
+fn render_code_language_picker(ui: &mut egui::Ui, id_salt: &str, selected: &mut String) {
+    let selected_label = if selected.is_empty() {
+        "Text (Markdown)".to_string()
+    } else {
+        code_editor::language_label(selected).to_string()
+    };
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(RichText::new(selected_label).size(13.0))
+        .width(160.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selected, String::new(), "Text (Markdown)");
+            for lang in code_editor::CODE_LANGUAGES {
+                ui.selectable_value(selected, lang.id.to_string(), lang.label);
+            }
+        });
+}
+
+fn render_symbol_picker(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    selected_symbol: &mut String,
+    tile_size: Vec2,
+    icon_size: f32,
+    idle_fill: Color32,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for sym in SYMBOLS {
+            let selected = *selected_symbol == sym.icon;
+            if symbol_tile(
+                ui,
+                p,
+                sym.icon,
+                sym.label,
+                selected,
+                tile_size,
+                icon_size,
+                idle_fill,
+            )
+            .clicked()
+            {
+                *selected_symbol = sym.icon.to_string();
+            }
+        }
+    });
+}
+
+fn render_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    text_color: Color32,
+    bg: Color32,
+    border: Option<Color32>,
+) {
+    let mut frame = Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 3));
+    if let Some(b) = border {
+        frame = frame.stroke(Stroke::new(1.0_f32, b));
+    }
+    frame.show(ui, |ui| {
+        ui.label(RichText::new(text).size(size).strong().color(text_color));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar_tree_row(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    count: usize,
+    badge: Option<&str>,
+    selected: bool,
+    font_size: f32,
+    bold: bool,
+    height: f32,
+) -> egui::Response {
+    let width = ui.available_width().max(100.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let bg = if selected {
+        p.accent_soft
+    } else if resp.hovered() {
+        p.bg_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let border = if selected {
+        Stroke::new(1.0_f32, p.accent_border)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(8),
+        bg,
+        border,
+        egui::StrokeKind::Inside,
+    );
+
+    if selected {
+        let indicator = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 2.0, rect.top() + 5.0),
+            Vec2::new(3.0, rect.height() - 10.0),
+        );
+        ui.painter()
+            .rect_filled(indicator, CornerRadius::same(2), p.accent);
+    }
+
+    let text_color = if selected { p.accent } else { p.text_primary };
+    let font = if bold {
+        FontId::proportional(font_size + 0.3)
+    } else {
+        FontId::proportional(font_size)
+    };
+    let text_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, text_color);
+    let label_pos = egui::pos2(rect.left() + 10.0, rect.center().y - text_galley.size().y * 0.5);
+    ui.painter().galley(label_pos, text_galley, text_color);
+
+    // Count pill on the right
+    let count_str = count.to_string();
+    let count_galley = ui.painter().layout_no_wrap(
+        count_str,
+        FontId::proportional(11.5),
+        if selected { p.accent } else { p.text_muted },
+    );
+    let pill_w = (count_galley.size().x + 12.0).max(22.0);
+    let pill_h = 18.0;
+    let pill_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - pill_w - 6.0, rect.center().y - pill_h * 0.5),
+        Vec2::new(pill_w, pill_h),
+    );
+    ui.painter().rect_filled(
+        pill_rect,
+        CornerRadius::same(9),
+        if selected { p.bg_card } else { p.bg_input },
+    );
+    ui.painter().galley(
+        egui::pos2(
+            pill_rect.center().x - count_galley.size().x * 0.5,
+            pill_rect.center().y - count_galley.size().y * 0.5,
+        ),
+        count_galley,
+        if selected { p.accent } else { p.text_muted },
+    );
+
+    if let Some(badge_text) = badge {
+        let b_galley = ui.painter().layout_no_wrap(
+            badge_text.to_string(),
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+        let b_w = b_galley.size().x + 10.0;
+        let b_rect = egui::Rect::from_min_size(
+            egui::pos2(pill_rect.left() - b_w - 6.0, rect.center().y - 9.0),
+            Vec2::new(b_w, 18.0),
+        );
+        ui.painter()
+            .rect_filled(b_rect, CornerRadius::same(9), p.accent);
+        ui.painter().galley(
+            egui::pos2(
+                b_rect.center().x - b_galley.size().x * 0.5,
+                b_rect.center().y - b_galley.size().y * 0.5,
+            ),
+            b_galley,
+            Color32::WHITE,
+        );
+    }
+
+    resp
+}
+
+fn make_text_format(
+    font_id: egui::FontId,
+    color: Color32,
+    background: Color32,
+    strikethrough: bool,
+    p: &ThemePalette,
+) -> egui::TextFormat {
+    egui::TextFormat {
+        font_id,
+        color,
+        background,
+        strikethrough: if strikethrough {
+            Stroke::new(1.0_f32, p.text_muted)
+        } else {
+            Stroke::NONE
+        },
+        ..Default::default()
+    }
+}
+
+fn render_inline_markdown(
+    ui: &mut egui::Ui,
+    prefix: &str,
+    text: &str,
+    p: &ThemePalette,
+    base_color: Color32,
+    font_size: f32,
+    strikethrough: bool,
+) {
+    let mut job = egui::text::LayoutJob::default();
+    let normal_fmt = make_text_format(
+        egui::FontId::proportional(font_size),
+        base_color,
+        Color32::TRANSPARENT,
+        strikethrough,
+        p,
+    );
+    let bold_color = if p.is_dark {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    let bold_fmt = make_text_format(
+        egui::FontId::proportional(font_size + 0.6),
+        bold_color,
+        Color32::TRANSPARENT,
+        strikethrough,
+        p,
+    );
+    let code_fmt = make_text_format(
+        egui::FontId::monospace((font_size - 0.5).max(10.0)),
+        p.accent,
+        p.bg_input,
+        strikethrough,
+        p,
+    );
+
+    if !prefix.is_empty() {
+        job.append(prefix, 0.0, normal_fmt.clone());
+    }
+
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_bold = rest.find("**");
+        let next_code = rest.find('`');
+        let next_is_bold = match (next_bold, next_code) {
+            (Some(_), None) => Some(true),
+            (Some(b), Some(c)) => Some(b < c),
+            (None, Some(_)) => Some(false),
+            (None, None) => None,
+        };
+
+        match next_is_bold {
+            Some(true) => {
+                let b = next_bold.unwrap();
+                if b > 0 {
+                    job.append(&rest[..b], 0.0, normal_fmt.clone());
+                }
+                let after = &rest[b + 2..];
+                if let Some(end) = after.find("**") {
+                    if end > 0 {
+                        job.append(&after[..end], 0.0, bold_fmt.clone());
+                        rest = &after[end + 2..];
+                        continue;
+                    }
+                }
+                job.append("**", 0.0, normal_fmt.clone());
+                rest = after;
+            }
+            Some(false) => {
+                let c = next_code.unwrap();
+                if c > 0 {
+                    job.append(&rest[..c], 0.0, normal_fmt.clone());
+                }
+                let after = &rest[c + 1..];
+                if let Some(end) = after.find('`') {
+                    if end > 0 {
+                        job.append(&after[..end], 0.0, code_fmt.clone());
+                        rest = &after[end + 1..];
+                        continue;
+                    }
+                }
+                job.append("`", 0.0, normal_fmt.clone());
+                rest = after;
+            }
+            None => {
+                job.append(rest, 0.0, normal_fmt.clone());
+                break;
+            }
+        }
+    }
+
+    ui.label(job);
+}
+
+fn render_code_block(ui: &mut egui::Ui, code: &str, p: &ThemePalette) {
+    Frame::new()
+        .fill(p.bg_input)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(code).monospace().color(p.accent));
+        });
+}
+
+fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {    let body_size = ui.style().text_styles[&egui::TextStyle::Body].size;
+    let mut in_code_block = false;
+    let mut code_lines: Vec<&str> = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            if in_code_block {
+                render_code_block(ui, &code_lines.join("\n"), p);
+                code_lines.clear();
+                in_code_block = false;
+            } else {
+                in_code_block = true;
+            }
+            continue;
+        }
+        if in_code_block {
+            code_lines.push(line);
+            continue;
+        }
+
+        if trimmed.trim() == "---" {
+            ui.separator();
+        } else if let Some(h1) = trimmed.strip_prefix("# ") {
+            ui.label(
+                RichText::new(h1)
+                    .size(18.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+        } else if let Some(h2) = trimmed.strip_prefix("## ") {
+            ui.label(
+                RichText::new(h2)
+                    .size(16.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+        } else if let Some(h3) = trimmed.strip_prefix("### ") {
+            ui.label(
+                RichText::new(h3)
+                    .size(14.5)
+                    .strong()
+                    .color(p.accent),
+            );
+        } else if let Some(todo) = trimmed.strip_prefix("- [ ] ").or_else(|| trimmed.strip_prefix("[ ] ")) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let (box_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                ui.painter().rect(
+                    box_rect,
+                    CornerRadius::same(4),
+                    p.bg_input,
+                    Stroke::new(1.4_f32, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+                render_inline_markdown(ui, "", todo, p, p.text_primary, body_size, false);
+            });
+        } else if let Some(done) = trimmed
+            .strip_prefix("- [x] ")
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+            .or_else(|| trimmed.strip_prefix("[x] "))
+            .or_else(|| trimmed.strip_prefix("[X] "))
+        {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let (box_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                ui.painter().rect_filled(box_rect, CornerRadius::same(4), p.success);
+                paint_ui_icon(
+                    ui.painter(),
+                    box_rect.shrink(2.0),
+                    UiIcon::Check,
+                    Some(Color32::WHITE),
+                );
+                render_inline_markdown(ui, "", done, p, p.text_muted, body_size, true);
+            });
+        } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            render_inline_markdown(ui, "•  ", item, p, p.text_primary, body_size, false);
+        } else {
+            render_inline_markdown(ui, "", line, p, p.text_primary, body_size, false);
+        }
+    }
+
+    if in_code_block && !code_lines.is_empty() {
+        render_code_block(ui, &code_lines.join("\n"), p);
+    }
+}
+
+/// Extrahiert alle eindeutigen `[[Wikilink]]`-Ziele aus einem Text (in Reihenfolge).
+fn extract_wikilinks(content: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = content;
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        match after.find("]]") {
+            Some(end) => {
+                let target = after[..end].trim();
+                if !target.is_empty() && !out.iter().any(|t| t == target) {
+                    out.push(target.to_string());
+                }
+                rest = &after[end + 2..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// Rendert eine Textzeile mit klickbaren `[[Wikilinks]]`; normaler Text
+/// durchläuft die übliche Inline-Markdown-Formatierung (fett, Code).
+fn render_wiki_line(
+    ui: &mut egui::Ui,
+    text: &str,
+    p: &ThemePalette,
+    size: f32,
+    clicked: &mut Vec<String>,
+) {
+    if !text.contains("[[") {
+        render_inline_markdown(ui, "", text, p, p.text_primary, size, false);
+        return;
+    }
+    let mut rest = text;
+    while !rest.is_empty() {
+        match rest.find("[[") {
+            Some(start) => {
+                if start > 0 {
+                    render_inline_markdown(ui, "", &rest[..start], p, p.text_primary, size, false);
+                }
+                let after = &rest[start + 2..];
+                if let Some(end) = after.find("]]") {
+                    let target = after[..end].trim();
+                    if !target.is_empty() {
+                        if ui
+                            .link(RichText::new(target).size(size).color(p.accent))
+                            .on_hover_text(format!("Artikel „{target}“ öffnen"))
+                            .clicked()
+                        {
+                            clicked.push(target.to_string());
+                        }
+                    } else {
+                        ui.label(RichText::new("[[]]").size(size).color(p.text_muted));
+                    }
+                    rest = &after[end + 2..];
+                } else {
+                    // Unvollständiger Link ohne schließende Klammer.
+                    ui.label(
+                        RichText::new(&rest[start..])
+                            .size(size)
+                            .color(p.text_primary),
+                    );
+                    break;
+                }
+            }
+            None => {
+                render_inline_markdown(ui, "", rest, p, p.text_primary, size, false);
+                break;
+            }
+        }
+    }
+}
+
+/// Markdown-Vorschau für Wiki-Artikel: wie die Notiz-Vorschau, aber
+/// `[[Wikilinks]]` im Fließtext sind klickbar.
+fn render_wiki_body(
+    ui: &mut egui::Ui,
+    content: &str,
+    p: &ThemePalette,
+    clicked: &mut Vec<String>,
+) {
+    let body_size = ui.style().text_styles[&egui::TextStyle::Body].size;
+    let mut in_code_block = false;
+    let mut code_lines: Vec<&str> = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            if in_code_block {
+                render_code_block(ui, &code_lines.join("\n"), p);
+                code_lines.clear();
+                in_code_block = false;
+            } else {
+                in_code_block = true;
+            }
+            continue;
+        }
+        if in_code_block {
+            code_lines.push(line);
+            continue;
+        }
+
+        if trimmed.trim() == "---" {
+            ui.separator();
+        } else if let Some(h1) = trimmed.strip_prefix("# ") {
+            ui.label(
+                RichText::new(h1)
+                    .size(18.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+        } else if let Some(h2) = trimmed.strip_prefix("## ") {
+            ui.label(
+                RichText::new(h2)
+                    .size(16.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+        } else if let Some(h3) = trimmed.strip_prefix("### ") {
+            ui.label(
+                RichText::new(h3)
+                    .size(14.5)
+                    .strong()
+                    .color(p.accent),
+            );
+        } else if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label(RichText::new("•  ").size(body_size).color(p.text_primary));
+                render_wiki_line(ui, item, p, body_size, clicked);
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                render_wiki_line(ui, line, p, body_size, clicked);
+            });
+        }
+    }
+
+    if in_code_block && !code_lines.is_empty() {
+        render_code_block(ui, &code_lines.join("\n"), p);
+    }
+}
+
+/// Zähler für eindeutige Temp-Dateinamen (verhindert überschriebene Dateien,
+/// wenn gleichnamige Anhänge mehrfach geöffnet werden).
+static OPEN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Ordner für zum Öffnen entpackte Anhänge; wird beim Beenden der App geleert.
+/// Pro App-Instanz (PID) eindeutig, damit mehrere Instanzen sich nicht
+/// gegenseitig ihre Temp-Dateien löschen.
+fn attachment_temp_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("MindGrid-{}", std::process::id()))
+}
+
+/// Entfernt verwaiste Anhang-Temp-Verzeichnisse von beendeten/crashed
+/// Instanzen (älter als 24 Stunden). Fehler werden ignoriert.
+fn cleanup_stale_attachment_temp_dirs() {
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let max_age = Duration::from_secs(24 * 60 * 60);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with("MindGrid-") || name.starts_with("T2Notes-")) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if stale {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Schreibt Daten in eine temporäre Datei und öffnet sie mit dem
+/// im System verknüpften Programm (z. B. Bildbetrachter oder PDF-Reader).
+/// Das Öffnen läuft bewusst ohne Shell (`cmd /C start`), damit Metazeichen in
+/// importierten Dateinamen nicht als Befehl interpretiert werden können.
+fn open_bytes_externally(file_name: &str, data: &[u8]) -> Result<(), String> {
+    let safe_name = Path::new(file_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.trim().is_empty())
+        .ok_or_else(|| "Ungültiger Anhangsname.".to_string())?;
+    let dir = attachment_temp_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Temp-Verzeichnis konnte nicht erstellt werden: {e}"))?;
+    let unique = format!(
+        "{}-{:x}-{}",
+        Local::now().timestamp_nanos_opt().unwrap_or_default(),
+        OPEN_COUNTER.fetch_add(1, Ordering::Relaxed),
+        safe_name
+    );
+    let path = dir.join(unique);
+    fs::write(&path, data)
+        .map_err(|e| format!("Temporäre Datei konnte nicht geschrieben werden: {e}"))?;
+
+    open::that_detached(&path).map_err(|e| format!("Anhang konnte nicht geöffnet werden: {e}"))
+}
+
+/// Sortiert die Suchtreffer des Übersichtsfensters nach der gewählten Regel.
+fn sort_search_results(notes: &mut [Note], sort: SearchSort) {
+    match sort {
+        SearchSort::DateDesc => notes.sort_by(|a, b| {
+            (b.note_date, b.note_time, b.id).cmp(&(a.note_date, a.note_time, a.id))
+        }),
+        SearchSort::DateAsc => notes.sort_by(|a, b| {
+            (a.note_date, a.note_time, a.id).cmp(&(b.note_date, b.note_time, b.id))
+        }),
+        SearchSort::ContentAZ => notes.sort_by(|a, b| {
+            a.content
+                .to_lowercase()
+                .cmp(&b.content.to_lowercase())
+                .then_with(|| (a.note_date, a.note_time).cmp(&(b.note_date, b.note_time)))
+        }),
+        SearchSort::Symbol => notes.sort_by(|a, b| {
+            symbol_order(&a.symbol)
+                .cmp(&symbol_order(&b.symbol))
+                .then_with(|| (b.note_date, b.note_time).cmp(&(a.note_date, a.note_time)))
+        }),
+        SearchSort::AuthorAZ => notes.sort_by(|a, b| {
+            a.author
+                .to_lowercase()
+                .cmp(&b.author.to_lowercase())
+                .then_with(|| (b.note_date, b.note_time).cmp(&(a.note_date, a.note_time)))
+        }),
+    }
+}
+
+fn symbol_order(symbol: &str) -> usize {
+    SYMBOLS
+        .iter()
+        .position(|s| s.icon == symbol)
+        .unwrap_or(usize::MAX)
+}
+
+fn format_size(size_bytes: i64) -> String {    let bytes = size_bytes.max(0) as f64;
+    if bytes >= 1_048_576.0 {
+        format!("{:.1} MB", bytes / 1_048_576.0)
+    } else if bytes >= 1024.0 {
+        format!("{:.1} KB", bytes / 1024.0)
+    } else {
+        format!("{size_bytes} B")
+    }
+}
+
+fn decode_image_texture(
+    ctx: &egui::Context,
+    attachment_id: i64,
+    file_name: &str,
+    data: &[u8],
+) -> Option<egui::TextureHandle> {
+    let rgba = image::load_from_memory(data).ok()?.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(
+        format!("attachment_{attachment_id}_{file_name}"),
+        color_image,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_attachments(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    attachments: &[Attachment],
+    textures: &mut HashMap<i64, egui::TextureHandle>,
+    failed: &mut HashSet<i64>,
+    db: Option<&NoteDb>,
+    open_request: &mut Option<i64>,
+    delete_request: &mut Option<i64>,
+) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        draw_ui_icon(ui, 14.0, UiIcon::Paperclip, Some(p.text_muted));
+        ui.label(
+            RichText::new("Anhänge")
+                .size(12.0)
+                .strong()
+                .color(p.text_muted),
+        );
+    });
+
+    for att in attachments {
+        match att.kind {
+            AttachmentKind::Image => {
+                if !textures.contains_key(&att.id) && !failed.contains(&att.id) {
+                    if let Some(db) = db {
+                        match db.get_attachment_data(att.id) {
+                            Ok(data) => {
+                                match decode_image_texture(ui.ctx(), att.id, &att.file_name, &data)
+                                {
+                                    Some(texture) => {
+                                        textures.insert(att.id, texture);
+                                    }
+                                    None => {
+                                        // Dekodierung fehlgeschlagen: nicht in
+                                        // jedem Frame erneut versuchen.
+                                        failed.insert(att.id);
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                // Anhang nicht (mehr) lesbar: ebenfalls nicht
+                                // bei jedem Frame erneut laden.
+                                failed.insert(att.id);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(texture) = textures.get(&att.id) {
+                    let native = texture.size_vec2();
+                    let max_w = (ui.available_width() - 96.0).max(140.0);
+                    let max_h = 320.0;
+                    let scale = (max_w / native.x).min(max_h / native.y).min(1.0);
+                    let display = Vec2::new(native.x * scale, native.y * scale);
+                    let image_resp = ui
+                        .add(
+                            egui::Image::new(egui::load::SizedTexture::new(
+                                texture.id(),
+                                display,
+                            ))
+                            .corner_radius(CornerRadius::same(8)),
+                        )
+                        .interact(Sense::click());
+                    if image_resp.clicked() {
+                        *open_request = Some(att.id);
+                    }
+                    image_resp.on_hover_text(format!("{} öffnen", att.file_name));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} • {} • {}",
+                                att.file_name,
+                                format_size(att.size_bytes),
+                                image_size_label(&native)
+                            ))
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                        if icon_only_button(
+                            ui,
+                            p,
+                            UiIcon::OpenExternal,
+                            14.0,
+                            Vec2::new(26.0, 22.0),
+                            None,
+                            p.bg_hover,
+                            "Bild öffnen",
+                        )
+                        .clicked()
+                        {
+                            *open_request = Some(att.id);
+                        }
+                        if icon_only_button(
+                            ui,
+                            p,
+                            UiIcon::Delete,
+                            14.0,
+                            Vec2::new(26.0, 22.0),
+                            Some(p.danger),
+                            p.danger_soft,
+                            "Anhang löschen",
+                        )
+                        .clicked()
+                        {
+                            *delete_request = Some(att.id);
+                        }
+                    });
+                } else {
+                    // Bild konnte nicht dekodiert werden -> als Dokument-Chip zeigen
+                    render_document_chip(ui, p, att, open_request, delete_request);
+                }
+            }
+            AttachmentKind::Document => {
+                render_document_chip(ui, p, att, open_request, delete_request);
+            }
+        }
+        ui.add_space(4.0);
+    }
+}
+
+fn image_size_label(size: &egui::Vec2) -> String {
+    format!("{}×{} px", size.x.round() as i64, size.y.round() as i64)
+}
+
+fn render_document_chip(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    att: &Attachment,
+    open_request: &mut Option<i64>,
+    delete_request: &mut Option<i64>,
+) {
+    Frame::new()
+        .fill(p.bg_input)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(9, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                draw_ui_icon(ui, 20.0, UiIcon::Document, None);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(&att.file_name)
+                            .size(12.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Dokument • {} • {}",
+                            format_size(att.size_bytes),
+                            att.created_at
+                        ))
+                        .size(11.0)
+                        .color(p.text_muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if icon_only_button(
+                        ui,
+                        p,
+                        UiIcon::Delete,
+                        14.0,
+                        Vec2::new(26.0, 24.0),
+                        Some(p.danger),
+                        p.danger_soft,
+                        "Anhang löschen",
+                    )
+                    .clicked()
+                    {
+                        *delete_request = Some(att.id);
+                    }
+                    if icon_only_button(
+                        ui,
+                        p,
+                        UiIcon::OpenExternal,
+                        14.0,
+                        Vec2::new(26.0, 24.0),
+                        None,
+                        p.bg_hover,
+                        "Anhang öffnen (mit Standardprogramm)",
+                    )
+                    .clicked()
+                    {
+                        *open_request = Some(att.id);
+                    }
+                });
+            });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MindGridApp;
+    use chrono::NaiveTime;
+
+    #[test]
+    fn test_parse_time_input_validation() {
+        assert_eq!(
+            MindGridApp::parse_time_input("09:30").unwrap(),
+            NaiveTime::from_hms_opt(9, 30, 0).unwrap()
+        );
+        assert_eq!(
+            MindGridApp::parse_time_input("14:05:45").unwrap(),
+            NaiveTime::from_hms_opt(14, 5, 45).unwrap()
+        );
+        assert!(MindGridApp::parse_time_input("25:00").is_err());
+        assert!(MindGridApp::parse_time_input("14.30").is_err());
+        assert!(MindGridApp::parse_time_input("").is_ok());
+    }
+}
