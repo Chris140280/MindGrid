@@ -1,0 +1,16 @@
+[package]
+name = "mindgrid-setup"
+version = "1.0.1"
+edition = "2021"
+authors = ["CHFDev (Christian Franke)"]
+description = "Windows 11 x64 Setup-Assistent für MindGrid"
+license = "MIT"
+
+[dependencies]
+eframe = "0.31"
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
