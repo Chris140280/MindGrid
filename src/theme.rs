@@ -11,6 +11,8 @@ pub enum ThemeId {
     Catppuccin,
     Dracula,
     SolarizedLight,
+    Transparent,
+    TransparentLight,
 }
 
 impl ThemeId {
@@ -23,6 +25,8 @@ impl ThemeId {
         ThemeId::Catppuccin,
         ThemeId::Dracula,
         ThemeId::SolarizedLight,
+        ThemeId::Transparent,
+        ThemeId::TransparentLight,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,6 +39,8 @@ impl ThemeId {
             ThemeId::Catppuccin => "Catppuccin Mocha",
             ThemeId::Dracula => "Dracula",
             ThemeId::SolarizedLight => "Solarized Light",
+            ThemeId::Transparent => "Transparent (Dunkel)",
+            ThemeId::TransparentLight => "Transparent (Hell)",
         }
     }
 }
@@ -345,6 +351,70 @@ pub fn palette(theme: ThemeId, accent: AccentId) -> ThemePalette {
                     blur: 14,
                     spread: 0,
                     color: Color32::from_black_alpha(20),
+                },
+            }
+        }
+        ThemeId::Transparent => {
+            // Dunkle Glas-Optik: Flächen halbtransparent, Text voll deckend.
+            // Echte Durchsichtigkeit erfordert den transparenten Viewport aus main.rs.
+            let danger = Color32::from_rgb(248, 113, 113);
+            let success = Color32::from_rgb(74, 222, 128);
+            ThemePalette {
+                is_dark: true,
+                bg_main: Color32::from_rgba_unmultiplied(28, 36, 55, 180),
+                bg_sidebar: Color32::from_rgba_unmultiplied(37, 47, 71, 190),
+                bg_card: Color32::from_rgba_unmultiplied(48, 60, 89, 195),
+                bg_elevated: Color32::from_rgba_unmultiplied(58, 71, 103, 220),
+                bg_input: Color32::from_rgba_unmultiplied(22, 29, 47, 205),
+                bg_hover: Color32::from_rgba_unmultiplied(66, 80, 114, 210),
+                border: Color32::from_rgba_unmultiplied(150, 165, 200, 110),
+                border_subtle: Color32::from_rgba_unmultiplied(115, 130, 165, 80),
+                text_primary: Color32::from_rgb(241, 245, 249),
+                text_muted: Color32::from_rgb(174, 186, 209),
+                accent: acc,
+                accent_soft: with_alpha(acc, 44),
+                accent_border: with_alpha(acc, 130),
+                danger,
+                danger_soft: with_alpha(danger, 36),
+                success,
+                success_soft: with_alpha(success, 32),
+                shadow: Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(80),
+                },
+            }
+        }
+        ThemeId::TransparentLight => {
+            // Helle Glas-Optik: Milchglas-Flächen, dunkler Text voll deckend.
+            // Echte Durchsichtigkeit erfordert den transparenten Viewport aus main.rs.
+            let danger = Color32::from_rgb(220, 38, 38);
+            let success = Color32::from_rgb(22, 163, 74);
+            ThemePalette {
+                is_dark: false,
+                bg_main: Color32::from_rgba_unmultiplied(248, 250, 255, 185),
+                bg_sidebar: Color32::from_rgba_unmultiplied(238, 243, 251, 195),
+                bg_card: Color32::from_rgba_unmultiplied(255, 255, 255, 215),
+                bg_elevated: Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                bg_input: Color32::from_rgba_unmultiplied(242, 247, 253, 220),
+                bg_hover: Color32::from_rgba_unmultiplied(222, 231, 245, 210),
+                border: Color32::from_rgba_unmultiplied(120, 138, 172, 105),
+                border_subtle: Color32::from_rgba_unmultiplied(150, 165, 195, 80),
+                text_primary: Color32::from_rgb(15, 23, 42),
+                text_muted: Color32::from_rgb(92, 107, 130),
+                accent: acc,
+                accent_soft: with_alpha(acc, 30),
+                accent_border: with_alpha(acc, 115),
+                danger,
+                danger_soft: with_alpha(danger, 26),
+                success,
+                success_soft: with_alpha(success, 26),
+                shadow: Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_black_alpha(28),
                 },
             }
         }

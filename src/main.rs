@@ -51,7 +51,10 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MindGrid – Tägliches Notizbuch")
         .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([820.0, 540.0]);
+        .with_min_inner_size([820.0, 540.0])
+        // Ermöglicht das Theme "Transparent (Glas)": Bei deckenden Themes ohne
+        // sichtbaren Effekt, da alle Flächen voll opak gezeichnet werden.
+        .with_transparent(true);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
