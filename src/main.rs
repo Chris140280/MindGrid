@@ -40,6 +40,62 @@ fn configure_windows_fonts(ctx: &egui::Context) {
         }
     }
 
+    // Benannte Schriftarten für die Wiki-Textgestaltung (Schriftart-Auswahl).
+    // Jede Familie enthält die Windows-Schrift + Segoe-Fallbacks, damit
+    // Umlaute und Symbole in jeder Schriftart darstellbar bleiben.
+    let named_fonts = [
+        ("Arial", r"C:\Windows\Fonts\arial.ttf"),
+        ("Calibri", r"C:\Windows\Fonts\calibri.ttf"),
+        ("Candara", r"C:\Windows\Fonts\candara.ttf"),
+        ("Corbel", r"C:\Windows\Fonts\corbel.ttf"),
+        ("Georgia", r"C:\Windows\Fonts\georgia.ttf"),
+        ("Impact", r"C:\Windows\Fonts\impact.ttf"),
+        ("Segoe UI", r"C:\Windows\Fonts\segoeui.ttf"),
+        ("Tahoma", r"C:\Windows\Fonts\tahoma.ttf"),
+        ("Times New Roman", r"C:\Windows\Fonts\times.ttf"),
+        ("Trebuchet MS", r"C:\Windows\Fonts\trebuc.ttf"),
+        ("Verdana", r"C:\Windows\Fonts\verdana.ttf"),
+        ("Courier New", r"C:\Windows\Fonts\cour.ttf"),
+        ("Consolas", r"C:\Windows\Fonts\consola.ttf"),
+    ];
+    let fallbacks: Vec<String> = ["segoe_emoji", "segoe_symbol"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for (family_name, path) in named_fonts {
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let data_name = format!("font_{}", family_name.to_lowercase().replace(' ', "_"));
+        fonts
+            .font_data
+            .insert(data_name.clone(), egui::FontData::from_owned(bytes).into());
+        let family = egui::FontFamily::Name(family_name.into());
+        let mut chain = vec![data_name, "segoe_ui".into()];
+        chain.extend(fallbacks.iter().cloned());
+        chain.retain(|n| fonts.font_data.contains_key(n));
+        fonts.families.insert(family, chain);
+    }
+
+    // Familen ohne Datei (z. B. nicht installierte Schrift) auf Segoe UI
+    // zurückführen, damit die Auswahl trotzdem rendert.
+    let base_chain: Vec<String> = {
+        let mut c = vec!["segoe_ui".to_string()];
+        c.extend(fallbacks.iter().cloned());
+        c
+    };
+    // Nur tatsächlich registrierte Schriften referenzieren.
+    let base_chain: Vec<String> = base_chain
+        .into_iter()
+        .filter(|n| fonts.font_data.contains_key(n))
+        .collect();
+    for name in ["Arial", "Calibri", "Segoe UI"] {
+        fonts
+            .families
+            .entry(egui::FontFamily::Name(name.into()))
+            .or_insert(base_chain.clone());
+    }
+
     ctx.set_fonts(fonts);
 }
 

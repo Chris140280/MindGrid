@@ -77,7 +77,17 @@ impl NoteDb {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_articles_title ON articles(title);",
+            CREATE INDEX IF NOT EXISTS idx_articles_title ON articles(title);
+            CREATE TABLE IF NOT EXISTS article_attachments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                file_name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'document',
+                data BLOB NOT NULL,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_article_attachments_article ON article_attachments(article_id);",
         )
         .map_err(|e| format!("Datenbank-Schema konnte nicht erstellt werden: {e}"))?;
 
@@ -912,6 +922,120 @@ impl NoteDb {
             size_bytes: row.get(3)?,
             created_at: row.get(4)?,
         })
+    }
+
+    pub fn add_article_attachment(
+        &mut self,
+        article_id: i64,
+        file_name: &str,
+        kind: AttachmentKind,
+        data: &[u8],
+    ) -> Result<i64, String> {
+        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        self.conn
+            .execute(
+                "INSERT INTO article_attachments (article_id, file_name, kind, data, size_bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![article_id, file_name, kind.as_str(), data, data.len() as i64, now_str],
+            )
+            .map_err(|e| format!("Anhang konnte nicht gespeichert werden: {e}"))?;
+
+        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn get_attachments_for_article(&self, article_id: i64) -> Result<Vec<Attachment>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, file_name, kind, size_bytes, created_at
+                 FROM article_attachments WHERE article_id = ?1 ORDER BY id ASC",
+            )
+            .map_err(|e| format!("Anhänge konnten nicht geladen werden: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![article_id], Self::map_attachment_row)
+            .map_err(|e| format!("Anhänge Abfrage fehlgeschlagen: {e}"))?;
+
+        let mut result = Vec::new();
+        for r in rows {
+            result.push(r.map_err(|e| format!("Zeilenfehler: {e}"))?);
+        }
+        Ok(result)
+    }
+
+    pub fn get_article_attachment_meta(&self, attachment_id: i64) -> Result<Attachment, String> {
+        self.conn
+            .query_row(
+                "SELECT id, file_name, kind, size_bytes, created_at
+                 FROM article_attachments WHERE id = ?1",
+                params![attachment_id],
+                Self::map_attachment_row,
+            )
+            .map_err(|e| format!("Anhang konnte nicht geladen werden: {e}"))
+    }
+
+    pub fn get_article_attachment_data(&self, attachment_id: i64) -> Result<Vec<u8>, String> {
+        self.conn
+            .query_row(
+                "SELECT data FROM article_attachments WHERE id = ?1",
+                params![attachment_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Anhang konnte nicht geladen werden: {e}"))
+    }
+
+    pub fn delete_article_attachment(&mut self, attachment_id: i64) -> Result<(), String> {
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM article_attachments WHERE id = ?1",
+                params![attachment_id],
+            )
+            .map_err(|e| format!("Anhang konnte nicht gelöscht werden: {e}"))?;
+
+        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
+        if affected == 0 {
+            return Err("Anhang wurde bereits gelöscht und existiert nicht mehr.".into());
+        }
+        Ok(())
+    }
+
+    /// Entfernt Artikel-Anhänge, die im Artikelinhalt nicht mehr referenziert
+    /// werden (z. B. nach dem Löschen einer Einfügung im Editor).
+    pub fn delete_unreferenced_article_attachments(
+        &mut self,
+        article_id: i64,
+        keep_ids: &[i64],
+    ) -> Result<usize, String> {
+        let placeholders = keep_ids
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = if keep_ids.is_empty() {
+            "DELETE FROM article_attachments WHERE article_id = ?1".to_string()
+        } else {
+            format!(
+                "DELETE FROM article_attachments
+                 WHERE article_id = ?1 AND id NOT IN ({placeholders})"
+            )
+        };
+        let mut param_refs: Vec<&dyn rusqlite::ToSql> = vec![&article_id];
+        for id in keep_ids {
+            param_refs.push(id);
+        }
+        let affected = self
+            .conn
+            .execute(&sql, param_refs.as_slice())
+            .map_err(|e| format!("Bereinigung der Anhänge fehlgeschlagen: {e}"))?;
+        if affected > 0 {
+            self.last_data_version =
+                Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
+        }
+        Ok(affected)
     }
 
     fn map_note_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {

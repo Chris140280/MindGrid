@@ -90,6 +90,13 @@ pub struct MindGridApp {
     // updated_at des geladenen Artikels, für die optimistische Sperre
     wiki_edit_updated_at: String,
     wiki_pending_new_title: Option<String>,
+    // Werkzeugleiste im Wiki-Editor
+    wiki_edit_font: String,
+    wiki_edit_size: f32,
+    wiki_show_symbol_popup: bool,
+    // Anhänge des aktuell geöffneten Artikels (Metadaten) + Bild-Texturen
+    wiki_attachments: Vec<Attachment>,
+    wiki_texture_cache: HashMap<i64, egui::TextureHandle>,
 
     // Sync & status
     last_sync_check: Instant,
@@ -214,6 +221,11 @@ impl MindGridApp {
             wiki_edit_content: String::new(),
             wiki_edit_updated_at: String::new(),
             wiki_pending_new_title: None,
+            wiki_edit_font: "Segoe UI".to_string(),
+            wiki_edit_size: 14.0,
+            wiki_show_symbol_popup: false,
+            wiki_attachments: Vec::new(),
+            wiki_texture_cache: HashMap::new(),
             last_sync_check: Instant::now(),
             status_message: None,
             current_author,
@@ -700,6 +712,7 @@ impl MindGridApp {
             self.wiki_articles.clear();
             self.wiki_current = None;
             self.wiki_backlinks.clear();
+            self.wiki_attachments.clear();
             return;
         };
         let list = db.search_articles(&self.wiki_query);
@@ -714,6 +727,8 @@ impl MindGridApp {
                 Ok(article) => {
                     self.wiki_backlinks =
                         db.get_backlinks(&article.title).unwrap_or_default();
+                    self.wiki_attachments =
+                        db.get_attachments_for_article(id).unwrap_or_default();
                     self.wiki_current = Some(article);
                 }
                 Err(e) => {
@@ -737,6 +752,7 @@ impl MindGridApp {
         } else {
             self.wiki_current = None;
             self.wiki_backlinks.clear();
+            self.wiki_attachments.clear();
         }
         if let Some(e) = deferred_err {
             self.set_status(e, true);
@@ -762,6 +778,8 @@ impl MindGridApp {
         self.wiki_current_id = None;
         self.wiki_current = None;
         self.wiki_backlinks.clear();
+        self.wiki_attachments.clear();
+        self.wiki_show_symbol_popup = false;
         self.wiki_editing = true;
         self.wiki_edit_title = title.clone().unwrap_or_default();
         self.wiki_edit_category = String::new();
@@ -823,6 +841,9 @@ impl MindGridApp {
         };
         match result {
             Ok(id) => {
+                // Anhänge, die nicht mehr im Inhalt referenziert sind, entfernen.
+                let refs = extract_attachment_ids(&content);
+                let _ = db.delete_unreferenced_article_attachments(id, &refs);
                 self.wiki_editing = false;
                 self.wiki_pending_new_title = None;
                 self.wiki_current_id = Some(id);
@@ -3274,17 +3295,21 @@ impl MindGridApp {
         ui.add_space(8.0);
         ui.label(
             RichText::new(
-                "Markdown erlaubt. [[Doppelklammern]] verlinken andere Artikel (Klick legt fehlende an).",
+                "Markdown erlaubt. [[Doppelklammern]] verlinken Artikel. Schriftart/-größe: {{f:Arial|s:18}}Text{{/f}} · Bilder: ![name](attachment:ID) · Dokumente: [name](attachment:ID)",
             )
             .size(11.5)
             .color(p.text_muted),
         );
         ui.add_space(6.0);
 
+        self.render_wiki_toolbar(ui, p);
+        ui.add_space(4.0);
+
         let save_shortcut = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add(
                 egui::TextEdit::multiline(&mut self.wiki_edit_content)
+                    .id(Self::wiki_editor_id())
                     .desired_width(ui.available_width())
                     .desired_rows(20)
                     .font(egui::TextStyle::Monospace)
@@ -3318,6 +3343,484 @@ impl MindGridApp {
                 self.wiki_cancel_edit();
             }
         });
+    }
+
+    // ---------- Wiki-Editor: Werkzeugleiste ----------
+
+    fn wiki_editor_id() -> egui::Id {
+        egui::Id::new("wiki_edit_content_box")
+    }
+
+    /// Zeichenindex des Primär-Cursors im Wiki-Editor (Stand des letzten Frames).
+    fn wiki_cursor_index(&self, ui: &egui::Ui) -> Option<usize> {
+        let state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), Self::wiki_editor_id())?;
+        let range = state.cursor.char_range()?;
+        Some(range.primary.index)
+    }
+
+    /// Auswahl (Start, Ende) als Zeichenindizes, falls markiert.
+    fn wiki_selection(&self, ui: &egui::Ui) -> Option<(usize, usize)> {
+        let state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), Self::wiki_editor_id())?;
+        let range = state.cursor.char_range()?;
+        let (a, b) = (range.secondary.index, range.primary.index);
+        Some((a.min(b), a.max(b)))
+    }
+
+    fn wiki_set_cursor(&self, ui: &egui::Ui, char_index: usize) {
+        if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), Self::wiki_editor_id()) {
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
+                    char_index,
+                ))));
+            state.store(ui.ctx(), Self::wiki_editor_id());
+        }
+    }
+
+    /// Wandelt einen Zeichenindex in einen Byte-Offset um (egui zählt Zeichen).
+    fn wiki_char_to_byte(text: &str, char_index: usize) -> usize {
+        text.char_indices()
+            .nth(char_index)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len())
+    }
+
+    /// Fügt Text an der Cursor-Position ein; der Cursor landet `cursor_back`
+    /// Zeichen vor dem Ende des eingefügten Texts.
+    fn wiki_insert_at_cursor(&mut self, ui: &egui::Ui, snippet: &str, cursor_back: usize) {
+        let snippet_chars = snippet.chars().count();
+        let idx = self
+            .wiki_cursor_index(ui)
+            .unwrap_or_else(|| self.wiki_edit_content.chars().count());
+        let byte = Self::wiki_char_to_byte(&self.wiki_edit_content, idx);
+        self.wiki_edit_content.insert_str(byte, snippet);
+        let new_idx = idx + snippet_chars - cursor_back.min(snippet_chars);
+        self.wiki_set_cursor(ui, new_idx);
+    }
+
+    /// Umschließt die Auswahl mit before/after; ohne Auswahl wird eine
+    /// Vorlage eingefügt und der Cursor zwischen die Marker gesetzt.
+    fn wiki_wrap_selection(&mut self, ui: &egui::Ui, before: &str, after: &str) {
+        let content_chars = self.wiki_edit_content.chars().count();
+        let (sel_start, sel_end) = self
+            .wiki_selection(ui)
+            .unwrap_or((content_chars, content_chars));
+        if sel_start == sel_end {
+            let snippet = format!("{before}{after}");
+            self.wiki_insert_at_cursor(ui, &snippet, after.chars().count());
+        } else {
+            let start_b = Self::wiki_char_to_byte(&self.wiki_edit_content, sel_start);
+            let end_b = Self::wiki_char_to_byte(&self.wiki_edit_content, sel_end);
+            let inner = self.wiki_edit_content[start_b..end_b].to_string();
+            let wrapped = format!("{before}{inner}{after}");
+            self.wiki_edit_content.replace_range(start_b..end_b, &wrapped);
+            self.wiki_set_cursor(ui, sel_start + wrapped.chars().count());
+        }
+    }
+
+    /// Setzt das Markdown-Präfix der aktuellen Zeile (Überschrift/Liste);
+    /// vorhandene Zeilenpräfixe werden ersetzt, leerer Präfix = Absatz.
+    fn wiki_set_line_prefix(&mut self, ui: &egui::Ui, prefix: &str) {
+        let Some(idx) = self.wiki_cursor_index(ui) else {
+            return;
+        };
+        let content = self.wiki_edit_content.clone();
+        let byte = Self::wiki_char_to_byte(&content, idx);
+        let line_start_b = content[..byte].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let line_end_b = content[byte..]
+            .find('\n')
+            .map(|p| byte + p)
+            .unwrap_or(content.len());
+        let line = &content[line_start_b..line_end_b];
+
+        let mut rest = line.trim_start();
+        let after_hashes = rest.trim_start_matches('#');
+        if after_hashes.len() < rest.len() {
+            rest = after_hashes.trim_start();
+        }
+        if let Some(r) = rest
+            .strip_prefix("- ")
+            .or_else(|| rest.strip_prefix("* "))
+        {
+            rest = r;
+        } else if let Some(dot) = rest.find(". ") {
+            if dot > 0 && rest[..dot].chars().all(|c| c.is_ascii_digit()) {
+                rest = &rest[dot + 2..];
+            }
+        }
+
+        let new_line = if prefix.is_empty() {
+            rest.to_string()
+        } else {
+            format!("{prefix}{rest}")
+        };
+        let mut new_content = String::with_capacity(content.len() + new_line.len());
+        new_content.push_str(&content[..line_start_b]);
+        new_content.push_str(&new_line);
+        new_content.push_str(&content[line_end_b..]);
+        let delta = new_line.chars().count() as isize - line.chars().count() as isize;
+        self.wiki_edit_content = new_content;
+        let max_chars = self.wiki_edit_content.chars().count();
+        let new_idx = (idx as isize + delta).clamp(0, max_chars as isize) as usize;
+        self.wiki_set_cursor(ui, new_idx);
+    }
+
+    /// Werkzeugleiste über dem Wiki-Editor.
+    fn render_wiki_toolbar(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        Frame::new()
+            .fill(p.bg_input)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // Absatz & Überschriften
+                    for (label, prefix, tip) in [
+                        ("Absatz", "", "Normaler Absatz"),
+                        ("Ü1", "# ", "Überschrift 1"),
+                        ("Ü2", "## ", "Überschrift 2"),
+                        ("Ü3", "### ", "Überschrift 3"),
+                    ] {
+                        if small_toolbar_button(ui, p, label)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.wiki_set_line_prefix(ui, prefix);
+                        }
+                    }
+
+                    ui.separator();
+
+                    // Aufzählungen
+                    if small_toolbar_button(ui, p, "• Liste")
+                        .on_hover_text("Aufzählung (Punkte)")
+                        .clicked()
+                    {
+                        self.wiki_set_line_prefix(ui, "- ");
+                    }
+                    if small_toolbar_button(ui, p, "1. Liste")
+                        .on_hover_text("Aufzählung (nummeriert)")
+                        .clicked()
+                    {
+                        self.wiki_set_line_prefix(ui, "1. ");
+                    }
+
+                    ui.separator();
+
+                    // Schriftart & -größe
+                    egui::ComboBox::from_id_salt("wiki_font_combo")
+                        .selected_text(
+                            RichText::new(self.wiki_edit_font.clone()).size(12.0),
+                        )
+                        .width(105.0)
+                        .show_ui(ui, |ui| {
+                            for &f in WIKI_FONTS {
+                                ui.selectable_value(
+                                    &mut self.wiki_edit_font,
+                                    f.to_string(),
+                                    f,
+                                );
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("wiki_size_combo")
+                        .selected_text(
+                            RichText::new(format!("{} pt", self.wiki_edit_size)).size(12.0),
+                        )
+                        .width(58.0)
+                        .show_ui(ui, |ui| {
+                            for &s in WIKI_SIZES {
+                                ui.selectable_value(
+                                    &mut self.wiki_edit_size,
+                                    s,
+                                    format!("{s} pt"),
+                                );
+                            }
+                        });
+                    if small_toolbar_button(ui, p, "Anwenden")
+                        .on_hover_text(
+                            "Schriftart und -größe auf die Auswahl anwenden \
+                             ({{f:Arial|s:18}}Text{{/f}})",
+                        )
+                        .clicked()
+                    {
+                        let spec = format!("{{{{f:{}|s:{}}}}}", self.wiki_edit_font, self.wiki_edit_size);
+                        self.wiki_wrap_selection(ui, &spec, "{{/f}}");
+                    }
+
+                    ui.separator();
+
+                    // Symbol
+                    if small_toolbar_button(ui, p, "◘ Symbol")
+                        .on_hover_text("Symbol einfügen")
+                        .clicked()
+                    {
+                        self.wiki_show_symbol_popup = !self.wiki_show_symbol_popup;
+                    }
+
+                    // Tabelle
+                    if small_toolbar_button(ui, p, "▦ Tabelle")
+                        .on_hover_text("Tabelle einfügen")
+                        .clicked()
+                    {
+                        self.wiki_insert_at_cursor(
+                            ui,
+                            "\n| Spalte 1 | Spalte 2 | Spalte 3 |\n|---|---|---|\n| Zelle | Zelle | Zelle |\n| Zelle | Zelle | Zelle |\n",
+                            0,
+                        );
+                    }
+
+                    // Bild / Dokument / PDF
+                    if small_toolbar_button(ui, p, "🖼 Bild")
+                        .on_hover_text("Bild einfügen (wird in der Vorschau angezeigt)")
+                        .clicked()
+                    {
+                        self.wiki_insert_attachment(ui, true);
+                    }
+                    if small_toolbar_button(ui, p, "📎 Dokument")
+                        .on_hover_text("Dokument oder PDF anhängen und verlinken")
+                        .clicked()
+                    {
+                        self.wiki_insert_attachment(ui, false);
+                    }
+                });
+
+                if self.wiki_show_symbol_popup {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Symbol einfügen:")
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                    let mut insert_symbol: Option<&'static str> = None;
+                    egui::Grid::new("wiki_symbol_grid")
+                        .num_columns(8)
+                        .spacing([4.0, 4.0])
+                        .show(ui, |ui| {
+                            for sym in SYMBOLS {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(sym.icon).size(16.0))
+                                            .fill(p.bg_card)
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(egui::vec2(30.0, 28.0)),
+                                    )
+                                    .on_hover_text(sym.label)
+                                    .clicked()
+                                {
+                                    insert_symbol = Some(sym.icon);
+                                }
+                            }
+                        });
+                    if let Some(icon) = insert_symbol {
+                        self.wiki_insert_at_cursor(ui, icon, 0);
+                        self.wiki_show_symbol_popup = false;
+                    }
+                }
+            });
+    }
+
+    /// Stellt sicher, dass der Artikel gespeichert ist (für Anhänge nötig);
+    /// legt neue Artikel bei Bedarf an, ohne den Bearbeiten-Modus zu verlassen.
+    fn wiki_ensure_saved_for_attachment(&mut self) -> Option<i64> {
+        if let Some(id) = self.wiki_current_id {
+            return Some(id);
+        }
+        let title = self.wiki_edit_title.trim().to_string();
+        if title.is_empty() {
+            self.set_status(
+                "Bitte zuerst einen Titel eingeben – der Artikel wird zum Anhängen gespeichert.",
+                true,
+            );
+            return None;
+        }
+        let content = self.wiki_edit_content.clone();
+        let category = self.wiki_edit_category.trim().to_string();
+        let Some(db) = self.db.as_mut() else {
+            self.set_status("Keine Datenbankverbindung aktiv.", true);
+            return None;
+        };
+        match db.insert_article(&title, &content, &category) {
+            Ok(id) => {
+                self.wiki_current_id = Some(id);
+                self.refresh_all();
+                if let Some(article) = &self.wiki_current {
+                    self.wiki_edit_updated_at = article.updated_at.clone();
+                }
+                self.set_status("Artikel wurde angelegt.", false);
+                Some(id)
+            }
+            Err(e) => {
+                self.set_status(e, true);
+                None
+            }
+        }
+    }
+
+    /// Wählt eine Datei aus und hängt sie (nach evtl. Anlegen) an den Artikel;
+    /// fügt die Markdown-Referenz an der Cursor-Position ein.
+    fn wiki_insert_attachment(&mut self, ui: &egui::Ui, image: bool) {
+        let Some(article_id) = self.wiki_ensure_saved_for_attachment() else {
+            return;
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(if image { "Bild einfügen" } else { "Dokument/PDF einfügen" });
+        dialog = if image {
+            dialog.add_filter("Bilder", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+        } else {
+            dialog.add_filter(
+                "Dokumente & PDF",
+                &["pdf", "doc", "docx", "txt", "md", "xls", "xlsx", "pptx", "csv", "zip"],
+            )
+        };
+        let Some(path) = dialog.pick_file() else {
+            return;
+        };
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let data = match fs::read(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_status(format!("{file_name} konnte nicht gelesen werden: {e}"), true);
+                return;
+            }
+        };
+        let kind = AttachmentKind::from_file_name(file_name);
+        let attach_id = match self
+            .db
+            .as_mut()
+            .map(|db| db.add_article_attachment(article_id, file_name, kind, &data))
+        {
+            Some(Ok(id)) => id,
+            Some(Err(e)) => {
+                self.set_status(e, true);
+                return;
+            }
+            None => {
+                self.set_status("Keine Datenbankverbindung aktiv.", true);
+                return;
+            }
+        };
+        let markup = if image {
+            format!("![{file_name}](attachment:{attach_id})\n")
+        } else {
+            format!("[{file_name}](attachment:{attach_id})\n")
+        };
+        self.wiki_insert_at_cursor(ui, &markup, 1);
+        self.refresh_wiki_attachments(article_id);
+        self.set_status(format!("Anhang hinzugefügt: {file_name}"), false);
+    }
+
+    fn refresh_wiki_attachments(&mut self, article_id: i64) {
+        if let Some(db) = self.db.as_ref() {
+            match db.get_attachments_for_article(article_id) {
+                Ok(list) => self.wiki_attachments = list,
+                Err(_) => self.wiki_attachments.clear(),
+            }
+        }
+    }
+
+    fn open_article_attachment(&mut self, attachment_id: i64) {
+        let Some(db) = self.db.as_ref() else {
+            self.set_status("Keine Datenbankverbindung aktiv.", true);
+            return;
+        };
+        let meta = match db.get_article_attachment_meta(attachment_id) {
+            Ok(m) => m,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        let data = match db.get_article_attachment_data(attachment_id) {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        match open_bytes_externally(&meta.file_name, &data) {
+            Ok(_) => self.set_status(format!("Anhang geöffnet: {}", meta.file_name), false),
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    /// Löscht einen Artikel-Anhang und entfernt alle Referenzen aus dem Inhalt.
+    fn delete_article_attachment(&mut self, attachment_id: i64) {
+        let Some(article_id) = self.wiki_current_id else {
+            return;
+        };
+        let title = self.wiki_edit_title.trim().to_string();
+        let category = self.wiki_edit_category.trim().to_string();
+        let updated_at = self.wiki_edit_updated_at.clone();
+        let content = strip_attachment_ref(&self.wiki_edit_content, attachment_id);
+        let Some(db) = self.db.as_mut() else {
+            self.set_status("Keine Datenbankverbindung aktiv.", true);
+            return;
+        };
+        if let Err(e) = db.update_article(
+            article_id,
+            &title,
+            &content,
+            &category,
+            Some(updated_at.as_str()).filter(|s| !s.is_empty()),
+        ) {
+            self.set_status(e, true);
+            return;
+        }
+        if let Err(e) = db.delete_article_attachment(attachment_id) {
+            self.set_status(e, true);
+            return;
+        }
+        self.wiki_edit_content = content;
+        self.wiki_texture_cache.remove(&attachment_id);
+        self.refresh_all();
+        self.refresh_wiki_attachments(article_id);
+        self.set_status("Anhang gelöscht.", false);
+    }
+
+    /// Dekodiert referenzierte Artikel-Bilder in Texturen (einmalig).
+    fn ensure_wiki_textures(&mut self, ctx: &egui::Context, ids: &[i64]) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        for &id in ids {
+            if self.wiki_texture_cache.contains_key(&id)
+                || self.failed_image_attachments.contains(&id)
+            {
+                continue;
+            }
+            let Ok(meta) = db.get_article_attachment_meta(id) else {
+                continue;
+            };
+            if meta.kind != AttachmentKind::Image {
+                continue;
+            }
+            let Ok(data) = db.get_article_attachment_data(id) else {
+                continue;
+            };
+            match image::load_from_memory(&data) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color_image =
+                        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    let tex = ctx.load_texture(
+                        format!("wiki-att-{id}"),
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.wiki_texture_cache.insert(id, tex);
+                }
+                Err(_) => {
+                    self.failed_image_attachments.insert(id);
+                }
+            }
+        }
     }
 
     /// Artikelansicht: Titel, Metadaten, Markdown-Inhalt, Verweise und Backlinks.
@@ -3369,8 +3872,20 @@ impl MindGridApp {
         ui.separator();
         ui.add_space(4.0);
 
+        let attachment_ids = extract_attachment_ids(&article.content);
+        let ctx = ui.ctx().clone();
+        self.ensure_wiki_textures(&ctx, &attachment_ids);
+
         let mut clicked_links: Vec<String> = Vec::new();
-        render_wiki_body(ui, &article.content, p, &mut clicked_links);
+        let mut clicked_attachments: Vec<i64> = Vec::new();
+        render_wiki_body(
+            ui,
+            &article.content,
+            p,
+            &mut clicked_links,
+            &mut clicked_attachments,
+            &self.wiki_texture_cache,
+        );
         ui.add_space(8.0);
 
         let outgoing = extract_wikilinks(&article.content);
@@ -3415,8 +3930,65 @@ impl MindGridApp {
             }
         }
 
+        // Anhänge des Artikels (Bilder, Dokumente, PDFs) mit Öffnen/Löschen.
+        let mut open_attachment: Option<i64> = None;
+        let mut delete_attachment: Option<i64> = None;
+        let attachments = self.wiki_attachments.clone();
+        if !attachments.is_empty() {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Anhänge")
+                    .size(13.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            for att in attachments {
+                ui.horizontal(|ui| {
+                    let kind_label = match att.kind {
+                        AttachmentKind::Image => "🖼",
+                        AttachmentKind::Document => "📄",
+                    };
+                    if ui
+                        .link(
+                            RichText::new(format!("{kind_label} {}", att.file_name))
+                                .size(13.0)
+                                .color(p.accent),
+                        )
+                        .on_hover_text("Anhang öffnen")
+                        .clicked()
+                    {
+                        open_attachment = Some(att.id);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1} kB",
+                            att.size_bytes as f64 / 1024.0
+                        ))
+                        .size(11.0)
+                        .color(p.text_muted),
+                    );
+                    if icon_button(ui, p, UiIcon::Delete, 13.0, "Anhang löschen", false)
+                        .clicked()
+                    {
+                        delete_attachment = Some(att.id);
+                    }
+                });
+            }
+        }
+
         for target in clicked_links {
             self.wiki_navigate(&target);
+        }
+        for id in clicked_attachments {
+            self.open_article_attachment(id);
+        }
+        if let Some(id) = open_attachment {
+            self.open_article_attachment(id);
+        }
+        if let Some(id) = delete_attachment {
+            self.delete_article_attachment(id);
         }
     }
 
@@ -5063,10 +5635,11 @@ fn render_inline_markdown(
     base_color: Color32,
     font_size: f32,
     strikethrough: bool,
+    family: &egui::FontFamily,
 ) {
     let mut job = egui::text::LayoutJob::default();
     let normal_fmt = make_text_format(
-        egui::FontId::proportional(font_size),
+        egui::FontId::new(font_size, family.clone()),
         base_color,
         Color32::TRANSPARENT,
         strikethrough,
@@ -5078,7 +5651,7 @@ fn render_inline_markdown(
         Color32::BLACK
     };
     let bold_fmt = make_text_format(
-        egui::FontId::proportional(font_size + 0.6),
+        egui::FontId::new(font_size + 0.6, family.clone()),
         bold_color,
         Color32::TRANSPARENT,
         strikethrough,
@@ -5217,7 +5790,7 @@ fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
                     Stroke::new(1.4_f32, p.accent),
                     egui::StrokeKind::Inside,
                 );
-                render_inline_markdown(ui, "", todo, p, p.text_primary, body_size, false);
+                render_inline_markdown(ui, "", todo, p, p.text_primary, body_size, false, &egui::FontFamily::Proportional);
             });
         } else if let Some(done) = trimmed
             .strip_prefix("- [x] ")
@@ -5235,12 +5808,12 @@ fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
                     UiIcon::Check,
                     Some(Color32::WHITE),
                 );
-                render_inline_markdown(ui, "", done, p, p.text_muted, body_size, true);
+                render_inline_markdown(ui, "", done, p, p.text_muted, body_size, true, &egui::FontFamily::Proportional);
             });
         } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            render_inline_markdown(ui, "•  ", item, p, p.text_primary, body_size, false);
+            render_inline_markdown(ui, "•  ", item, p, p.text_primary, body_size, false, &egui::FontFamily::Proportional);
         } else {
-            render_inline_markdown(ui, "", line, p, p.text_primary, body_size, false);
+            render_inline_markdown(ui, "", line, p, p.text_primary, body_size, false, &egui::FontFamily::Proportional);
         }
     }
 
@@ -5271,15 +5844,89 @@ fn extract_wikilinks(content: &str) -> Vec<String> {
 
 /// Rendert eine Textzeile mit klickbaren `[[Wikilinks]]`; normaler Text
 /// durchläuft die übliche Inline-Markdown-Formatierung (fett, Code).
+/// Rendert eine Fließtext-Zeile inkl. `[[Wikilinks]]`, Anhang-Referenzen
+/// (`![bild](attachment:N)`, `[dokument](attachment:N)`) und Schrift-Spans.
 fn render_wiki_line(
     ui: &mut egui::Ui,
     text: &str,
     p: &ThemePalette,
     size: f32,
     clicked: &mut Vec<String>,
+    clicked_attachments: &mut Vec<i64>,
+    textures: &HashMap<i64, egui::TextureHandle>,
+) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        match find_attachment_ref(rest) {
+            Some((start, end, name, id, is_image)) => {
+                if start > 0 {
+                    render_wiki_line_plain(ui, &rest[..start], p, size, clicked);
+                }
+                if is_image {
+                    render_wiki_image(ui, p, textures, id, &name, clicked_attachments);
+                } else if ui
+                    .link(
+                        RichText::new(format!("📄 {name}"))
+                            .size(size)
+                            .color(p.accent),
+                    )
+                    .on_hover_text("Anhang öffnen")
+                    .clicked()
+                {
+                    clicked_attachments.push(id);
+                }
+                rest = &rest[end..];
+            }
+            None => {
+                render_wiki_line_plain(ui, rest, p, size, clicked);
+                break;
+            }
+        }
+    }
+}
+
+/// Wikilinks und Schrift-Spans ohne Anhang-Referenzen.
+fn render_wiki_line_plain(
+    ui: &mut egui::Ui,
+    text: &str,
+    p: &ThemePalette,
+    size: f32,
+    clicked: &mut Vec<String>,
+) {
+    match find_font_span(text) {
+        Some((start, spec, open_end, close_start, end)) => {
+            if start > 0 {
+                render_wiki_links(ui, &text[..start], p, size, clicked);
+            }
+            let (family, span_size) = font_span_format(&spec, size);
+            render_wiki_links_family(ui, &text[open_end..close_start], p, span_size, clicked, &family);
+            render_wiki_line_plain(ui, &text[end..], p, size, clicked);
+        }
+        None => render_wiki_links(ui, text, p, size, clicked),
+    }
+}
+
+/// `[[Wikilinks]]` im Fließtext sind klickbar.
+fn render_wiki_links(
+    ui: &mut egui::Ui,
+    text: &str,
+    p: &ThemePalette,
+    size: f32,
+    clicked: &mut Vec<String>,
+) {
+    render_wiki_links_family(ui, text, p, size, clicked, &egui::FontFamily::Proportional);
+}
+
+fn render_wiki_links_family(
+    ui: &mut egui::Ui,
+    text: &str,
+    p: &ThemePalette,
+    size: f32,
+    clicked: &mut Vec<String>,
+    family: &egui::FontFamily,
 ) {
     if !text.contains("[[") {
-        render_inline_markdown(ui, "", text, p, p.text_primary, size, false);
+        render_inline_markdown(ui, "", text, p, p.text_primary, size, false, family);
         return;
     }
     let mut rest = text;
@@ -5287,7 +5934,16 @@ fn render_wiki_line(
         match rest.find("[[") {
             Some(start) => {
                 if start > 0 {
-                    render_inline_markdown(ui, "", &rest[..start], p, p.text_primary, size, false);
+                    render_inline_markdown(
+                        ui,
+                        "",
+                        &rest[..start],
+                        p,
+                        p.text_primary,
+                        size,
+                        false,
+                        family,
+                    );
                 }
                 let after = &rest[start + 2..];
                 if let Some(end) = after.find("]]") {
@@ -5315,26 +5971,248 @@ fn render_wiki_line(
                 }
             }
             None => {
-                render_inline_markdown(ui, "", rest, p, p.text_primary, size, false);
+                render_inline_markdown(ui, "", rest, p, p.text_primary, size, false, family);
                 break;
             }
         }
     }
 }
 
-/// Markdown-Vorschau für Wiki-Artikel: wie die Notiz-Vorschau, aber
-/// `[[Wikilinks]]` im Fließtext sind klickbar.
+/// Bild in der Wiki-Vorschau (Textur vorab per `ensure_wiki_textures` laden).
+fn render_wiki_image(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    textures: &HashMap<i64, egui::TextureHandle>,
+    id: i64,
+    name: &str,
+    clicked_open: &mut Vec<i64>,
+) {
+    match textures.get(&id) {
+        Some(tex) => {
+            let resp = ui
+                .add(
+                    egui::Image::new(tex)
+                        .max_size(egui::vec2(480.0, 360.0))
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .on_hover_text(format!("{name} – Klick zum Öffnen"));
+            if resp.clicked() {
+                clicked_open.push(id);
+            }
+        }
+        None => {
+            ui.label(
+                RichText::new(format!("🖼 {name}"))
+                    .size(13.0)
+                    .color(p.text_muted),
+            );
+        }
+    }
+}
+
+/// Sucht die nächste `![name](attachment:N)`- bzw. `[name](attachment:N)`-Referenz.
+/// Gibt (start, end_exclusive, name, id, ist_bild) zurück.
+fn find_attachment_ref(text: &str) -> Option<(usize, usize, String, i64, bool)> {
+    const MARKER: &str = "(attachment:";
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find(MARKER) {
+        let abs = search_from + rel;
+        let after = &text[abs + MARKER.len()..];
+        let close = after.find(')')?;
+        let id_str: String = after[..close].chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(id) = id_str.parse::<i64>() else {
+            search_from = abs + MARKER.len();
+            continue;
+        };
+        if !text[..abs].ends_with("](") {
+            search_from = abs + MARKER.len();
+            continue;
+        }
+        let before = &text[..abs - 2];
+        let Some(open) = before.rfind('[') else {
+            search_from = abs + MARKER.len();
+            continue;
+        };
+        let bytes = text.as_bytes();
+        let is_image = open > 0 && bytes[open - 1] == b'!';
+        let name = &text[open + 1..abs - 2];
+        let start = if is_image { open - 1 } else { open };
+        let end = abs + MARKER.len() + close + 1;
+        return Some((start, end, name.to_string(), id, is_image));
+    }
+    None
+}
+
+/// Prüft, ob eine Zeile ausschließlich eine Bild-Referenz ist.
+fn parse_attachment_image(trimmed: &str) -> Option<(String, i64)> {
+    if !trimmed.starts_with("![") {
+        return None;
+    }
+    let (start, end, name, id, is_image) = find_attachment_ref(trimmed)?;
+    if is_image && start == 0 && end == trimmed.len() {
+        Some((name, id))
+    } else {
+        None
+    }
+}
+
+/// Sucht den nächsten Schrift-Span `{{f:Name|s:Größe}}Text{{/f}}`.
+/// Gibt (start, spec, open_end, close_start, end_exclusive) zurück.
+fn find_font_span(text: &str) -> Option<(usize, String, usize, usize, usize)> {
+    let open = text.find("{{")?;
+    let close_rel = text[open..].find("}}")?;
+    let spec = text[open + 2..open + close_rel].to_string();
+    let spec_clean = spec.replace(' ', "");
+    if !(spec_clean.starts_with("f:") || spec_clean.starts_with("s:")) {
+        return None;
+    }
+    let open_end = open + close_rel + 2;
+    const CLOSE: &str = "{{/f}}";
+    let close_rel = text[open_end..].find(CLOSE)?;
+    let close_start = open_end + close_rel;
+    Some((open, spec_clean, open_end, close_start, close_start + CLOSE.len()))
+}
+
+/// Löst einen Span-Spec (`f:Name|s:18`) in FontFamily + Größe auf;
+/// nicht angegebene Werte werden vom Basiswert übernommen.
+fn font_span_format(spec: &str, base_size: f32) -> (egui::FontFamily, f32) {
+    let mut family = egui::FontFamily::Proportional;
+    let mut size = base_size;
+    for part in spec.split('|') {
+        if let Some(name) = part.strip_prefix("f:") {
+            if !name.is_empty() {
+                family = egui::FontFamily::Name(name.into());
+            }
+        } else if let Some(sz) = part.strip_prefix("s:") {
+            if let Ok(v) = sz.parse::<f32>() {
+                if (6.0..=96.0).contains(&v) {
+                    size = v;
+                }
+            }
+        }
+    }
+    (family, size)
+}
+
+/// Parst eine Markdown-Tabellenzeile in Zellen.
+fn parse_table_row(line: &str) -> Option<Vec<String>> {
+    let t = line.trim();
+    if !(t.len() >= 2 && t.starts_with('|') && t.ends_with('|')) {
+        return None;
+    }
+    Some(t[1..t.len() - 1].split('|').map(|c| c.trim().to_string()).collect())
+}
+
+/// Erkennung der Trennzeile `|---|:---:|`.
+fn is_table_separator(row: &[String]) -> bool {
+    !row.is_empty()
+        && row.iter().all(|c| {
+            let c = c.trim().trim_matches(':');
+            !c.is_empty() && c.chars().all(|ch| ch == '-')
+        })
+}
+
+fn render_markdown_table(ui: &mut egui::Ui, rows: &[Vec<String>], p: &ThemePalette) {
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if cols == 0 || rows.is_empty() {
+        return;
+    }
+    Frame::new()
+        .fill(p.bg_card)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(6))
+        .show(ui, |ui| {
+            egui::Grid::new(ui.id().with("md_table"))
+                .striped(true)
+                .min_col_width(56.0)
+                .show(ui, |ui| {
+                    for (ri, row) in rows.iter().enumerate() {
+                        for ci in 0..cols {
+                            let cell = row.get(ci).cloned().unwrap_or_default();
+                            let mut text = RichText::new(cell).size(13.0);
+                            text = if ri == 0 {
+                                text.strong().color(p.text_primary)
+                            } else {
+                                text.color(p.text_primary)
+                            };
+                            ui.label(text);
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+/// Entfernt alle Referenzen auf einen Anhang aus dem Markdown (inkl. Zeile).
+fn strip_attachment_ref(content: &str, attachment_id: i64) -> String {
+    let needle = format!("(attachment:{attachment_id})");
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(pos) = rest.find(&needle) {
+        let before = &rest[..pos];
+        match before.rfind('[') {
+            Some(open) => {
+                // "!"-Präfix von Bildern mitsamt Klammer entfernen.
+                let cut = if open > 0 && before.as_bytes()[open - 1] == b'!' {
+                    open - 1
+                } else {
+                    open
+                };
+                out.push_str(&before[..cut]);
+            }
+            None => out.push_str(before),
+        }
+        rest = &rest[pos + needle.len()..];
+        if let Some(stripped) = rest.strip_prefix(')') {
+            rest = stripped;
+        }
+        if let Some(stripped) = rest.strip_prefix("\r\n") {
+            rest = stripped;
+        } else if let Some(stripped) = rest.strip_prefix('\n') {
+            rest = stripped;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Sammelt alle im Markdown referenzierten Anhang-IDs `(attachment:N)`.
+fn extract_attachment_ids(content: &str) -> Vec<i64> {
+    const MARKER: &str = "(attachment:";
+    let mut ids = Vec::new();
+    let mut rest = content;
+    while let Some(pos) = rest.find(MARKER) {
+        let after = &rest[pos + MARKER.len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<i64>() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        rest = after;
+    }
+    ids
+}
+
+/// Markdown-Vorschau für Wiki-Artikel: Überschriften, Listen, Tabellen,
+/// Bilder/Anhänge und klickbare `[[Wikilinks]]`.
 fn render_wiki_body(
     ui: &mut egui::Ui,
     content: &str,
     p: &ThemePalette,
     clicked: &mut Vec<String>,
+    clicked_attachments: &mut Vec<i64>,
+    textures: &HashMap<i64, egui::TextureHandle>,
 ) {
     let body_size = ui.style().text_styles[&egui::TextStyle::Body].size;
     let mut in_code_block = false;
     let mut code_lines: Vec<&str> = Vec::new();
 
-    for line in content.lines() {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             if in_code_block {
@@ -5344,10 +6222,34 @@ fn render_wiki_body(
             } else {
                 in_code_block = true;
             }
+            i += 1;
             continue;
         }
         if in_code_block {
             code_lines.push(line);
+            i += 1;
+            continue;
+        }
+
+        // Allein stehende Bild-Referenz als Bildblock rendern.
+        if let Some((name, id)) = parse_attachment_image(trimmed) {
+            render_wiki_image(ui, p, textures, id, &name, clicked_attachments);
+            i += 1;
+            continue;
+        }
+
+        // Tabellenblock sammeln und rendern.
+        if trimmed.starts_with('|') {
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            while i < lines.len() {
+                match parse_table_row(lines[i]) {
+                    Some(r) => rows.push(r),
+                    None => break,
+                }
+                i += 1;
+            }
+            rows.retain(|r| !is_table_separator(r));
+            render_markdown_table(ui, &rows, p);
             continue;
         }
 
@@ -5381,19 +6283,75 @@ fn render_wiki_body(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.label(RichText::new("•  ").size(body_size).color(p.text_primary));
-                render_wiki_line(ui, item, p, body_size, clicked);
+                render_wiki_line(ui, item, p, body_size, clicked, clicked_attachments, textures);
             });
+        } else if let Some(dot) = trimmed.find(". ") {
+            let num = &trimmed[..dot];
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(
+                        RichText::new(format!("{num}.  "))
+                            .size(body_size)
+                            .color(p.text_primary),
+                    );
+                    render_wiki_line(
+                        ui,
+                        &trimmed[dot + 2..],
+                        p,
+                        body_size,
+                        clicked,
+                        clicked_attachments,
+                        textures,
+                    );
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    render_wiki_line(ui, line, p, body_size, clicked, clicked_attachments, textures);
+                });
+            }
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                render_wiki_line(ui, line, p, body_size, clicked);
+                render_wiki_line(ui, line, p, body_size, clicked, clicked_attachments, textures);
             });
         }
+        i += 1;
     }
 
     if in_code_block && !code_lines.is_empty() {
         render_code_block(ui, &code_lines.join("\n"), p);
     }
+}
+
+/// Verfügbare Schriftarten für die Wiki-Textgestaltung (in main.rs registriert).
+const WIKI_FONTS: &[&str] = &[
+    "Arial",
+    "Calibri",
+    "Candara",
+    "Corbel",
+    "Georgia",
+    "Impact",
+    "Segoe UI",
+    "Tahoma",
+    "Times New Roman",
+    "Trebuchet MS",
+    "Verdana",
+    "Courier New",
+    "Consolas",
+];
+
+const WIKI_SIZES: &[f32] = &[10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 36.0];
+
+/// Kleine Schaltfläche der Wiki-Werkzeugleiste.
+fn small_toolbar_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).color(p.text_primary))
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(6)),
+    )
 }
 
 /// Zähler für eindeutige Temp-Dateinamen (verhindert überschriebene Dateien,
