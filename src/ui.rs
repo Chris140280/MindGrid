@@ -5081,7 +5081,7 @@ impl MindGridApp {
                 ui.separator();
                 ui.label(
                     RichText::new(
-                        "MindGrid v1.0.1 • Ersteller: CHFDev (Christian Franke) • MIT-Lizenz",
+                        "MindGrid v1.0.2 • Ersteller: CHFDev (Christian Franke) • MIT-Lizenz",
                     )
                     .size(11.5)
                     .color(p.text_muted),
