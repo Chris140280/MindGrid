@@ -1,6 +1,6 @@
 use eframe::egui::{
     epaint::{PathStroke, Shape},
-    pos2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2,
+    pos2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2,
 };
 use std::f32::consts::TAU;
 
@@ -37,6 +37,7 @@ pub enum UiIcon {
     Database,
     User,
     Book,
+    Help,
 }
 
 struct IconCtx<'a> {
@@ -176,6 +177,7 @@ pub fn paint_ui_icon(painter: &Painter, rect: Rect, icon: UiIcon, tint_override:
         UiIcon::Database => paint_database(&c),
         UiIcon::User => paint_user(&c),
         UiIcon::Book => paint_book(&c),
+        UiIcon::Help => paint_help(&c),
     }
 }
 
@@ -894,6 +896,19 @@ fn paint_user(c: &IconCtx<'_>) {
     let col = Color32::from_rgb(99, 102, 241);
     c.painter.circle_filled(c.p(0.50, 0.34), c.s(0.17), col);
     c.painter.rect_filled(c.r(0.22, 0.56, 0.78, 0.86), c.cr(0.22), col);
+}
+
+/// Fragezeichen-Kreis für die Hilfe.
+fn paint_help(c: &IconCtx<'_>) {
+    let col = Color32::from_rgb(99, 102, 241);
+    c.painter.circle_filled(c.p(0.50, 0.50), c.s(0.36), col);
+    c.painter.text(
+        c.p(0.50, 0.48),
+        Align2::CENTER_CENTER,
+        "?",
+        FontId::proportional(c.s(0.58)),
+        Color32::WHITE,
+    );
 }
 
 fn paint_book(c: &IconCtx<'_>) {

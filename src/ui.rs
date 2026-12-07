@@ -67,6 +67,10 @@ pub struct MindGridApp {
     settings_backup_dir_input: String,
     settings_error: Option<String>,
 
+    // Help modal (Hilfethemen, Changelog, Lizenz)
+    show_help: bool,
+    help_tab: HelpTab,
+
     // Backup
     // Letzter fehlgeschlagener automatischer Backup-Versuch (Retry-Drossel)
     backup_last_attempt: Option<Instant>,
@@ -219,6 +223,8 @@ impl MindGridApp {
             expanded_years,
             expanded_months,
             show_settings: false,
+            show_help: false,
+            help_tab: HelpTab::Topics,
             settings_db_path_input,
             settings_backup_dir_input,
             settings_error: None,
@@ -1930,6 +1936,12 @@ impl MindGridApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, p, UiIcon::Help, 18.0, "Hilfe", false)
+                            .on_hover_text("Hilfethemen, Changelog und Lizenz")
+                            .clicked()
+                        {
+                            self.show_help = true;
+                        }
                         if icon_button(ui, p, UiIcon::Settings, 18.0, "Datenbank & Sync", false)
                             .clicked()
                         {
@@ -5495,6 +5507,318 @@ impl MindGridApp {
     }
 }
 
+/// Reiter des Hilfe-Modals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelpTab {
+    Topics,
+    Changelog,
+    License,
+}
+
+impl HelpTab {
+    const ALL: &'static [(HelpTab, &'static str)] = &[
+        (HelpTab::Topics, "Hilfethemen"),
+        (HelpTab::Changelog, "Changelog"),
+        (HelpTab::License, "Lizenz"),
+    ];
+}
+
+impl MindGridApp {
+    /// Hilfe-Modal: Hilfethemen, Changelog und Lizenzinformationen.
+    fn render_help_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.show_help {
+            return;
+        }
+        let mut open = self.show_help;
+
+        egui::Window::new("Hilfe")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size(egui::vec2(680.0, 560.0))
+            .show(ctx, |ui| {
+                // Reiterleiste als feste Leiste im Fenster, Inhalt in einem
+                // zentralen Panel mit ScrollArea (verhindert Resize-Wachstum).
+                egui::TopBottomPanel::top("help_modal_tabs").show_inside(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                        for &(tab, label) in HelpTab::ALL {
+                            let selected = self.help_tab == tab;
+                            if ui
+                                .selectable_label(selected, RichText::new(label).size(14.0))
+                                .clicked()
+                            {
+                                self.help_tab = tab;
+                            }
+                        }
+                    });
+                });
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink(false).show(
+                        ui,
+                        |ui| match self.help_tab {
+                            HelpTab::Topics => Self::render_help_topics(ui, p),
+                            HelpTab::Changelog => Self::render_help_changelog(ui, p),
+                            HelpTab::License => Self::render_help_license(ui, p),
+                        },
+                    );
+                });
+            });
+
+        self.show_help = open;
+    }
+
+    fn render_help_topics(ui: &mut egui::Ui, p: &ThemePalette) {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Hilfethemen")
+                .size(17.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.label(
+            RichText::new("Kurzanleitung zu den wichtigsten Funktionen von MindGrid.")
+                .size(12.5)
+                .color(p.text_muted),
+        );
+        ui.add_space(6.0);
+
+        for (title, body) in [
+            (
+                "Notizen erstellen und bearbeiten",
+                "Oben im Composer Uhrzeit, Symbol und Sprache wählen, Text eingeben und mit \
+                 \u{201e}Notiz speichern\u{201c} oder Strg+Enter sichern. Eine bestehende Notiz \
+                 lässt sich über den \u{201e}Bearbeiten\u{201c}-Button auf der Karte, per \
+                 Doppelklick auf die Karte oder über das Kontextmenü (Rechtsklick) öffnen — \
+                 wahlweise im Editor-Fenster.",
+            ),
+            (
+                "Markdown und Code",
+                "Der Editor unterstützt Markdown: # Überschrift, - Liste, [] Aufgabe, **Fett**, \
+                 `Code`. Über die Sprachauswahl (z. B. Rust, Python, SQL) wird der Text als Code \
+                 mit Syntaxhervorhebung dargestellt; der Editor zeigt Zeilennummern und \
+                 Markdown-Vorschau.",
+            ),
+            (
+                "Anhänge",
+                "Über \u{201e}Anhang\u{201c} im Composer oder \u{201e}Anhang hinzufügen\u{201c} im \
+                 Kontextmenü einer Notiz lassen sich Dateien anhängen. Bilder zeigen eine \
+                 Vorschau; über die Symbole auf der Karte öffnet man Anhänge extern oder \
+                 entfernt sie.",
+            ),
+            (
+                "Kalender und Termine",
+                "Über \u{201e}Kalender\u{201c} in der oberen Leiste erreicht man die \
+                 Monatsansicht mit Termin- und Notiz-Badges pro Tag. Termine werden im \
+                 Termin-Editor angelegt und bearbeitet; das Kontextmenü eines Tages löscht \
+                 alle Notizen des Tages (mit Bestätigung).",
+            ),
+            (
+                "Wissensdatenbank",
+                "\u{201e}Wissen\u{201c} öffnet die Wiki-Ansicht: Artikel mit Kategorien, \
+                 Markdown, [[Wikilinks]] zwischen Artikeln und automatischen Backlinks. Die \
+                 Suche greift auf Titel und Inhalt zu.",
+            ),
+            (
+                "Import und Export",
+                "Import: Markdown-/Textdateien (.md, .txt) und ZIP-Archive mit .md-Dateien, \
+                 außerdem SiYuan-Exporte (.sy.zip) inklusive Bilder. Export: einzelner Tag \
+                 (Tag .md), alle Notizen (Alle .md) oder alle Notizen als ZIP-Archiv \
+                 (Alle .zip).",
+            ),
+            (
+                "Backup und Wiederherstellung",
+                "In \u{201e}Datenbank & Sync\u{201c} unter Backup: Inhalt (Datenbank und/oder \
+                 Einstellungen), Zeitplan (Aus, Täglich, Wöchentlich) und Zielordner wählen, \
+                 dann \u{201e}Jetzt sichern\u{201c} für ein manuelles Backup. Beim Start \
+                 erkannte Backups lassen sich über das Wiederherstellen-Fenster zurückspielen.",
+            ),
+            (
+                "Designs",
+                "Über das Design-Dropdown stehen helle, dunkle und farbige Designs bereit — \
+                 darunter die Glas-Themes \u{201e}Transparent (Dunkel)\u{201c} und \
+                 \u{201e}Transparent (Hell)\u{201c} mit milchglasartigen, durchscheinenden \
+                 Flächen. Die Akzentfarbe (Farbpunkte) färbt Buttons, Auswahl und Markierungen.",
+            ),
+            (
+                "Datenbank und Multi-Client-Sync",
+                "Standardmäßig liegt die SQLite-Datenbank im Anwendungsprofil \
+                 (AppData\\Roaming\\MindGrid). Über \u{201e}Datenbank & Sync\u{201c} lässt sich \
+                 ein anderer Speicherort (z. B. Netzlaufwerk) wählen; mit \
+                 Auto-Sync-Intervall > 0 erkennt MindGrid Änderungen anderer Clients und \
+                 lädt sie automatisch nach.",
+            ),
+        ] {
+            egui::CollapsingHeader::new(
+                RichText::new(title).size(14.5).strong().color(p.text_primary),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(RichText::new(body).size(13.0).color(p.text_primary));
+            });
+        }
+        ui.add_space(8.0);
+    }
+
+    fn render_help_changelog(ui: &mut egui::Ui, p: &ThemePalette) {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Changelog")
+                .size(17.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.label(
+            RichText::new("Wichtige Änderungen pro Version.")
+                .size(12.5)
+                .color(p.text_muted),
+        );
+        ui.add_space(6.0);
+
+        for (version, entries) in [
+            (
+                "1.1.1",
+                &[
+                    "Neu: Hilfe-Dialog mit Hilfethemen, Changelog und Lizenzinformationen (über den \u{201e}?\u{201c}-Button oben rechts).",
+                ][..],
+            ),
+            (
+                "1.1.0",
+                &[
+                    "Neu: Backup-Funktion — Datenbank und/oder Einstellungen, selektiv wählbar, zeitgesteuert (täglich/wöchentlich) oder manuell über \u{201e}Jetzt sichern\u{201c}.",
+                    "Neu: Wiederherstellen-Fenster zum Zurückspielen von Backup-Archiven.",
+                    "Fix: \u{201e}Bearbeiten\u{201c}-Button auf Notizkarten reagiert wieder (Klickbereich der Karte wird jetzt vor den Buttons registriert).",
+                    "Fix: Das Editor-Fenster behält nach dem manuellen Verkleinern seine Größe (keine automatische Vergrößerung mehr).",
+                ][..],
+            ),
+            (
+                "1.0.2",
+                &[
+                    "Wiki: erweiterte Bearbeitung mit Toolbar und Anhängen.",
+                    "Neu: transparente Designs (dunkel/hell) mit Glas-Optik.",
+                ][..],
+            ),
+            (
+                "1.0.1",
+                &[
+                    "Windows-Installer (mindgrid-setup.exe) für die Installation unter Windows x64.",
+                    "CI-Release-Workflow: automatische Builds und GitHub Releases pro Tag.",
+                ][..],
+            ),
+            (
+                "1.0.0",
+                &[
+                    "Erste Version: tägliches Notizbuch mit Markdown, Code-Editor und Syntaxhervorhebung.",
+                    "Monatskalender mit Terminen, Wissensdatenbank mit [[Wikilinks]].",
+                    "Open-Source-SQLite-Datenbank mit Multi-Client-Sync über Netzlaufwerke.",
+                    "Import/Export (Markdown, ZIP, SiYuan) sowie Themen und Akzentfarben.",
+                ][..],
+            ),
+        ] {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Version {version}"))
+                    .size(14.5)
+                    .strong()
+                    .color(p.accent),
+            );
+            for entry in entries {
+                ui.label(
+                    RichText::new(format!("  •  {entry}"))
+                        .size(13.0)
+                        .color(p.text_primary),
+                );
+            }
+        }
+        ui.add_space(8.0);
+    }
+
+    fn render_help_license(ui: &mut egui::Ui, p: &ThemePalette) {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Lizenz")
+                .size(17.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("MindGrid wird unter der MIT-Lizenz veröffentlicht.")
+                .size(13.0)
+                .color(p.text_primary),
+        );
+        ui.add_space(6.0);
+
+        Frame::new()
+            .fill(p.bg_input)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "MIT License\n\nCopyright (c) 2026 CHFDev (Christian Franke)\n\n\
+Permission is hereby granted, free of charge, to any person obtaining a copy \
+of this software and associated documentation files (the \u{201c}Software\u{201d}), to deal \
+in the Software without restriction, including without limitation the rights \
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell \
+copies of the Software, and to permit persons to whom the Software is \
+furnished to do so, subject to the following conditions:\n\n\
+The above copyright notice and this permission notice shall be included in all \
+copies or substantial portions of the Software.\n\n\
+THE SOFTWARE IS PROVIDED \u{201c}AS IS\u{201d}, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR \
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, \
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE \
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER \
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, \
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE \
+SOFTWARE.",
+                    )
+                    .size(12.5)
+                    .color(p.text_primary),
+                );
+            });
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Projekt und Quellcode")
+                .size(14.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.hyperlink_to(
+            "https://github.com/Chris140280/MindGrid",
+            "https://github.com/Chris140280/MindGrid",
+        );
+        ui.label(
+            RichText::new("Den vollständigen Lizenztext findest du in der Datei LICENSE im \
+Projektverzeichnis.")
+                .size(12.5)
+                .color(p.text_muted),
+        );
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Verwendete Open-Source-Bibliotheken")
+                .size(14.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.label(
+            RichText::new(
+                "eframe/egui (MIT/Apache-2.0), rusqlite + SQLite (MIT, SQLite Public Domain), \
+chrono (MIT/Apache-2.0), serde & serde_json (MIT/Apache-2.0), rfd (MIT), open (MIT), \
+directories (MIT/Apache-2.0), arboard (MIT/Apache-2.0), image (MIT), zip (MIT). \
+Die jeweiligen Lizenztexte liegen den Bibliotheken in den CRATE-Ordnern von Cargo bei.",
+            )
+            .size(12.5)
+            .color(p.text_muted),
+        );
+        ui.add_space(8.0);
+    }
+}
+
 impl eframe::App for MindGridApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.check_periodic_sync(ctx);
@@ -5513,6 +5837,7 @@ impl eframe::App for MindGridApp {
             self.render_right_panel(ctx, &p);
         }
         self.render_settings_modal(ctx, &p);
+        self.render_help_modal(ctx, &p);
         self.render_backup_restore_modal(ctx, &p);
         self.render_day_delete_modal(ctx, &p);
         self.render_appointment_editor(ctx, &p);
