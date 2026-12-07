@@ -86,6 +86,110 @@ fn default_show_author() -> bool {
     true
 }
 
+fn default_backup_time() -> String {
+    "12:00".to_string()
+}
+
+fn default_backup_weekday() -> u32 {
+    1
+}
+
+fn default_backup_keep() -> u32 {
+    10
+}
+
+/// Zeitplan für automatische Backups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackupSchedule {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "daily")]
+    Daily,
+    #[serde(rename = "weekly")]
+    Weekly,
+}
+
+impl Default for BackupSchedule {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl BackupSchedule {
+    pub const ALL: &'static [BackupSchedule] = &[
+        BackupSchedule::Off,
+        BackupSchedule::Daily,
+        BackupSchedule::Weekly,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            BackupSchedule::Off => "Aus",
+            BackupSchedule::Daily => "Täglich",
+            BackupSchedule::Weekly => "Wöchentlich",
+        }
+    }
+}
+
+/// Einstellungen der Backup-Funktion (selektiv, manuell oder zeitgesteuert).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub include_db: bool,
+    #[serde(default = "default_true")]
+    pub include_settings: bool,
+    /// Leer = Standardordner (`app_data_dir()/backups`).
+    #[serde(default)]
+    pub backup_dir: PathBuf,
+    #[serde(default)]
+    pub schedule: BackupSchedule,
+    /// Uhrzeit des geplanten Backups im Format `HH:MM`.
+    #[serde(default = "default_backup_time")]
+    pub backup_time: String,
+    /// Wochentag bei wöchentlichem Zeitplan (1 = Montag … 7 = Sonntag).
+    #[serde(default = "default_backup_weekday")]
+    pub backup_weekday: u32,
+    /// Anzahl aufbewahrter Backup-Archive (0 = unbegrenzt).
+    #[serde(default = "default_backup_keep")]
+    pub keep_count: u32,
+    /// Zeitpunkt des letzten Backups (`%Y-%m-%d %H:%M:%S`, lokale Zeit).
+    #[serde(default)]
+    pub last_backup: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            include_db: true,
+            include_settings: true,
+            backup_dir: PathBuf::new(),
+            schedule: BackupSchedule::Off,
+            backup_time: default_backup_time(),
+            backup_weekday: default_backup_weekday(),
+            keep_count: default_backup_keep(),
+            last_backup: None,
+        }
+    }
+}
+
+impl BackupConfig {
+    /// Tatsächlich genutztes Backup-Verzeichnis (Standard, wenn leer).
+    pub fn effective_backup_dir(&self) -> PathBuf {
+        if self.backup_dir.as_os_str().is_empty() {
+            app_data_dir().join("backups")
+        } else {
+            self.backup_dir.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_db_path")]
@@ -110,6 +214,8 @@ pub struct AppConfig {
     /// true = Wissensdatenbank-Ansicht (hat Vorrang vor Kalender/Notizen).
     #[serde(default)]
     pub show_wiki: bool,
+    #[serde(default)]
+    pub backup: BackupConfig,
 }
 
 impl Default for AppConfig {
@@ -125,6 +231,7 @@ impl Default for AppConfig {
             show_author: true,
             show_calendar: false,
             show_wiki: false,
+            backup: BackupConfig::default(),
         }
     }
 }

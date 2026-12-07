@@ -1,0 +1,510 @@
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, NaiveTime, TimeZone, Weekday};
+use rusqlite::{params, Connection, OpenFlags};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::config::{AppConfig, BackupConfig, BackupSchedule};
+
+/// Dateinamen-Präfix der Backup-Archive (mit Zeitstempel-Suffix sortierbar).
+pub const BACKUP_PREFIX: &str = "mindgrid-backup-";
+/// Name des Einstellungs-Eintrags im Backup-Archiv.
+pub const CONFIG_ENTRY: &str = "config.json";
+
+/// Auswahl, was in ein Backup aufgenommen wird (selektives Sichern).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupSelection {
+    pub include_db: bool,
+    pub include_settings: bool,
+}
+
+/// Ergebnis einer Wiederherstellung.
+#[derive(Debug, Clone)]
+pub struct RestoreReport {
+    /// Pfad der wiederhergestellten Datenbankdatei (falls im Archiv enthalten).
+    pub db_path: Option<PathBuf>,
+    /// true, wenn die Einstellungen (config.json) wiederhergestellt wurden.
+    pub config_restored: bool,
+}
+
+/// Erstellt ein Backup-Archiv (ZIP) mit Datenbank-Snapshot und/oder Einstellungen.
+///
+/// Die Datenbank wird über `VACUUM INTO` in eine konsistente Kopie gesichert
+/// (sicher auch bei gleichzeitigen Schreibzugriffen anderer Clients), danach
+/// wird der Snapshot zusammen mit der Konfiguration in ein ZIP gepackt.
+/// Archive über der Aufbewahrungsanzahl (`keep_count`, 0 = unbegrenzt) werden gelöscht.
+pub fn create_backup(
+    db_path: Option<&Path>,
+    config_path: &Path,
+    selection: BackupSelection,
+    backup_dir: &Path,
+    keep_count: u32,
+) -> Result<PathBuf, String> {
+    if !selection.include_db && !selection.include_settings {
+        return Err("Bitte mindestens Datenbank oder Einstellungen zum Sichern auswählen.".into());
+    }
+    fs::create_dir_all(backup_dir)
+        .map_err(|e| format!("Backup-Verzeichnis konnte nicht erstellt werden: {e}"))?;
+
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let zip_path = backup_dir.join(format!("{BACKUP_PREFIX}{stamp}.zip"));
+    let file = fs::File::create(&zip_path)
+        .map_err(|e| format!("Backup-Datei konnte nicht erstellt werden: {e}"))?;
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let mut snapshot: Option<PathBuf> = None;
+    let result: Result<(), String> = (|| {
+        if selection.include_db {
+            let db_path = db_path.ok_or_else(|| {
+                "Keine Datenbank verbunden — die Datenbank kann nicht gesichert werden.".to_string()
+            })?;
+            if !db_path.exists() {
+                return Err(format!(
+                    "Datenbank-Datei existiert nicht: {}",
+                    db_path.display()
+                ));
+            }
+            let snap = snapshot_database(db_path, backup_dir, &stamp)?;
+            snapshot = Some(snap.clone());
+            let entry = db_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "mindgrid.db".to_string());
+            zip.start_file(&entry, options)
+                .map_err(|e| format!("ZIP-Eintrag konnte nicht erstellt werden: {e}"))?;
+            let mut src = fs::File::open(&snap)
+                .map_err(|e| format!("Datenbank-Snapshot konnte nicht gelesen werden: {e}"))?;
+            std::io::copy(&mut src, &mut zip)
+                .map_err(|e| format!("Datenbank-Snapshot konnte nicht gepackt werden: {e}"))?;
+        }
+        if selection.include_settings {
+            let bytes = fs::read(config_path)
+                .map_err(|e| format!("Konfigurationsdatei konnte nicht gelesen werden: {e}"))?;
+            zip.start_file(CONFIG_ENTRY, options)
+                .map_err(|e| format!("ZIP-Eintrag konnte nicht erstellt werden: {e}"))?;
+            zip.write_all(&bytes)
+                .map_err(|e| format!("Einstellungen konnten nicht gepackt werden: {e}"))?;
+        }
+        Ok(())
+    })();
+
+    let finish = zip
+        .finish()
+        .map(|_| ())
+        .map_err(|e| format!("Backup-Archiv konnte nicht abgeschlossen werden: {e}"));
+    if let Some(snap) = snapshot {
+        let _ = fs::remove_file(snap);
+    }
+    result?;
+    finish?;
+
+    if let Err(e) = prune_backups(backup_dir, keep_count) {
+        // Aufräumen ist unkritisch — das Backup selbst ist bereits fertig.
+        return Err(format!(
+            "Backup erstellt, aber alte Sicherungen konnten nicht aufgeräumt werden: {e}"
+        ));
+    }
+    Ok(zip_path)
+}
+
+/// Erzeugt eine konsistente SQLite-Kopie über `VACUUM INTO` (lies-only-Verbindung).
+fn snapshot_database(db_path: &Path, backup_dir: &Path, stamp: &str) -> Result<PathBuf, String> {
+    let snapshot = backup_dir.join(format!(".snapshot-{stamp}.db"));
+    let _ = fs::remove_file(&snapshot);
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("Datenbank konnte nicht (lesend) geöffnet werden: {e}"))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| format!("SQLite PRAGMA-Konfiguration fehlgeschlagen: {e}"))?;
+    conn.execute(
+        "VACUUM INTO ?1",
+        params![snapshot.to_string_lossy().as_ref()],
+    )
+    .map_err(|e| format!("Datenbank-Snapshot fehlgeschlagen: {e}"))?;
+    Ok(snapshot)
+}
+
+/// Löscht die ältesten Backup-Archive, bis nur noch `keep_count` übrig sind.
+/// `keep_count == 0` bedeutet unbegrenzte Aufbewahrung.
+pub fn prune_backups(backup_dir: &Path, keep_count: u32) -> Result<(), String> {
+    if keep_count == 0 {
+        return Ok(());
+    }
+    let entries = fs::read_dir(backup_dir)
+        .map_err(|e| format!("Backup-Verzeichnis konnte nicht gelesen werden: {e}"))?;
+    let mut backups: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            if name.starts_with(BACKUP_PREFIX) && name.to_lowercase().ends_with(".zip") {
+                backups.push(path);
+            }
+        }
+    }
+    // Zeitstempel im Dateinamen → lexikalische Sortierung entspricht chronologisch.
+    backups.sort();
+    while backups.len() > keep_count as usize {
+        let oldest = backups.remove(0);
+        fs::remove_file(&oldest).map_err(|e| {
+            format!(
+                "Altes Backup konnte nicht gelöscht werden ({}): {e}",
+                oldest.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Stellt Datenbank und/oder Einstellungen aus einem Backup-Archiv wieder her.
+///
+/// Die Datenbank wird bevorzugt an den in der gesicherten Konfiguration
+/// hinterlegten Pfad geschrieben, sonst an `fallback_db_target`. Bestehende
+/// Dateien werden als `*.pre-restore.bak` gesichert, bevor sie ersetzt werden.
+pub fn restore_backup(
+    zip_path: &Path,
+    fallback_db_target: &Path,
+    config_path: &Path,
+) -> Result<RestoreReport, String> {
+    let file = fs::File::open(zip_path)
+        .map_err(|e| format!("Backup-Archiv konnte nicht geöffnet werden: {e}"))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Backup-Archiv konnte nicht gelesen werden: {e}"))?;
+
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("ZIP-Eintrag konnte nicht gelesen werden: {e}"))?;
+        if !entry.is_dir() {
+            if let Ok(name) = entry.name() {
+                names.push(name.into_owned());
+            }
+        }
+    }
+    let db_entry = names.iter().find(|n| {
+        let lower = n.to_lowercase();
+        lower.ends_with(".db") || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3")
+    });
+    let config_entry = names.iter().find(|n| n.eq_ignore_ascii_case(CONFIG_ENTRY));
+
+    let mut config_bytes: Option<Vec<u8>> = None;
+    if let Some(name) = config_entry {
+        let mut entry = archive
+            .by_name(name.as_str())
+            .map_err(|e| format!("Einstellungs-Eintrag konnte nicht gelesen werden: {e}"))?;
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Einstellungs-Eintrag konnte nicht gelesen werden: {e}"))?;
+        config_bytes = Some(buf);
+    }
+
+    // Ziel der Datenbank: db_path aus der gesicherten Konfiguration, sonst der
+    // aktuell konfigurierte Pfad.
+    let db_target: PathBuf = config_bytes
+        .as_deref()
+        .and_then(|b| serde_json::from_slice::<AppConfig>(b).ok())
+        .filter(|c| !c.db_path.as_os_str().is_empty())
+        .map(|c| c.db_path)
+        .unwrap_or_else(|| fallback_db_target.to_path_buf());
+
+    let mut report = RestoreReport {
+        db_path: None,
+        config_restored: false,
+    };
+    if let Some(name) = db_entry {
+        restore_db_entry(&mut archive, name, &db_target)?;
+        report.db_path = Some(db_target);
+    }
+    if let Some(bytes) = config_bytes {
+        fs::write(config_path, &bytes)
+            .map_err(|e| format!("Einstellungen konnten nicht wiederhergestellt werden: {e}"))?;
+        report.config_restored = true;
+    }
+    if report.db_path.is_none() && !report.config_restored {
+        return Err("Das Archiv enthält weder eine Datenbank noch Einstellungen.".into());
+    }
+    Ok(report)
+}
+
+/// Schreibt den Datenbank-Eintrag des Archivs atomar an das Ziel
+/// (Temp-Datei → bestehende Datei als .bak sichern → umbenennen).
+fn restore_db_entry<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    target: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("Datenbank-Verzeichnis konnte nicht erstellt werden: {e}")
+            })?;
+        }
+    }
+    let tmp = target.with_extension("restore.tmp");
+    let _ = fs::remove_file(&tmp);
+    {
+        let mut src = archive
+            .by_name(name)
+            .map_err(|e| format!("Datenbank-Eintrag '{name}' fehlt im Archiv: {e}"))?;
+        let mut dst = fs::File::create(&tmp)
+            .map_err(|e| format!("Temporäre Wiederherstellungsdatei konnte nicht erstellt werden: {e}"))?;
+        std::io::copy(&mut src, &mut dst)
+            .map_err(|e| format!("Datenbank konnte aus dem Archiv extrahiert werden: {e}"))?;
+    }
+    if target.exists() {
+        let bak = target.with_extension("pre-restore.bak");
+        let _ = fs::remove_file(&bak);
+        fs::rename(target, &bak).map_err(|e| {
+            format!(
+                "Bestehende Datenbank konnte nicht als .bak gesichert werden: {e}"
+            )
+        })?;
+    }
+    fs::rename(&tmp, target)
+        .map_err(|e| format!("Datenbank konnte nicht wiederhergestellt werden: {e}"))?;
+    Ok(())
+}
+
+/// Parst eine Uhrzeit im Format `HH:MM` (oder `H:M`).
+pub fn parse_backup_time(raw: &str) -> Option<NaiveTime> {
+    let raw = raw.trim();
+    let (h, m) = raw.split_once(':')?;
+    let h: u32 = h.trim().parse().ok()?;
+    let m: u32 = m.trim().parse().ok()?;
+    NaiveTime::from_hms_opt(h, m, 0)
+}
+
+/// Chrono-Wochentag für die Nummer 1 = Montag … 7 = Sonntag.
+fn weekday_from_number(n: u32) -> Option<Weekday> {
+    match n {
+        1 => Some(Weekday::Mon),
+        2 => Some(Weekday::Tue),
+        3 => Some(Weekday::Wed),
+        4 => Some(Weekday::Thu),
+        5 => Some(Weekday::Fri),
+        6 => Some(Weekday::Sat),
+        7 => Some(Weekday::Sun),
+        _ => None,
+    }
+}
+
+/// Deutsches Label für die Wochentag-Nummer (1 = Montag … 7 = Sonntag).
+pub fn weekday_label(n: u32) -> &'static str {
+    match n {
+        1 => "Montag",
+        2 => "Dienstag",
+        3 => "Mittwoch",
+        4 => "Donnerstag",
+        5 => "Freitag",
+        6 => "Samstag",
+        7 => "Sonntag",
+        _ => "Montag",
+    }
+}
+
+/// true, wenn zum Zeitpunkt `now` ein geplantes Backup fällig ist:
+/// der geplante Termin (täglich/wöchentlich zur konfigurierten Uhrzeit) liegt
+/// in der Vergangenheit und das letzte Backup ist älter als dieser Termin.
+pub fn is_backup_due(cfg: &BackupConfig, now: DateTime<Local>) -> bool {
+    if !cfg.enabled || cfg.schedule == BackupSchedule::Off {
+        return false;
+    }
+    let Some(time) = parse_backup_time(&cfg.backup_time) else {
+        return false;
+    };
+    let naive_scheduled = match cfg.schedule {
+        BackupSchedule::Daily => now.date_naive().and_time(time),
+        BackupSchedule::Weekly => {
+            let Some(target) = weekday_from_number(cfg.backup_weekday) else {
+                return false;
+            };
+            let days_since = (now.weekday().num_days_from_monday() + 7
+                - target.num_days_from_monday())
+                % 7;
+            (now.date_naive() - chrono::Duration::days(days_since as i64)).and_time(time)
+        }
+        BackupSchedule::Off => return false,
+    };
+    let scheduled = Local
+        .from_local_datetime(&naive_scheduled)
+        .single()
+        .unwrap_or(now);
+    if now < scheduled {
+        return false;
+    }
+    let last = cfg
+        .last_backup
+        .as_deref()
+        .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok())
+        .and_then(|n| Local.from_local_datetime(&n).single());
+    match last {
+        Some(last) => last < scheduled,
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BackupSchedule;
+    use chrono::NaiveDate;
+
+    fn cfg(
+        enabled: bool,
+        schedule: BackupSchedule,
+        time: &str,
+        weekday: u32,
+        last: Option<&str>,
+    ) -> BackupConfig {
+        BackupConfig {
+            enabled,
+            include_db: true,
+            include_settings: true,
+            backup_dir: PathBuf::new(),
+            schedule,
+            backup_time: time.to_string(),
+            backup_weekday: weekday,
+            keep_count: 10,
+            last_backup: last.map(|s| s.to_string()),
+        }
+    }
+
+    fn at(h: u32, m: u32) -> DateTime<Local> {
+        let naive = NaiveDate::from_ymd_opt(2025, 7, 16)
+            .unwrap()
+            .and_hms_opt(h, m, 0)
+            .unwrap();
+        Local.from_local_datetime(&naive).single().unwrap()
+    }
+
+    #[test]
+    fn parse_backup_time_accepts_valid_and_rejects_invalid() {
+        assert_eq!(
+            parse_backup_time(" 09:30 "),
+            NaiveTime::from_hms_opt(9, 30, 0)
+        );
+        assert_eq!(parse_backup_time("7:5"), NaiveTime::from_hms_opt(7, 5, 0));
+        assert_eq!(parse_backup_time(""), None);
+        assert_eq!(parse_backup_time("25:00"), None);
+        assert_eq!(parse_backup_time("9:60"), None);
+        assert_eq!(parse_backup_time("abc"), None);
+    }
+
+    #[test]
+    fn disabled_or_off_schedule_is_never_due() {
+        assert!(!is_backup_due(&cfg(false, BackupSchedule::Daily, "08:00", 1, None), at(23, 0)));
+        assert!(!is_backup_due(&cfg(true, BackupSchedule::Off, "08:00", 1, None), at(23, 0)));
+    }
+
+    #[test]
+    fn daily_backup_fires_after_scheduled_time() {
+        let c = cfg(true, BackupSchedule::Daily, "12:00", 1, None);
+        assert!(!is_backup_due(&c, at(11, 59)));
+        assert!(is_backup_due(&c, at(12, 0)));
+        // Bereits heute gesichert → nicht erneut fällig.
+        let done = cfg(true, BackupSchedule::Daily, "12:00", 1, Some("2025-07-16 12:00:00"));
+        assert!(!is_backup_due(&done, at(23, 0)));
+        // Gestern gesichert → heute wieder fällig.
+        let yesterday = cfg(true, BackupSchedule::Daily, "12:00", 1, Some("2025-07-15 18:00:00"));
+        assert!(is_backup_due(&yesterday, at(12, 30)));
+    }
+
+    #[test]
+    fn weekly_backup_fires_on_configured_weekday() {
+        // 2025-07-16 ist ein Mittwoch. Geplant: Montag 08:00.
+        let c = cfg(true, BackupSchedule::Weekly, "08:00", 1, None);
+        assert!(is_backup_due(&c, at(9, 0)));
+        // Geplant: Freitag 08:00 — letzter Freitag (2025-07-11) liegt in der
+        // Vergangenheit, ohne Backup dorthin wird nachgeholt.
+        let friday = cfg(true, BackupSchedule::Weekly, "08:00", 5, None);
+        assert!(is_backup_due(&friday, at(9, 0)));
+        // Geplant: Freitag 08:00 — letzter Freitag bereits gesichert → nicht fällig.
+        let friday_done = cfg(
+            true,
+            BackupSchedule::Weekly,
+            "08:00",
+            5,
+            Some("2025-07-11 08:00:00"),
+        );
+        assert!(!is_backup_due(&friday_done, at(9, 0)));
+        // Geplant: Freitag 08:00, Backup stammt von vor dem letzten Freitag → fällig.
+        let friday_older = cfg(
+            true,
+            BackupSchedule::Weekly,
+            "08:00",
+            5,
+            Some("2025-07-10 08:00:00"),
+        );
+        assert!(is_backup_due(&friday_older, at(9, 0)));
+        // Letzten Montag gesichert → nicht erneut fällig.
+        let done = cfg(true, BackupSchedule::Weekly, "08:00", 1, Some("2025-07-14 08:00:00"));
+        assert!(!is_backup_due(&done, at(9, 0)));
+    }
+
+    #[test]
+    fn invalid_time_is_never_due() {
+        let c = cfg(true, BackupSchedule::Daily, "keine Uhrzeit", 1, None);
+        assert!(!is_backup_due(&c, at(23, 0)));
+    }
+
+    #[test]
+    fn backup_roundtrip_restores_database_and_config() {
+        let dir = std::env::temp_dir().join(format!("mindgrid-backup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mindgrid.db");
+        let config_path = dir.join("config.json");
+        let backup_dir = dir.join("backups");
+
+        let setup = Connection::open(&db_path).unwrap();
+        setup
+            .execute_batch(
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, content TEXT NOT NULL);
+                 INSERT INTO notes (content) VALUES ('vor dem Backup');",
+            )
+            .unwrap();
+        fs::write(&config_path, r#"{"db_path": "X"}"#).unwrap();
+
+        // Backup mit Auswahl "nur Datenbank" — Einstellungen dürfen fehlen.
+        let zip_path = create_backup(
+            Some(&db_path),
+            &config_path,
+            BackupSelection {
+                include_db: true,
+                include_settings: false,
+            },
+            &backup_dir,
+            5,
+        )
+        .unwrap();
+        assert!(zip_path.exists());
+
+        // Nach dem Backup geänderte Daten — Restore muss den alten Stand zurückbringen.
+        // (In der App wird die Verbindung vor der Wiederherstellung getrennt,
+        // damit die Datei unter Windows ersetzt werden kann.)
+        setup
+            .execute("INSERT INTO notes (content) VALUES ('nach dem Backup');", [])
+            .unwrap();
+        drop(setup);
+
+        let report = restore_backup(&zip_path, &db_path, &config_path).unwrap();
+        assert_eq!(report.db_path, Some(db_path.clone()));
+        assert!(!report.config_restored);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notes WHERE content = 'vor dem Backup'", [], |r| r.get(0))
+            .unwrap();
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        assert_eq!((count, total), (1, 1));
+        // Bestehende Datei wurde als .bak gesichert.
+        assert!(dir.join("mindgrid.pre-restore.bak").exists());
+
+        // Aufbewahrung: nur ein Archiv vorhanden, nichts zu löschen.
+        prune_backups(&backup_dir, 1).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -29,6 +29,7 @@ Modernes **Open-Source-Notizprogramm (MIT)** für **Windows 11 (x64 / AMD64)**, 
   - Speicherung in einer Open-Source-SQLite-Datenbank (Public Domain), direkt in die `.exe` kompiliert.
   - Konfiguriert für gemeinsamen Zugriff mehrerer Clients auf Netzlaufwerken (SMB / UNC-Pfade wie `Z:\MindGrid\mindgrid.db` oder `\\SERVER\Share\mindgrid.db`) mit `PRAGMA journal_mode = DELETE`, `PRAGMA synchronous = FULL` und `PRAGMA busy_timeout = 5000`.
   - Automatische Erkennung externer Änderungen (`PRAGMA data_version`) im konfigurierbaren Intervall.
+- **Backup & Wiederherstellung**: Selektives Sichern von Datenbank und/oder Einstellungen als ZIP-Archiv (konsistenter SQLite-Snapshot per `VACUUM INTO`, sicher auch bei gleichzeitigen Netzwerk-Zugriffen) — manuell per *Jetzt sichern* im Einstellungs-Dialog oder zeitgesteuert automatisch (täglich/wöchentlich zur wählbaren Uhrzeit; verpasste Termine beim nächsten Start nachgeholt). Aufbewahrungsanzahl einstellbar (alte Archive werden automatisch gelöscht), Backup-Ordner frei wählbar. Wiederherstellung aus einem Archiv per *Wiederherstellen…* — mit automatischem Sicherheits-Backup des aktuellen Zustands vor dem Überschreiben.
 
 ## Kompilieren (Windows 11 x64)
 

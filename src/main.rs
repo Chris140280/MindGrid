@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backup;
 mod code_editor;
+#[cfg(test)]
+
+mod repro_tests;
 mod config;
 mod db;
 mod icons;

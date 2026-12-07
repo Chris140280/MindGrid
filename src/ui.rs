@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::backup::{self, BackupSelection};
 use crate::code_editor::{self, CodeColors};
-use crate::config::{AppConfig, OverviewSort, SearchSort};
+use crate::config::{config_file_path, AppConfig, BackupSchedule, OverviewSort, SearchSort};
 use crate::db::NoteDb;
 use crate::icons::{paint_symbol_icon, paint_ui_icon, UiIcon};
 use crate::markdown::{
@@ -63,13 +64,23 @@ pub struct MindGridApp {
     // Settings modal
     show_settings: bool,
     settings_db_path_input: String,
+    settings_backup_dir_input: String,
     settings_error: Option<String>,
+
+    // Backup
+    // Letzter fehlgeschlagener automatischer Backup-Versuch (Retry-Drossel)
+    backup_last_attempt: Option<Instant>,
+    // Vom Benutzer ausgewähltes Backup-Archiv, das nach Bestätigung wiederhergestellt wird
+    backup_restore_path: Option<PathBuf>,
 
     // Day delete confirmation (from left sidebar context menu)
     pending_day_delete: Option<(NaiveDate, usize)>,
 
     // Attachments of the notes shown for the selected day (metadata only, data loaded on demand)
     note_attachments: HashMap<i64, Vec<Attachment>>,
+    // Letztes Bildschirm-Rechteck jeder Notizkarte (für den vorab registrierten
+    // Karten-Klickbereich im nächsten Frame)
+    note_card_rects: HashMap<i64, Rect>,
     // Decoded image previews keyed by attachment id
     attachment_textures: HashMap<i64, egui::TextureHandle>,
     // Attachments whose image data could not be decoded (avoid per-frame retry)
@@ -176,6 +187,11 @@ impl MindGridApp {
         expanded_months.insert((today.year(), today.month()));
 
         let settings_db_path_input = config.db_path.to_string_lossy().to_string();
+        let settings_backup_dir_input = config
+            .backup
+            .effective_backup_dir()
+            .to_string_lossy()
+            .to_string();
 
         let mut app = Self {
             config,
@@ -204,9 +220,13 @@ impl MindGridApp {
             expanded_months,
             show_settings: false,
             settings_db_path_input,
+            settings_backup_dir_input,
             settings_error: None,
+            backup_last_attempt: None,
+            backup_restore_path: None,
             pending_day_delete: None,
             note_attachments: HashMap::new(),
+            note_card_rects: HashMap::new(),
             attachment_textures: HashMap::new(),
             failed_image_attachments: HashSet::new(),
             pending_attachments: Vec::new(),
@@ -1577,6 +1597,168 @@ impl MindGridApp {
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
+    /// Prüft im Update-Loop, ob ein zeitgesteuertes Backup fällig ist.
+    fn check_scheduled_backup(&mut self) {
+        if !self.config.backup.enabled || self.config.backup.schedule == BackupSchedule::Off {
+            return;
+        }
+        // Nur mit verbundener Datenbank automatisch sichern; fehlgeschlagene
+        // Versuche werden für 5 Minuten gedrosselt, um Fehler-Spam zu vermeiden.
+        if self.db.is_none() {
+            return;
+        }
+        if let Some(attempted) = self.backup_last_attempt {
+            if attempted.elapsed() < Duration::from_secs(300) {
+                return;
+            }
+        }
+        if backup::is_backup_due(&self.config.backup, Local::now()) {
+            let selection = BackupSelection {
+                include_db: self.config.backup.include_db,
+                include_settings: self.config.backup.include_settings,
+            };
+            match self.create_backup_now(selection) {
+                Ok(path) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.set_status(format!("Automatisches Backup erstellt: {name}"), false);
+                }
+                Err(e) => {
+                    self.backup_last_attempt = Some(Instant::now());
+                    self.set_status(format!("Automatisches Backup fehlgeschlagen: {e}"), true);
+                }
+            }
+        }
+    }
+
+    /// Erstellt sofort ein Backup mit der übergebenen Auswahl, aktualisiert
+    /// `last_backup` und speichert die Konfiguration.
+    fn create_backup_now(&mut self, selection: BackupSelection) -> Result<PathBuf, String> {
+        let backup_dir = self.config.backup.effective_backup_dir();
+        let path = backup::create_backup(
+            Some(&self.config.db_path),
+            &config_file_path(),
+            selection,
+            &backup_dir,
+            self.config.backup.keep_count,
+        )?;
+        self.config.backup.last_backup =
+            Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+        let _ = self.config.save();
+        Ok(path)
+    }
+
+    /// Stellt Datenbank und Einstellungen aus dem gewählten Archiv wieder her.
+    /// Vorher wird automatisch ein Sicherheits-Backup des aktuellen Zustands erstellt.
+    fn perform_restore(&mut self, zip_path: &Path) {
+        let safety_selection = BackupSelection {
+            include_db: true,
+            include_settings: true,
+        };
+        if let Err(e) = self.create_backup_now(safety_selection) {
+            // Nur abbrechen, wenn tatsächlich Daten verloren gehen könnten.
+            if self.db.is_some() || self.config.db_path.exists() {
+                self.backup_restore_path = None;
+                self.set_status(
+                    format!("Wiederherstellung abgebrochen — Sicherheits-Backup fehlgeschlagen: {e}"),
+                    true,
+                );
+                return;
+            }
+        }
+
+        // Verbindung trennen, damit die Datenbankdatei unter Windows ersetzt werden kann.
+        self.db = None;
+        let fallback_db_path = self.config.db_path.clone();
+        match backup::restore_backup(zip_path, &fallback_db_path, &config_file_path()) {
+            Ok(report) => {
+                self.backup_restore_path = None;
+                // Wiederhergestellte Einstellungen übernehmen und neu verbinden.
+                self.config = AppConfig::load();
+                self.settings_db_path_input = self.config.db_path.to_string_lossy().to_string();
+                self.settings_backup_dir_input = self
+                    .config
+                    .backup
+                    .effective_backup_dir()
+                    .to_string_lossy()
+                    .to_string();
+                let db_path = self.config.db_path.clone();
+                self.connect_db(&db_path);
+                let mut summary = Vec::new();
+                if report.db_path.is_some() {
+                    summary.push("Datenbank");
+                }
+                if report.config_restored {
+                    summary.push("Einstellungen");
+                }
+                self.set_status(
+                    format!("Wiederherstellung abgeschlossen ({}).", summary.join(" & ")),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.backup_restore_path = None;
+                self.set_status(format!("Wiederherstellung fehlgeschlagen: {e}"), true);
+                let db_path = self.config.db_path.clone();
+                self.connect_db(&db_path);
+            }
+        }
+    }
+
+    /// Bestätigungsdialog für die Wiederherstellung eines Backup-Archivs.
+    fn render_backup_restore_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let Some(zip_path) = self.backup_restore_path.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Backup wiederherstellen")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Achtung: Die aktuelle Datenbank und die Einstellungen werden überschrieben!",
+                    )
+                    .strong()
+                    .color(p.danger),
+                );
+                ui.label(
+                    RichText::new(format!("Archiv: {}", zip_path.display()))
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    "Vor der Wiederherstellung wird automatisch ein Sicherheits-Backup \
+                     des aktuellen Zustands erstellt.",
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_icon_button(ui, p, UiIcon::Refresh, 17.0, "Jetzt wiederherstellen")
+                        .clicked()
+                    {
+                        self.perform_restore(&zip_path);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("Abbrechen")
+                                .corner_radius(CornerRadius::same(9)),
+                        )
+                        .clicked()
+                    {
+                        self.backup_restore_path = None;
+                    }
+                });
+            });
+        if !open {
+            self.backup_restore_path = None;
+        }
+    }
+
     fn render_top_bar(&mut self, ctx: &egui::Context, p: &ThemePalette) {
         egui::TopBottomPanel::top("top_bar")
             .frame(
@@ -2668,6 +2850,20 @@ impl MindGridApp {
 
                         for note in &notes_snapshot {
                             let is_editing = self.editing_id == Some(note.id);
+                            // Karten-Klickbereich VOR den Kopfzeilen-Buttons
+                            // registrieren: egui gibt bei überlappenden Widgets
+                            // den Klick an das zuletzt registrierte Widget.
+                            // Erst nach dem Frame interagieren würde alle Klicks
+                            // auf die Buttons schlucken. Der Rechteckbereich kommt
+                            // aus dem vorherigen Frame (Positionen sind stabil).
+                            let card_hit_id = ui.id().with(("note_card_hit", note.id));
+                            let card_hit_rect = self
+                                .note_card_rects
+                                .get(&note.id)
+                                .copied()
+                                .unwrap_or(Rect::NOTHING);
+                            let card_resp =
+                                ui.interact(card_hit_rect, card_hit_id, Sense::click());
                             let note_response = Frame::new()
                                 .fill(p.bg_card)
                                 .stroke(Stroke::new(
@@ -3025,9 +3221,13 @@ impl MindGridApp {
                                         }
                                     }
                                 });
+                            // Echtes Kartenrechteck für den Klickbereich im
+                            // nächsten Frame sichern (ui.interact bootstrappt
+                            // nicht selbst).
+                            self.note_card_rects
+                                .insert(note.id, note_response.response.rect);
 
                             if !is_editing {
-                                let card_resp = note_response.response.interact(Sense::click());
                                 if card_resp.double_clicked() {
                                     action_open_editor = Some(note.clone());
                                 }
@@ -4743,8 +4943,10 @@ impl MindGridApp {
         let maximized = self.editor_window_maximized;
         let screen = ctx.screen_rect();
         let mut open = true;
-        let mut save = false;
-        let mut done = false;
+        // Flags als Cell: Kopf- und Fußleiste liegen in eigenen Panel-Closures
+        // und brauchen neben der ScrollArea jeweils einen mutablen Zugriff.
+        let save = std::rc::Rc::new(std::cell::Cell::new(false));
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
 
         let mut window = egui::Window::new(RichText::new(title).size(15.0).strong())
             .open(&mut open)
@@ -4763,34 +4965,53 @@ impl MindGridApp {
         };
 
         window.show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(if maximized { "Verkleinern" } else { "Maximieren" })
-                                .size(12.5),
+            // Feste Leisten als Panels IM Fenster (nicht als Geschwister der
+            // ScrollArea): egui wächst sonst jede Frame um die Spacing-
+            // Überschüsse zwischen höhenfüllender ScrollArea und festen Zeilen,
+            // und das Fenster springt nach dem Verkleinern sofort zurück.
+            egui::TopBottomPanel::top("note_editor_window_top").show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if maximized { "Verkleinern" } else { "Maximieren" })
+                                    .size(12.5),
+                            )
+                            .corner_radius(CornerRadius::same(8)),
                         )
-                        .corner_radius(CornerRadius::same(8)),
-                    )
-                    .clicked()
-                {
-                    self.editor_window_maximized = !self.editor_window_maximized;
-                }
-                if !maximized {
-                    ui.label(
-                        RichText::new(
-                            "Fenster an den Rändern ziehen zum Vergrößern – oder maximieren.",
-                        )
-                        .size(11.5)
-                        .color(p.text_muted),
-                    );
-                }
+                        .clicked()
+                    {
+                        self.editor_window_maximized = !self.editor_window_maximized;
+                    }
+                    if !maximized {
+                        ui.label(
+                            RichText::new(
+                                "Fenster an den Rändern ziehen zum Vergrößern – oder maximieren.",
+                            )
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    }
+                });
             });
-            ui.add_space(8.0);
-
-            egui::ScrollArea::vertical()
-                .auto_shrink(false)
-                .show(ui, |ui| match target {
+            egui::TopBottomPanel::bottom("note_editor_window_bottom").show_inside(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if primary_icon_button(ui, p, UiIcon::Save, 17.5, "Speichern").clicked() {
+                        save.set(true);
+                    }
+                    if ui
+                        .add(egui::Button::new("Fertig").corner_radius(CornerRadius::same(9)))
+                        .clicked()
+                    {
+                        done.set(true);
+                    }
+                });
+            });
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| match target {
                 EditorWindowTarget::Composer => {
                     if self.new_code_language.is_empty() {
                         let resp = ui.add(
@@ -4807,7 +5028,7 @@ impl MindGridApp {
                                 i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
                             })
                         {
-                            save = true;
+                            save.set(true);
                         }
                     } else {
                         let colors = CodeColors::from_palette(
@@ -4831,7 +5052,7 @@ impl MindGridApp {
                                 i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
                             })
                         {
-                            save = true;
+                            save.set(true);
                         }
                     }
                 }
@@ -4874,7 +5095,7 @@ impl MindGridApp {
                                 i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
                             })
                         {
-                            save = true;
+                            save.set(true);
                         }
                     } else {
                         let colors = CodeColors::from_palette(
@@ -4898,34 +5119,22 @@ impl MindGridApp {
                                 i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
                             })
                         {
-                            save = true;
+                            save.set(true);
                         }
                     }
                     let _ = id;
                 }
-            });
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if primary_icon_button(ui, p, UiIcon::Save, 17.5, "Speichern").clicked() {
-                    save = true;
-                }
-                if ui
-                    .add(egui::Button::new("Fertig").corner_radius(CornerRadius::same(9)))
-                    .clicked()
-                {
-                    done = true;
-                }
+                    });
             });
         });
 
-        if save {
+        if save.get() {
             match target {
                 EditorWindowTarget::Composer => self.save_new_note(),
                 EditorWindowTarget::EditNote(id) => self.save_edited_note(id),
             }
         }
-        if done || !open {
+        if done.get() || !open {
             // Beim Schließen eines Notiz-Editor-Fensters endet auch die
             // Inline-Bearbeitung derselben Notiz (Abbrechen-Semantik).
             if let EditorWindowTarget::EditNote(id) = target {
@@ -5072,6 +5281,144 @@ impl MindGridApp {
                     "Benutzer/PC-Name bei Notizen anzeigen",
                 );
 
+                ui.add_space(12.0);
+                ui.separator();
+                ui.label(RichText::new("Backup").size(15.0).strong().color(p.text_primary));
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.config.backup.enabled,
+                    "Backup automatisch nach Zeitplan erstellen",
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Inhalt:").size(12.5).color(p.text_muted));
+                    ui.checkbox(&mut self.config.backup.include_db, "Datenbank");
+                    ui.checkbox(
+                        &mut self.config.backup.include_settings,
+                        "Einstellungen",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Zeitplan:");
+                    egui::ComboBox::from_id_salt("backup_schedule_combo")
+                        .selected_text(self.config.backup.schedule.label())
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for schedule in BackupSchedule::ALL {
+                                ui.selectable_value(
+                                    &mut self.config.backup.schedule,
+                                    *schedule,
+                                    schedule.label(),
+                                );
+                            }
+                        });
+                    if self.config.backup.schedule == BackupSchedule::Weekly {
+                        ui.label("am");
+                        egui::ComboBox::from_id_salt("backup_weekday_combo")
+                            .selected_text(backup::weekday_label(
+                                self.config.backup.backup_weekday,
+                            ))
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for weekday in 1..=7u32 {
+                                    ui.selectable_value(
+                                        &mut self.config.backup.backup_weekday,
+                                        weekday,
+                                        backup::weekday_label(weekday),
+                                    );
+                                }
+                            });
+                    }
+                    if self.config.backup.schedule != BackupSchedule::Off {
+                        ui.label("um");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.config.backup.backup_time)
+                                .desired_width(52.0)
+                                .hint_text("HH:MM"),
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Aufbewahrung (Anzahl, 0 = unbegrenzt):");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.backup.keep_count).range(0..=100),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Backup-Ordner:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings_backup_dir_input)
+                            .desired_width(330.0),
+                    );
+                    if icon_button(ui, p, UiIcon::FolderOpen, 17.0, "Ordner...", false)
+                        .on_hover_text("Backup-Ordner auswählen")
+                        .clicked()
+                    {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_directory(self.config.backup.effective_backup_dir())
+                            .pick_folder()
+                        {
+                            self.settings_backup_dir_input = dir.to_string_lossy().to_string();
+                            self.config.backup.backup_dir = dir;
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Letztes Backup: {}",
+                        self.config
+                            .backup
+                            .last_backup
+                            .clone()
+                            .unwrap_or_else(|| "—".into())
+                    ))
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if primary_icon_button(ui, p, UiIcon::Save, 17.0, "Jetzt sichern").clicked() {
+                        let selection = BackupSelection {
+                            include_db: self.config.backup.include_db,
+                            include_settings: self.config.backup.include_settings,
+                        };
+                        match self.create_backup_now(selection) {
+                            Ok(path) => {
+                                self.settings_error = None;
+                                self.set_status(
+                                    format!("Backup erstellt: {}", path.display()),
+                                    false,
+                                );
+                            }
+                            Err(e) => {
+                                self.settings_error = Some(e.clone());
+                                self.set_status(e, true);
+                            }
+                        }
+                    }
+                    if icon_button(ui, p, UiIcon::OpenExternal, 17.0, "Backup-Ordner öffnen", false)
+                        .clicked()
+                    {
+                        let dir = self.config.backup.effective_backup_dir();
+                        if let Err(e) = open::that_detached(&dir) {
+                            self.set_status(
+                                format!("Backup-Ordner konnte nicht geöffnet werden: {e}"),
+                                true,
+                            );
+                        }
+                    }
+                    if icon_button(ui, p, UiIcon::Refresh, 17.0, "Wiederherstellen…", false)
+                        .on_hover_text("Datenbank und Einstellungen aus einem Backup-Archiv wiederherstellen")
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("MindGrid Backup", &["zip"])
+                            .pick_file()
+                        {
+                            self.backup_restore_path = Some(path);
+                        }
+                    }
+                });
+
                 if let Some(err) = &self.settings_error {
                     ui.add_space(8.0);
                     render_pill(ui, err, 12.0, p.danger, p.danger_soft, None);
@@ -5104,6 +5451,8 @@ impl MindGridApp {
                                     self.db_error = None;
                                     self.settings_error = None;
                                     self.config.db_path = new_path.clone();
+                                    self.config.backup.backup_dir =
+                                        PathBuf::from(self.settings_backup_dir_input.trim());
                                     let _ = self.config.save();
                                     self.refresh_all();
                                     self.set_status(
@@ -5126,6 +5475,8 @@ impl MindGridApp {
                         )
                         .clicked()
                     {
+                        self.config.backup.backup_dir =
+                            PathBuf::from(self.settings_backup_dir_input.trim());
                         let _ = self.config.save();
                         close_requested = true;
                     }
@@ -5134,6 +5485,8 @@ impl MindGridApp {
 
         if close_requested || !open {
             if !open {
+                self.config.backup.backup_dir =
+                    PathBuf::from(self.settings_backup_dir_input.trim());
                 let _ = self.config.save();
             }
             self.show_settings = false;
@@ -5145,6 +5498,7 @@ impl MindGridApp {
 impl eframe::App for MindGridApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.check_periodic_sync(ctx);
+        self.check_scheduled_backup();
         let p = apply_theme(ctx, self.config.theme, self.config.accent);
 
         self.render_top_bar(ctx, &p);
@@ -5159,6 +5513,7 @@ impl eframe::App for MindGridApp {
             self.render_right_panel(ctx, &p);
         }
         self.render_settings_modal(ctx, &p);
+        self.render_backup_restore_modal(ctx, &p);
         self.render_day_delete_modal(ctx, &p);
         self.render_appointment_editor(ctx, &p);
         self.render_note_editor_window(ctx, &p);
@@ -5449,7 +5804,7 @@ fn render_code_language_picker(ui: &mut egui::Ui, id_salt: &str, selected: &mut 
         });
 }
 
-fn render_symbol_picker(
+pub(crate) fn render_symbol_picker(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     selected_symbol: &mut String,
