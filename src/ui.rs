@@ -1,11 +1,10 @@
 use chrono::{Datelike, Local, NaiveDate, NaiveTime};
 use eframe::egui::{
-    self, pos2, Align, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense,
-    Stroke, Vec2,
+    self, pos2, Align, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense, Stroke,
+    Vec2,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -20,7 +19,7 @@ use crate::markdown::{
     import_markdown_zip, ImportedNote,
 };
 use crate::models::{
-    german_month_name, german_weekday_name, Article, ArticleSummary, Appointment, Attachment,
+    german_month_name, german_weekday_name, Appointment, Article, ArticleSummary, Attachment,
     AttachmentKind, DaySummary, Note, SYMBOLS,
 };
 use crate::theme::{apply_theme, AccentId, ThemeId, ThemePalette};
@@ -80,6 +79,9 @@ pub struct MindGridApp {
     // Day delete confirmation (from left sidebar context menu)
     pending_day_delete: Option<(NaiveDate, usize)>,
 
+    // Wiki-Artikel-Löschung bestätigen (View und Liste)
+    pending_wiki_delete: Option<i64>,
+
     // Attachments of the notes shown for the selected day (metadata only, data loaded on demand)
     note_attachments: HashMap<i64, Vec<Attachment>>,
     // Letztes Bildschirm-Rechteck jeder Notizkarte (für den vorab registrierten
@@ -91,6 +93,8 @@ pub struct MindGridApp {
     failed_image_attachments: HashSet<i64>,
     // Attachments added in the composer, stored with the note on save
     pending_attachments: Vec<PendingAttachment>,
+    // Bild-Dekodierungen, die gerade im Hintergrund-Thread laufen
+    background_decodes: Vec<BackgroundDecodeJob>,
 
     // Wissensdatenbank (Wiki)
     wiki_articles: Vec<ArticleSummary>,
@@ -161,8 +165,19 @@ struct PendingAttachment {
     data: Vec<u8>,
 }
 
+/// Bild-Dekodierung, die gerade in einem Hintergrund-Thread läuft; das
+/// dekodierte Ergebnis kommt per Kanal und wird pro Frame abgeholt. Die
+/// Textur wird erst bei Ankunft auf dem UI-Thread hochgeladen.
+struct BackgroundDecodeJob {
+    attachment_id: i64,
+    file_name: String,
+    // true = Textur gehört in den Wiki-Cache, sonst in `attachment_textures`
+    is_wiki: bool,
+    receiver: std::sync::mpsc::Receiver<Option<egui::ColorImage>>,
+}
+
 /// Ziel eines Einfügens aus der Zwischenablage.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PasteTarget {
     Composer,
     Edit,
@@ -231,11 +246,13 @@ impl MindGridApp {
             backup_last_attempt: None,
             backup_restore_path: None,
             pending_day_delete: None,
+            pending_wiki_delete: None,
             note_attachments: HashMap::new(),
             note_card_rects: HashMap::new(),
             attachment_textures: HashMap::new(),
             failed_image_attachments: HashSet::new(),
             pending_attachments: Vec::new(),
+            background_decodes: Vec::new(),
             wiki_articles: Vec::new(),
             wiki_query: String::new(),
             wiki_current_id: None,
@@ -271,6 +288,17 @@ impl MindGridApp {
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_message = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    /// Speichert die Konfiguration und zeigt Fehler als Statusmeldung,
+    /// statt sie still zu verschlucken.
+    fn save_config_with_status(&mut self) {
+        if let Err(e) = self.config.save() {
+            self.set_status(
+                format!("Einstellungen konnten nicht gespeichert werden: {e}"),
+                true,
+            );
+        }
     }
 
     fn connect_db(&mut self, path: &Path) {
@@ -317,17 +345,21 @@ impl MindGridApp {
             // sonst wächst der Speicher mit jedem betrachteten Bild.
             self.attachment_textures.clear();
             self.failed_image_attachments.clear();
-            for note in &self.day_notes {
-                match db.get_attachments_for_note(note.id) {
-                    Ok(list) => {
-                        if !list.is_empty() {
-                            self.note_attachments.insert(note.id, list);
-                        }
+            // Alle Anhänge in einem Batch-Query laden (statt einem Query pro
+            // Notiz), danach nach note_id gruppieren.
+            let note_ids: Vec<i64> = self.day_notes.iter().map(|n| n.id).collect();
+            match db.get_attachments_for_notes(&note_ids) {
+                Ok(rows) => {
+                    for (note_id, attachment) in rows {
+                        self.note_attachments
+                            .entry(note_id)
+                            .or_default()
+                            .push(attachment);
                     }
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
                     }
                 }
             }
@@ -355,11 +387,13 @@ impl MindGridApp {
                 self.search_results.clear();
             }
         }
+        // Fehler der Notiz-Refreshes zuletzt melden, damit sie nicht von den
+        // nachgelagerten Meldungen (Termine/Wiki) überschrieben werden.
+        self.refresh_appointments();
+        self.refresh_wiki();
         if let Some(err) = first_err {
             self.set_status(err, true);
         }
-        self.refresh_appointments();
-        self.refresh_wiki();
     }
 
     fn select_date(&mut self, date: NaiveDate) {
@@ -406,8 +440,11 @@ impl MindGridApp {
 
     fn parse_time_input(raw: &str) -> Result<NaiveTime, String> {
         let trimmed = raw.trim();
+        // Leere Eingabe im Pflichtfeld ist ein Validierungsfehler; die
+        // Exit-Pfade fallen beim Speichern beim Beenden selbst auf die
+        // aktuelle Zeit zurück.
         if trimmed.is_empty() {
-            return Ok(Local::now().time());
+            return Err("Bitte eine Uhrzeit angeben (Format HH:MM, z. B. 09:30).".to_string());
         }
         NaiveTime::parse_from_str(trimmed, "%H:%M:%S")
             .or_else(|_| NaiveTime::parse_from_str(trimmed, "%H:%M"))
@@ -440,7 +477,14 @@ impl MindGridApp {
                 self.set_status("Keine Datenbankverbindung aktiv.", true);
                 return;
             };
-            match db.insert_note(date, time, &symbol, &content, &author, &self.new_code_language) {
+            match db.insert_note(
+                date,
+                time,
+                &symbol,
+                &content,
+                &author,
+                &self.new_code_language,
+            ) {
                 Ok(note_id) => {
                     // Fehlgeschlagene (und nicht versuchte) Anhänge zurück in die
                     // Eingabe legen, damit sie nicht verloren gehen.
@@ -452,8 +496,7 @@ impl MindGridApp {
                             attachment.kind,
                             &attachment.data,
                         ) {
-                            failures
-                                .push(format!("{}: {}", attachment.file_name, e));
+                            failures.push(format!("{}: {}", attachment.file_name, e));
                             unsaved.push(attachment);
                         }
                     }
@@ -524,7 +567,10 @@ impl MindGridApp {
                     if date != self.selected_date {
                         self.select_date(date);
                         self.set_status(
-                            format!("Notiz aktualisiert und auf {} verschoben.", date.format("%d.%m.%Y")),
+                            format!(
+                                "Notiz aktualisiert und auf {} verschoben.",
+                                date.format("%d.%m.%Y")
+                            ),
                             false,
                         );
                     } else {
@@ -617,9 +663,7 @@ impl MindGridApp {
         let trimmed = raw.trim();
         NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
             .or_else(|_| NaiveDate::parse_from_str(trimmed, "%d.%m.%Y"))
-            .map_err(|_| {
-                "Ungültiges Datum (Format JJJJ-MM-TT, z. B. 2026-03-15).".to_string()
-            })
+            .map_err(|_| "Ungültiges Datum (Format JJJJ-MM-TT, z. B. 2026-03-15).".to_string())
     }
 
     /// Parst eine optionale Zeit-Eingabe; leer = None (für Endzeiten).
@@ -751,10 +795,8 @@ impl MindGridApp {
         if let Some(id) = self.wiki_current_id {
             match db.get_article(id) {
                 Ok(article) => {
-                    self.wiki_backlinks =
-                        db.get_backlinks(&article.title).unwrap_or_default();
-                    self.wiki_attachments =
-                        db.get_attachments_for_article(id).unwrap_or_default();
+                    self.wiki_backlinks = db.get_backlinks(&article.title).unwrap_or_default();
+                    self.wiki_attachments = db.get_attachments_for_article(id).unwrap_or_default();
                     self.wiki_current = Some(article);
                 }
                 Err(e) => {
@@ -891,8 +933,13 @@ impl MindGridApp {
         if let Some(db) = self.db.as_mut() {
             match db.delete_article(id) {
                 Ok(_) => {
-                    self.wiki_current_id = None;
-                    self.wiki_editing = false;
+                    // Nur zurücksetzen, wenn genau der offene Artikel gelöscht
+                    // wurde — sonst würde ein Löschvorgang aus der Liste die
+                    // gerade geöffnete Ansicht verwerfen.
+                    if self.wiki_current_id == Some(id) {
+                        self.wiki_current_id = None;
+                        self.wiki_editing = false;
+                    }
                     self.refresh_all();
                     self.set_status("Artikel gelöscht.", false);
                 }
@@ -960,8 +1007,8 @@ impl MindGridApp {
         if content.is_empty() {
             return;
         }
-        let time = Self::parse_time_input(&self.new_time_str)
-            .unwrap_or_else(|_| Local::now().time());
+        let time =
+            Self::parse_time_input(&self.new_time_str).unwrap_or_else(|_| Local::now().time());
         let symbol = self.new_symbol.clone();
         let code_language = self.new_code_language.clone();
         let author = self.current_author.clone();
@@ -996,8 +1043,8 @@ impl MindGridApp {
             self.editing_id = None;
             return;
         }
-        let time = Self::parse_time_input(&self.edit_time_str)
-            .unwrap_or_else(|_| Local::now().time());
+        let time =
+            Self::parse_time_input(&self.edit_time_str).unwrap_or_else(|_| Local::now().time());
         let symbol = self.edit_symbol.clone();
         let code_language = self.edit_code_language.clone();
         let expected = Some(self.edit_updated_at.as_str()).filter(|s| !s.is_empty());
@@ -1006,18 +1053,11 @@ impl MindGridApp {
             // statt still auf den angezeigten Tag verschoben zu werden.
             let date = match Self::parse_date_input(&self.edit_date_str) {
                 Ok(d) => Some(d),
-                Err(_) => db.get_note_date(id),
+                Err(_) => db.get_note_date(id).unwrap_or(None),
             };
             if let Some(date) = date {
-                let result = db.update_note(
-                    id,
-                    date,
-                    time,
-                    &symbol,
-                    &content,
-                    &code_language,
-                    expected,
-                );
+                let result =
+                    db.update_note(id, date, time, &symbol, &content, &code_language, expected);
                 if let Err(e) = result {
                     // Beim Beenden ist keine Meldung mehr darstellbar; die
                     // Inhalte landen stattdessen in einer Wiederherstellungsdatei.
@@ -1080,12 +1120,13 @@ impl MindGridApp {
         if title.is_empty() {
             return;
         }
-        let (Ok(date), Ok(start)) = (
-            Self::parse_date_input(&draft.date_str),
-            Self::parse_time_input(&draft.start_str),
-        ) else {
+        let Ok(date) = Self::parse_date_input(&draft.date_str) else {
             return;
         };
+        // Leere/ungültige Startzeit: beim Beenden auf die aktuelle Zeit
+        // zurückfallen statt den Entwurf zu verwerfen.
+        let start =
+            Self::parse_time_input(&draft.start_str).unwrap_or_else(|_| Local::now().time());
         let end = Self::parse_optional_time(&draft.end_str)
             .ok()
             .flatten()
@@ -1129,8 +1170,11 @@ impl MindGridApp {
         let rgba = image::RgbaImage::from_raw(img.width as u32, img.height as u32, raw)?;
         let png = image::DynamicImage::ImageRgba8(rgba);
         let mut png_bytes = Vec::new();
-        png.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-            .ok()?;
+        png.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .ok()?;
         let name = format!("Zwischenablage_{}.png", Local::now().format("%H%M%S"));
         Some((name, png_bytes))
     }
@@ -1148,15 +1192,49 @@ impl MindGridApp {
             content.push_str(&text);
             self.set_status("Text aus der Zwischenablage eingefügt.", false);
         } else if let Some((name, png)) = self.read_clipboard_image() {
-            self.pending_attachments.push(PendingAttachment {
-                file_name: name,
-                kind: AttachmentKind::Image,
-                data: png,
-            });
-            self.set_status(
-                "Bild aus der Zwischenablage als Anhang eingefügt.",
-                false,
-            );
+            // Bei einer bestehenden, offenen Bearbeitung den Anhang sofort
+            // speichern — pending_attachments würde beim Speichern der
+            // bearbeiteten Notiz verworfen.
+            let mut handled = false;
+            if target == PasteTarget::Edit {
+                if let Some(editing_id) = self.editing_id {
+                    let result = self.db.as_mut().map(|db| {
+                        db.add_attachment(editing_id, &name, AttachmentKind::Image, &png)
+                    });
+                    match result {
+                        Some(Ok(_)) => {
+                            handled = true;
+                            self.refresh_all();
+                            self.set_status(
+                                "Bild aus der Zwischenablage als Anhang gespeichert.",
+                                false,
+                            );
+                        }
+                        Some(Err(e)) => {
+                            self.set_status(
+                                format!("Bild konnte nicht gespeichert werden: {e}"),
+                                true,
+                            );
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if !handled {
+                self.pending_attachments.push(PendingAttachment {
+                    file_name: name,
+                    kind: AttachmentKind::Image,
+                    data: png,
+                });
+                if target == PasteTarget::Edit {
+                    self.set_status(
+                        "Bild aus der Zwischenablage als ausstehenden Anhang abgelegt.",
+                        false,
+                    );
+                } else {
+                    self.set_status("Bild aus der Zwischenablage als Anhang eingefügt.", false);
+                }
+            }
         } else {
             self.set_status(
                 "Zwischenablage enthält keinen verwertbaren Text oder kein Bild.",
@@ -1244,10 +1322,7 @@ impl MindGridApp {
         let Some(att) = self.find_attachment(attachment_id) else {
             return;
         };
-        let data_result = self
-            .db
-            .as_ref()
-            .map(|db| db.get_attachment_data(att.id));
+        let data_result = self.db.as_ref().map(|db| db.get_attachment_data(att.id));
         let Some(Ok(data)) = data_result else {
             if data_result.is_none() {
                 self.set_status("Keine Datenbankverbindung aktiv.", true);
@@ -1275,7 +1350,51 @@ impl MindGridApp {
         }
     }
 
-    fn render_day_delete_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {        let Some((date, count)) = self.pending_day_delete else {
+    /// Nimmt Ergebnisse der Hintergrund-Bild-Dekodierung entgegen und lädt
+    /// die Texturen erst hier auf dem UI-Thread hoch.
+    fn poll_image_decodes(&mut self, ctx: &egui::Context) {
+        if self.background_decodes.is_empty() {
+            return;
+        }
+        let mut pending: Vec<BackgroundDecodeJob> = Vec::new();
+        for job in self.background_decodes.drain(..) {
+            match job.receiver.try_recv() {
+                Ok(Some(image)) => {
+                    let texture_name = if job.is_wiki {
+                        format!("wiki-att-{}", job.attachment_id)
+                    } else {
+                        format!("attachment_{}_{}", job.attachment_id, job.file_name)
+                    };
+                    let texture =
+                        ctx.load_texture(texture_name, image, egui::TextureOptions::LINEAR);
+                    if job.is_wiki {
+                        self.wiki_texture_cache.insert(job.attachment_id, texture);
+                    } else {
+                        self.attachment_textures.insert(job.attachment_id, texture);
+                    }
+                }
+                Ok(None) => {
+                    // Dekodierung fehlgeschlagen: nicht in jedem Frame
+                    // erneut versuchen.
+                    self.failed_image_attachments.insert(job.attachment_id);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => pending.push(job),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Thread abgestürzt oder ohne Ergebnis beendet: ebenfalls
+                    // als fehlgeschlagen markieren.
+                    self.failed_image_attachments.insert(job.attachment_id);
+                }
+            }
+        }
+        self.background_decodes = pending;
+        if !self.background_decodes.is_empty() {
+            // Weitere Frames nur anfordern, solange Dekodierungen laufen.
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn render_day_delete_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let Some((date, count)) = self.pending_day_delete else {
             return;
         };
 
@@ -1317,14 +1436,12 @@ impl MindGridApp {
             );
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                if danger_icon_button(ui, p, UiIcon::Delete, 17.5, "Endgültig löschen").clicked() {
+                if danger_icon_button(ui, p, UiIcon::Delete, 17.5, "Endgültig löschen").clicked()
+                {
                     confirm = true;
                 }
                 if ui
-                    .add(
-                        egui::Button::new("Abbrechen")
-                            .corner_radius(CornerRadius::same(9)),
-                    )
+                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(9)))
                     .clicked()
                 {
                     cancel = true;
@@ -1336,6 +1453,78 @@ impl MindGridApp {
             self.delete_all_notes_for_date(date);
         } else if cancel || modal_resp.should_close() {
             self.pending_day_delete = None;
+        }
+    }
+
+    /// Bestätigungsdialog für das Löschen eines Wiki-Artikels.
+    fn render_wiki_delete_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let Some(id) = self.pending_wiki_delete else {
+            return;
+        };
+        let title = self
+            .wiki_articles
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.title.clone())
+            .or_else(|| {
+                self.wiki_current
+                    .as_ref()
+                    .filter(|a| a.id == id)
+                    .map(|a| a.title.clone())
+            })
+            .unwrap_or_else(|| format!("Artikel #{id}"));
+
+        let mut confirm = false;
+        let mut cancel = false;
+
+        let modal_resp = egui::Modal::new(egui::Id::new("wiki_delete_confirm")).show(ctx, |ui| {
+            ui.set_width(390.0);
+            ui.horizontal(|ui| {
+                Frame::new()
+                    .fill(p.danger_soft)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        draw_ui_icon(ui, 24.0, UiIcon::Delete, Some(p.danger));
+                    });
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Artikel löschen")
+                            .strong()
+                            .size(17.0)
+                            .color(p.text_primary),
+                    );
+                    ui.label(RichText::new(&title).size(12.5).color(p.text_muted));
+                });
+            });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(format!(
+                    "Soll der Artikel „{title}“ wirklich gelöscht werden? \
+                     Dies kann nicht rückgängig gemacht werden."
+                ))
+                .color(p.text_primary),
+            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if danger_icon_button(ui, p, UiIcon::Delete, 17.5, "Endgültig löschen").clicked()
+                {
+                    confirm = true;
+                }
+                if ui
+                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(9)))
+                    .clicked()
+                {
+                    cancel = true;
+                }
+            });
+        });
+
+        if confirm {
+            self.pending_wiki_delete = None;
+            self.wiki_delete_current(id);
+        } else if cancel || modal_resp.should_close() {
+            self.pending_wiki_delete = None;
         }
     }
 
@@ -1449,7 +1638,10 @@ impl MindGridApp {
                 let file = match fs::File::open(&path) {
                     Ok(f) => f,
                     Err(e) => {
-                        self.set_status(format!("ZIP-Datei konnte nicht geöffnet werden: {e}"), true);
+                        self.set_status(
+                            format!("ZIP-Datei konnte nicht geöffnet werden: {e}"),
+                            true,
+                        );
                         return;
                     }
                 };
@@ -1499,28 +1691,24 @@ impl MindGridApp {
             .add_filter("SiYuan-Export (.sy.zip)", &["zip"])
             .pick_file()
         {
-            let bytes = match fs::read(&path) {
-                Ok(b) => b,
+            let file = match fs::File::open(&path) {
+                Ok(f) => f,
                 Err(e) => {
-                    self.set_status(
-                        format!("Datei konnte nicht gelesen werden: {e}"),
-                        true,
-                    );
+                    self.set_status(format!("Datei konnte nicht geöffnet werden: {e}"), true);
                     return;
                 }
             };
             let now_time = Local::now().time();
-            let (docs, skipped) = match crate::siyuan::import_siyuan_zip(
-                Cursor::new(&bytes),
-                self.selected_date,
-                now_time,
-            ) {
-                Ok(d) => d,
-                Err(e) => {
-                    self.set_status(e, true);
-                    return;
-                }
-            };
+            // ZIP als Stream (Read+Seek) verarbeiten statt das komplette
+            // Archiv in den RAM zu lesen.
+            let (docs, skipped) =
+                match crate::siyuan::import_siyuan_zip(file, self.selected_date, now_time) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.set_status(e, true);
+                        return;
+                    }
+                };
             if docs.is_empty() {
                 self.set_status(
                     "Keine SiYuan-Dokumente (.sy-Dateien) im Archiv gefunden.",
@@ -1537,7 +1725,31 @@ impl MindGridApp {
             let mut notes_ok = 0usize;
             let mut attachments_ok = 0usize;
             let mut failures: Vec<String> = Vec::new();
-            for doc in &docs {
+            // Dokumente ohne Anhänge über den Batch-Insert einspielen (der
+            // Batch liefert keine Notiz-IDs); mit Anhängen einzeln, damit die
+            // Anhänge der Notiz-ID zugeordnet werden können.
+            let mut plain_entries: Vec<ImportedNote> = Vec::new();
+            let mut with_attachments: Vec<crate::siyuan::SiyuanImportedDoc> = Vec::new();
+            for doc in docs {
+                if doc.attachments.is_empty() {
+                    plain_entries.push(ImportedNote {
+                        date: doc.date,
+                        time: doc.time,
+                        symbol: "📝".to_string(),
+                        author: author.clone(),
+                        body: doc.content,
+                    });
+                } else {
+                    with_attachments.push(doc);
+                }
+            }
+            if !plain_entries.is_empty() {
+                match db.insert_notes_batch(&plain_entries, &author) {
+                    Ok(n) => notes_ok += n,
+                    Err(e) => failures.push(e),
+                }
+            }
+            for doc in &with_attachments {
                 match db.insert_note(doc.date, doc.time, "📝", &doc.content, &author, "") {
                     Ok(note_id) => {
                         notes_ok += 1;
@@ -1650,9 +1862,8 @@ impl MindGridApp {
             &backup_dir,
             self.config.backup.keep_count,
         )?;
-        self.config.backup.last_backup =
-            Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
-        let _ = self.config.save();
+        self.config.backup.last_backup = Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+        self.save_config_with_status();
         Ok(path)
     }
 
@@ -1668,7 +1879,9 @@ impl MindGridApp {
             if self.db.is_some() || self.config.db_path.exists() {
                 self.backup_restore_path = None;
                 self.set_status(
-                    format!("Wiederherstellung abgebrochen — Sicherheits-Backup fehlgeschlagen: {e}"),
+                    format!(
+                        "Wiederherstellung abgebrochen — Sicherheits-Backup fehlgeschlagen: {e}"
+                    ),
                     true,
                 );
                 return;
@@ -1810,12 +2023,11 @@ impl MindGridApp {
                     )
                     .on_hover_text("Klassische Notiz-Ansicht mit Tagesliste")
                     .clicked()
+                    && (self.config.show_calendar || self.config.show_wiki)
                     {
-                        if self.config.show_calendar || self.config.show_wiki {
-                            self.config.show_calendar = false;
-                            self.config.show_wiki = false;
-                            let _ = self.config.save();
-                        }
+                        self.config.show_calendar = false;
+                        self.config.show_wiki = false;
+                        self.save_config_with_status();
                     }
                     if icon_button(
                         ui,
@@ -1827,14 +2039,13 @@ impl MindGridApp {
                     )
                     .on_hover_text("Monatskalender mit Terminen und Notizen")
                     .clicked()
+                    && (!self.config.show_calendar || self.config.show_wiki)
                     {
-                        if !self.config.show_calendar || self.config.show_wiki {
-                            self.config.show_calendar = true;
-                            self.config.show_wiki = false;
-                            let _ = self.config.save();
-                            let selected = self.selected_date;
-                            self.select_date(selected);
-                        }
+                        self.config.show_calendar = true;
+                        self.config.show_wiki = false;
+                        self.save_config_with_status();
+                        let selected = self.selected_date;
+                        self.select_date(selected);
                     }
                     if icon_button(
                         ui,
@@ -1848,13 +2059,12 @@ impl MindGridApp {
                         "Wissensdatenbank: Artikel mit Markdown und [[Wikilinks]]",
                     )
                     .clicked()
+                    && !self.config.show_wiki
                     {
-                        if !self.config.show_wiki {
-                            self.config.show_wiki = true;
-                            self.config.show_calendar = false;
-                            let _ = self.config.save();
-                            self.refresh_wiki();
-                        }
+                        self.config.show_wiki = true;
+                        self.config.show_calendar = false;
+                        self.save_config_with_status();
+                        self.refresh_wiki();
                     }
 
                     ui.separator();
@@ -1900,7 +2110,7 @@ impl MindGridApp {
                         }
                     }
                     if theme_changed {
-                        let _ = self.config.save();
+                        self.save_config_with_status();
                     }
 
                     ui.separator();
@@ -2000,7 +2210,11 @@ impl MindGridApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             draw_ui_icon(ui, 17.0, UiIcon::Search, None);
-                            let clear_reserve = if self.search_query.is_empty() { 0.0 } else { 28.0 };
+                            let clear_reserve = if self.search_query.is_empty() {
+                                0.0
+                            } else {
+                                28.0
+                            };
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.search_query)
                                     .frame(false)
@@ -2097,7 +2311,8 @@ impl MindGridApp {
                 ui.separator();
                 ui.add_space(8.0);
 
-                let filtering = !self.search_query.trim().is_empty() || self.symbol_filter.is_some();
+                let filtering =
+                    !self.search_query.trim().is_empty() || self.symbol_filter.is_some();
 
                 if filtering {
                     let hit_heading = if self.search_results.len() >= 200 {
@@ -2134,7 +2349,7 @@ impl MindGridApp {
                                 .response
                                 .on_hover_text("Sortierung der Treffer");
                             if sort_changed {
-                                let _ = self.config.save();
+                                self.save_config_with_status();
                                 let mut hits = std::mem::take(&mut self.search_results);
                                 sort_search_results(&mut hits, self.config.search_sort);
                                 self.search_results = hits;
@@ -2323,7 +2538,7 @@ impl MindGridApp {
                                 } else {
                                     OverviewSort::NewestFirst
                                 };
-                                let _ = self.config.save();
+                                self.save_config_with_status();
                             }
                         });
                     });
@@ -2443,9 +2658,8 @@ impl MindGridApp {
                                                     for day in sorted_days {
                                                         let is_sel = day.date == self.selected_date;
                                                         let is_today = day.date == today;
-                                                        let wd = german_weekday_name(
-                                                            day.date.weekday(),
-                                                        );
+                                                        let wd =
+                                                            german_weekday_name(day.date.weekday());
                                                         let short_wd: String =
                                                             wd.chars().take(2).collect();
                                                         let label = format!(
@@ -2458,15 +2672,8 @@ impl MindGridApp {
                                                             None
                                                         };
                                                         let day_response = sidebar_tree_row(
-                                                            ui,
-                                                            p,
-                                                            &label,
-                                                            day.count,
-                                                            badge,
-                                                            is_sel,
-                                                            13.5,
-                                                            is_sel,
-                                                            29.0,
+                                                            ui, p, &label, day.count, badge,
+                                                            is_sel, 13.5, is_sel, 29.0,
                                                         );
                                                         if day_response.clicked() {
                                                             clicked_date = Some(day.date);
@@ -2559,7 +2766,7 @@ impl MindGridApp {
                         };
                         if icon_button(ui, p, sort_icon, 17.5, sort_label, false).clicked() {
                             self.config.sort_newest_first = !self.config.sort_newest_first;
-                            let _ = self.config.save();
+                            self.save_config_with_status();
                             self.refresh_all();
                         }
                     });
@@ -3226,6 +3433,7 @@ impl MindGridApp {
                                                     &mut self.attachment_textures,
                                                     &mut self.failed_image_attachments,
                                                     self.db.as_ref(),
+                                                    &mut self.background_decodes,
                                                     &mut action_open_attachment,
                                                     &mut action_delete_attachment,
                                                 );
@@ -3461,7 +3669,7 @@ impl MindGridApp {
                     self.wiki_open(id);
                 }
                 if let Some(id) = action_delete {
-                    self.wiki_delete_current(id);
+                    self.pending_wiki_delete = Some(id);
                 }
             });
 
@@ -3517,9 +3725,9 @@ impl MindGridApp {
         self.render_wiki_toolbar(ui, p);
         ui.add_space(4.0);
 
-        let save_shortcut = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl);
+        let mut save_shortcut = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add(
+            let editor_resp = ui.add(
                 egui::TextEdit::multiline(&mut self.wiki_edit_content)
                     .id(Self::wiki_editor_id())
                     .desired_width(ui.available_width())
@@ -3527,6 +3735,10 @@ impl MindGridApp {
                     .font(egui::TextStyle::Monospace)
                     .hint_text("Artikelinhalt schreiben..."),
             );
+            // Wie in den Notiz-Editoren: Strg+Enter speichert nur, wenn der
+            // Body-Editor den Fokus hat.
+            save_shortcut = editor_resp.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl);
         });
         ui.add_space(10.0);
 
@@ -3534,7 +3746,10 @@ impl MindGridApp {
             let save = ui
                 .add(
                     egui::Button::new(
-                        RichText::new("Speichern").size(14.0).strong().color(Color32::WHITE),
+                        RichText::new("Speichern")
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::WHITE),
                     )
                     .fill(p.accent)
                     .corner_radius(CornerRadius::same(8))
@@ -3565,26 +3780,30 @@ impl MindGridApp {
 
     /// Zeichenindex des Primär-Cursors im Wiki-Editor (Stand des letzten Frames).
     fn wiki_cursor_index(&self, ui: &egui::Ui) -> Option<usize> {
-        let state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), Self::wiki_editor_id())?;
+        let state =
+            egui::widgets::text_edit::TextEditState::load(ui.ctx(), Self::wiki_editor_id())?;
         let range = state.cursor.char_range()?;
         Some(range.primary.index)
     }
 
     /// Auswahl (Start, Ende) als Zeichenindizes, falls markiert.
     fn wiki_selection(&self, ui: &egui::Ui) -> Option<(usize, usize)> {
-        let state = egui::widgets::text_edit::TextEditState::load(ui.ctx(), Self::wiki_editor_id())?;
+        let state =
+            egui::widgets::text_edit::TextEditState::load(ui.ctx(), Self::wiki_editor_id())?;
         let range = state.cursor.char_range()?;
         let (a, b) = (range.secondary.index, range.primary.index);
         Some((a.min(b), a.max(b)))
     }
 
     fn wiki_set_cursor(&self, ui: &egui::Ui, char_index: usize) {
-        if let Some(mut state) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), Self::wiki_editor_id()) {
+        if let Some(mut state) =
+            egui::widgets::text_edit::TextEditState::load(ui.ctx(), Self::wiki_editor_id())
+        {
             state
                 .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
-                    char_index,
-                ))));
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(char_index),
+                )));
             state.store(ui.ctx(), Self::wiki_editor_id());
         }
     }
@@ -3625,7 +3844,8 @@ impl MindGridApp {
             let end_b = Self::wiki_char_to_byte(&self.wiki_edit_content, sel_end);
             let inner = self.wiki_edit_content[start_b..end_b].to_string();
             let wrapped = format!("{before}{inner}{after}");
-            self.wiki_edit_content.replace_range(start_b..end_b, &wrapped);
+            self.wiki_edit_content
+                .replace_range(start_b..end_b, &wrapped);
             self.wiki_set_cursor(ui, sel_start + wrapped.chars().count());
         }
     }
@@ -3650,10 +3870,7 @@ impl MindGridApp {
         if after_hashes.len() < rest.len() {
             rest = after_hashes.trim_start();
         }
-        if let Some(r) = rest
-            .strip_prefix("- ")
-            .or_else(|| rest.strip_prefix("* "))
-        {
+        if let Some(r) = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")) {
             rest = r;
         } else if let Some(dot) = rest.find(". ") {
             if dot > 0 && rest[..dot].chars().all(|c| c.is_ascii_digit()) {
@@ -3878,14 +4095,19 @@ impl MindGridApp {
         let Some(article_id) = self.wiki_ensure_saved_for_attachment() else {
             return;
         };
-        let mut dialog = rfd::FileDialog::new()
-            .set_title(if image { "Bild einfügen" } else { "Dokument/PDF einfügen" });
+        let mut dialog = rfd::FileDialog::new().set_title(if image {
+            "Bild einfügen"
+        } else {
+            "Dokument/PDF einfügen"
+        });
         dialog = if image {
             dialog.add_filter("Bilder", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
         } else {
             dialog.add_filter(
                 "Dokumente & PDF",
-                &["pdf", "doc", "docx", "txt", "md", "xls", "xlsx", "pptx", "csv", "zip"],
+                &[
+                    "pdf", "doc", "docx", "txt", "md", "xls", "xlsx", "pptx", "csv", "zip",
+                ],
             )
         };
         let Some(path) = dialog.pick_file() else {
@@ -3897,7 +4119,10 @@ impl MindGridApp {
         let data = match fs::read(&path) {
             Ok(d) => d,
             Err(e) => {
-                self.set_status(format!("{file_name} konnte nicht gelesen werden: {e}"), true);
+                self.set_status(
+                    format!("{file_name} konnte nicht gelesen werden: {e}"),
+                    true,
+                );
                 return;
             }
         };
@@ -3995,43 +4220,40 @@ impl MindGridApp {
         self.set_status("Anhang gelöscht.", false);
     }
 
-    /// Dekodiert referenzierte Artikel-Bilder in Texturen (einmalig).
-    fn ensure_wiki_textures(&mut self, ctx: &egui::Context, ids: &[i64]) {
-        let Some(db) = self.db.as_ref() else {
-            return;
-        };
-        for &id in ids {
-            if self.wiki_texture_cache.contains_key(&id)
-                || self.failed_image_attachments.contains(&id)
-            {
-                continue;
-            }
-            let Ok(meta) = db.get_article_attachment_meta(id) else {
-                continue;
+    /// Startet die Dekodierung referenzierter Artikel-Bilder im Hintergrund
+    /// (einmalig); die Texturen erscheinen, wenn `poll_image_decodes` das
+    /// Ergebnis übernimmt.
+    fn ensure_wiki_textures(&mut self, ids: &[i64]) {
+        let mut to_decode: Vec<(i64, String, Vec<u8>)> = Vec::new();
+        {
+            let Some(db) = self.db.as_ref() else {
+                return;
             };
-            if meta.kind != AttachmentKind::Image {
-                continue;
-            }
-            let Ok(data) = db.get_article_attachment_data(id) else {
-                continue;
-            };
-            match image::load_from_memory(&data) {
-                Ok(img) => {
-                    let rgba = img.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let color_image =
-                        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                    let tex = ctx.load_texture(
-                        format!("wiki-att-{id}"),
-                        color_image,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.wiki_texture_cache.insert(id, tex);
+            for &id in ids {
+                if self.wiki_texture_cache.contains_key(&id)
+                    || self.failed_image_attachments.contains(&id)
+                    || self
+                        .background_decodes
+                        .iter()
+                        .any(|j| j.attachment_id == id)
+                {
+                    continue;
                 }
-                Err(_) => {
-                    self.failed_image_attachments.insert(id);
+                let Ok(meta) = db.get_article_attachment_meta(id) else {
+                    continue;
+                };
+                if meta.kind != AttachmentKind::Image {
+                    continue;
                 }
+                let Ok(data) = db.get_article_attachment_data(id) else {
+                    continue;
+                };
+                to_decode.push((id, meta.file_name.clone(), data));
             }
+        }
+        for (id, file_name, data) in to_decode {
+            self.background_decodes
+                .push(spawn_image_decode_job(id, file_name, data, true));
         }
     }
 
@@ -4048,7 +4270,7 @@ impl MindGridApp {
                 .on_hover_text("Artikel löschen")
                 .clicked()
             {
-                self.wiki_delete_current(article.id);
+                self.pending_wiki_delete = Some(article.id);
             }
         });
         ui.add_space(2.0);
@@ -4085,8 +4307,7 @@ impl MindGridApp {
         ui.add_space(4.0);
 
         let attachment_ids = extract_attachment_ids(&article.content);
-        let ctx = ui.ctx().clone();
-        self.ensure_wiki_textures(&ctx, &attachment_ids);
+        self.ensure_wiki_textures(&attachment_ids);
 
         let mut clicked_links: Vec<String> = Vec::new();
         let mut clicked_attachments: Vec<i64> = Vec::new();
@@ -4174,15 +4395,11 @@ impl MindGridApp {
                         open_attachment = Some(att.id);
                     }
                     ui.label(
-                        RichText::new(format!(
-                            "{:.1} kB",
-                            att.size_bytes as f64 / 1024.0
-                        ))
-                        .size(11.0)
-                        .color(p.text_muted),
+                        RichText::new(format_size(att.size_bytes))
+                            .size(11.0)
+                            .color(p.text_muted),
                     );
-                    if icon_button(ui, p, UiIcon::Delete, 13.0, "Anhang löschen", false)
-                        .clicked()
+                    if icon_button(ui, p, UiIcon::Delete, 13.0, "Anhang löschen", false).clicked()
                     {
                         delete_attachment = Some(att.id);
                     }
@@ -4323,9 +4540,7 @@ impl MindGridApp {
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(ui, p, UiIcon::PlusNew, 16.5, "Notiz", false)
-                            .on_hover_text(
-                                "Neue Notiz für den ausgewählten Tag im Editor-Fenster",
-                            )
+                            .on_hover_text("Neue Notiz für den ausgewählten Tag im Editor-Fenster")
                             .clicked()
                         {
                             action_new_note = true;
@@ -4346,7 +4561,7 @@ impl MindGridApp {
                 let cell_h = 96.0;
                 let offset = first.weekday().num_days_from_monday() as usize;
                 let days_in_month = month_end(year, month).day() as usize;
-                let rows = (offset + days_in_month + 6) / 7;
+                let rows = (offset + days_in_month).div_ceil(7);
 
                 // Wochentags-Kopfzeile (Woche beginnt Montag)
                 ui.horizontal(|ui| {
@@ -4389,8 +4604,7 @@ impl MindGridApp {
 
                                     let is_selected = date == selected;
                                     let is_today = date == today;
-                                    let in_month =
-                                        date.month() == month && date.year() == year;
+                                    let in_month = date.month() == month && date.year() == year;
                                     let (fill, stroke) = if is_selected {
                                         (p.accent_soft, Stroke::new(1.6_f32, p.accent))
                                     } else if is_today {
@@ -4427,8 +4641,11 @@ impl MindGridApp {
                                             pos2(rect.left() + 6.0, rect.top() + 6.0),
                                             Vec2::new(badge_w, 20.0),
                                         );
-                                        ui.painter()
-                                            .rect_filled(badge, CornerRadius::same(7), p.accent);
+                                        ui.painter().rect_filled(
+                                            badge,
+                                            CornerRadius::same(7),
+                                            p.accent,
+                                        );
                                         ui.painter().galley(
                                             pos2(
                                                 badge.left() + 6.0,
@@ -4484,8 +4701,7 @@ impl MindGridApp {
                                             );
                                             bar_y += 18.0;
                                         }
-                                        if list.len() > 2 && bar_y + 12.0 <= rect.bottom() - 4.0
-                                        {
+                                        if list.len() > 2 && bar_y + 12.0 <= rect.bottom() - 4.0 {
                                             let more = fit_text(
                                                 ui.painter(),
                                                 format!("+{} weitere", list.len() - 2),
@@ -4493,20 +4709,19 @@ impl MindGridApp {
                                                 p.text_muted,
                                                 rect.width() - 16.0,
                                             );
-                                            ui.painter()
-                                                .galley(pos2(rect.left() + 7.0, bar_y), more, p.text_muted);
+                                            ui.painter().galley(
+                                                pos2(rect.left() + 7.0, bar_y),
+                                                more,
+                                                p.text_muted,
+                                            );
                                         }
                                     }
 
                                     // Notizanzahl unten rechts
-                                    let note_count =
-                                        note_counts.get(&date).copied().unwrap_or(0);
+                                    let note_count = note_counts.get(&date).copied().unwrap_or(0);
                                     if note_count > 0 {
-                                        let pill_col = if is_selected {
-                                            p.accent
-                                        } else {
-                                            p.text_muted
-                                        };
+                                        let pill_col =
+                                            if is_selected { p.accent } else { p.text_muted };
                                         let galley = ui.painter().layout_no_wrap(
                                             format!("📝 {note_count}"),
                                             FontId::proportional(10.5),
@@ -4514,14 +4729,14 @@ impl MindGridApp {
                                         );
                                         let pill_w = galley.size().x + 10.0;
                                         let pill_rect = Rect::from_min_size(
-                                            pos2(
-                                                rect.right() - pill_w - 6.0,
-                                                rect.bottom() - 22.0,
-                                            ),
+                                            pos2(rect.right() - pill_w - 6.0, rect.bottom() - 22.0),
                                             Vec2::new(pill_w, 16.0),
                                         );
-                                        ui.painter()
-                                            .rect_filled(pill_rect, CornerRadius::same(8), p.bg_input);
+                                        ui.painter().rect_filled(
+                                            pill_rect,
+                                            CornerRadius::same(8),
+                                            p.bg_input,
+                                        );
                                         ui.painter().galley(
                                             pos2(
                                                 pill_rect.left() + 5.0,
@@ -4830,9 +5045,13 @@ impl MindGridApp {
         let is_edit = draft.id.is_some();
 
         egui::Window::new(
-            RichText::new(if is_edit { "Termin bearbeiten" } else { "Neuer Termin" })
-                .size(16.0)
-                .strong(),
+            RichText::new(if is_edit {
+                "Termin bearbeiten"
+            } else {
+                "Neuer Termin"
+            })
+            .size(16.0)
+            .strong(),
         )
         .open(&mut open)
         .resizable(true)
@@ -4861,9 +5080,7 @@ impl MindGridApp {
                             .strong()
                             .color(p.text_muted),
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.date_str).desired_width(120.0),
-                    );
+                    ui.add(egui::TextEdit::singleline(&mut draft.date_str).desired_width(120.0));
                 });
                 ui.vertical(|ui| {
                     ui.label(
@@ -4872,9 +5089,7 @@ impl MindGridApp {
                             .strong()
                             .color(p.text_muted),
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.start_str).desired_width(70.0),
-                    );
+                    ui.add(egui::TextEdit::singleline(&mut draft.start_str).desired_width(70.0));
                 });
                 ui.vertical(|ui| {
                     ui.label(
@@ -4910,9 +5125,7 @@ impl MindGridApp {
                     delete = true;
                 }
                 if ui
-                    .add(
-                        egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(9)),
-                    )
+                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(9)))
                     .clicked()
                 {
                     close = true;
@@ -4971,9 +5184,7 @@ impl MindGridApp {
                 (screen.height() - 100.0).max(280.0),
             ))
         } else {
-            window
-                .resizable(true)
-                .default_size(Vec2::new(880.0, 620.0))
+            window.resizable(true).default_size(Vec2::new(880.0, 620.0))
         };
 
         window.show(ctx, |ui| {
@@ -5465,7 +5676,7 @@ impl MindGridApp {
                                     self.config.db_path = new_path.clone();
                                     self.config.backup.backup_dir =
                                         PathBuf::from(self.settings_backup_dir_input.trim());
-                                    let _ = self.config.save();
+                                    self.save_config_with_status();
                                     self.refresh_all();
                                     self.set_status(
                                         format!("Verbunden: {}", new_path.display()),
@@ -5489,7 +5700,7 @@ impl MindGridApp {
                     {
                         self.config.backup.backup_dir =
                             PathBuf::from(self.settings_backup_dir_input.trim());
-                        let _ = self.config.save();
+                        self.save_config_with_status();
                         close_requested = true;
                     }
                 });
@@ -5499,7 +5710,7 @@ impl MindGridApp {
             if !open {
                 self.config.backup.backup_dir =
                     PathBuf::from(self.settings_backup_dir_input.trim());
-                let _ = self.config.save();
+                self.save_config_with_status();
             }
             self.show_settings = false;
             self.settings_error = None;
@@ -5537,32 +5748,35 @@ impl MindGridApp {
             .collapsible(false)
             .default_size(egui::vec2(680.0, 560.0))
             .show(ctx, |ui| {
-                // Reiterleiste als feste Leiste im Fenster, Inhalt in einem
-                // zentralen Panel mit ScrollArea (verhindert Resize-Wachstum).
-                egui::TopBottomPanel::top("help_modal_tabs").show_inside(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                        for &(tab, label) in HelpTab::ALL {
-                            let selected = self.help_tab == tab;
-                            if ui
-                                .selectable_label(selected, RichText::new(label).size(14.0))
-                                .clicked()
-                            {
-                                self.help_tab = tab;
-                            }
+                // Kein CentralPanel innerhalb des Fensters: egui Bug #901 —
+                // CentralPanel in einem Window läuft unten über und schneidet
+                // den Inhalt ab. Stattdessen normale Widgets plus eine
+                // ScrollArea mit explizit begrenzter Höhe (der Inhalt wird
+                // damit scrollbar, statt das Fenster wachsen zu lassen).
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                    for &(tab, label) in HelpTab::ALL {
+                        let selected = self.help_tab == tab;
+                        if ui
+                            .selectable_label(selected, RichText::new(label).size(14.0))
+                            .clicked()
+                        {
+                            self.help_tab = tab;
                         }
+                    }
+                });
+                ui.separator();
+
+                let max_content_height =
+                    (ui.ctx().screen_rect().height() - 140.0).clamp(240.0, 640.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .max_height(max_content_height)
+                    .show(ui, |ui| match self.help_tab {
+                        HelpTab::Topics => Self::render_help_topics(ui, p),
+                        HelpTab::Changelog => Self::render_help_changelog(ui, p),
+                        HelpTab::License => Self::render_help_license(ui, p),
                     });
-                });
-                egui::CentralPanel::default().show_inside(ui, |ui| {
-                    egui::ScrollArea::vertical().auto_shrink(false).show(
-                        ui,
-                        |ui| match self.help_tab {
-                            HelpTab::Topics => Self::render_help_topics(ui, p),
-                            HelpTab::Changelog => Self::render_help_changelog(ui, p),
-                            HelpTab::License => Self::render_help_license(ui, p),
-                        },
-                    );
-                });
             });
 
         self.show_help = open;
@@ -5792,10 +6006,12 @@ SOFTWARE.",
             "https://github.com/Chris140280/MindGrid",
         );
         ui.label(
-            RichText::new("Den vollständigen Lizenztext findest du in der Datei LICENSE im \
-Projektverzeichnis.")
-                .size(12.5)
-                .color(p.text_muted),
+            RichText::new(
+                "Den vollständigen Lizenztext findest du in der Datei LICENSE im \
+Projektverzeichnis.",
+            )
+            .size(12.5)
+            .color(p.text_muted),
         );
 
         ui.add_space(8.0);
@@ -5823,6 +6039,7 @@ impl eframe::App for MindGridApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.check_periodic_sync(ctx);
         self.check_scheduled_backup();
+        self.poll_image_decodes(ctx);
         let p = apply_theme(ctx, self.config.theme, self.config.accent);
 
         self.render_top_bar(ctx, &p);
@@ -5840,6 +6057,7 @@ impl eframe::App for MindGridApp {
         self.render_help_modal(ctx, &p);
         self.render_backup_restore_modal(ctx, &p);
         self.render_day_delete_modal(ctx, &p);
+        self.render_wiki_delete_modal(ctx, &p);
         self.render_appointment_editor(ctx, &p);
         self.render_note_editor_window(ctx, &p);
     }
@@ -6142,14 +6360,7 @@ pub(crate) fn render_symbol_picker(
         for sym in SYMBOLS {
             let selected = *selected_symbol == sym.icon;
             if symbol_tile(
-                ui,
-                p,
-                sym.icon,
-                sym.label,
-                selected,
-                tile_size,
-                icon_size,
-                idle_fill,
+                ui, p, sym.icon, sym.label, selected, tile_size, icon_size, idle_fill,
             )
             .clicked()
             {
@@ -6231,7 +6442,10 @@ fn sidebar_tree_row(
     let text_galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, text_color);
-    let label_pos = egui::pos2(rect.left() + 10.0, rect.center().y - text_galley.size().y * 0.5);
+    let label_pos = egui::pos2(
+        rect.left() + 10.0,
+        rect.center().y - text_galley.size().y * 0.5,
+    );
     ui.painter().galley(label_pos, text_galley, text_color);
 
     // Count pill on the right
@@ -6307,6 +6521,7 @@ fn make_text_format(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_inline_markdown(
     ui: &mut egui::Ui,
     prefix: &str,
@@ -6415,7 +6630,8 @@ fn render_code_block(ui: &mut egui::Ui, code: &str, p: &ThemePalette) {
         });
 }
 
-fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {    let body_size = ui.style().text_styles[&egui::TextStyle::Body].size;
+fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
+    let body_size = ui.style().text_styles[&egui::TextStyle::Body].size;
     let mut in_code_block = false;
     let mut code_lines: Vec<&str> = Vec::new();
 
@@ -6439,27 +6655,15 @@ fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
         if trimmed.trim() == "---" {
             ui.separator();
         } else if let Some(h1) = trimmed.strip_prefix("# ") {
-            ui.label(
-                RichText::new(h1)
-                    .size(18.5)
-                    .strong()
-                    .color(p.text_primary),
-            );
+            ui.label(RichText::new(h1).size(18.5).strong().color(p.text_primary));
         } else if let Some(h2) = trimmed.strip_prefix("## ") {
-            ui.label(
-                RichText::new(h2)
-                    .size(16.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
+            ui.label(RichText::new(h2).size(16.0).strong().color(p.text_primary));
         } else if let Some(h3) = trimmed.strip_prefix("### ") {
-            ui.label(
-                RichText::new(h3)
-                    .size(14.5)
-                    .strong()
-                    .color(p.accent),
-            );
-        } else if let Some(todo) = trimmed.strip_prefix("- [ ] ").or_else(|| trimmed.strip_prefix("[ ] ")) {
+            ui.label(RichText::new(h3).size(14.5).strong().color(p.accent));
+        } else if let Some(todo) = trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("[ ] "))
+        {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 let (box_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -6470,7 +6674,16 @@ fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
                     Stroke::new(1.4_f32, p.accent),
                     egui::StrokeKind::Inside,
                 );
-                render_inline_markdown(ui, "", todo, p, p.text_primary, body_size, false, &egui::FontFamily::Proportional);
+                render_inline_markdown(
+                    ui,
+                    "",
+                    todo,
+                    p,
+                    p.text_primary,
+                    body_size,
+                    false,
+                    &egui::FontFamily::Proportional,
+                );
             });
         } else if let Some(done) = trimmed
             .strip_prefix("- [x] ")
@@ -6481,19 +6694,50 @@ fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 let (box_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                ui.painter().rect_filled(box_rect, CornerRadius::same(4), p.success);
+                ui.painter()
+                    .rect_filled(box_rect, CornerRadius::same(4), p.success);
                 paint_ui_icon(
                     ui.painter(),
                     box_rect.shrink(2.0),
                     UiIcon::Check,
                     Some(Color32::WHITE),
                 );
-                render_inline_markdown(ui, "", done, p, p.text_muted, body_size, true, &egui::FontFamily::Proportional);
+                render_inline_markdown(
+                    ui,
+                    "",
+                    done,
+                    p,
+                    p.text_muted,
+                    body_size,
+                    true,
+                    &egui::FontFamily::Proportional,
+                );
             });
-        } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            render_inline_markdown(ui, "•  ", item, p, p.text_primary, body_size, false, &egui::FontFamily::Proportional);
+        } else if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            render_inline_markdown(
+                ui,
+                "•  ",
+                item,
+                p,
+                p.text_primary,
+                body_size,
+                false,
+                &egui::FontFamily::Proportional,
+            );
         } else {
-            render_inline_markdown(ui, "", line, p, p.text_primary, body_size, false, &egui::FontFamily::Proportional);
+            render_inline_markdown(
+                ui,
+                "",
+                line,
+                p,
+                p.text_primary,
+                body_size,
+                false,
+                &egui::FontFamily::Proportional,
+            );
         }
     }
 
@@ -6579,7 +6823,14 @@ fn render_wiki_line_plain(
                 render_wiki_links(ui, &text[..start], p, size, clicked);
             }
             let (family, span_size) = font_span_format(&spec, size);
-            render_wiki_links_family(ui, &text[open_end..close_start], p, span_size, clicked, &family);
+            render_wiki_links_family(
+                ui,
+                &text[open_end..close_start],
+                p,
+                span_size,
+                clicked,
+                &family,
+            );
             render_wiki_line_plain(ui, &text[end..], p, size, clicked);
         }
         None => render_wiki_links(ui, text, p, size, clicked),
@@ -6693,17 +6944,27 @@ fn render_wiki_image(
 /// Sucht die nächste `![name](attachment:N)`- bzw. `[name](attachment:N)`-Referenz.
 /// Gibt (start, end_exclusive, name, id, ist_bild) zurück.
 fn find_attachment_ref(text: &str) -> Option<(usize, usize, String, i64, bool)> {
-    const MARKER: &str = "(attachment:";
+    // Marker OHNE öffnende Klammer: `abs` zeigt auf den Start von
+    // "attachment:", damit `text[..abs].ends_with("](")` (Offsets der
+    // Link-Klammer) und `text[..abs - 2]` stimmen.
+    const MARKER: &str = "attachment:";
     let mut search_from = 0usize;
     while let Some(rel) = text[search_from..].find(MARKER) {
         let abs = search_from + rel;
         let after = &text[abs + MARKER.len()..];
-        let close = after.find(')')?;
-        let id_str: String = after[..close].chars().take_while(|c| c.is_ascii_digit()).collect();
-        let Ok(id) = id_str.parse::<i64>() else {
+        // Nur akzeptieren, wenn unmittelbar nach der Ziffern-ID die
+        // schließende Klammer folgt; fehlt sie, weiter suchen statt die
+        // gesamte Suche per `?` abzubrechen — dahinter kann ein korrekter
+        // Ref stehen.
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(id) = digits.parse::<i64>() else {
             search_from = abs + MARKER.len();
             continue;
         };
+        if !after[digits.len()..].starts_with(')') {
+            search_from = abs + MARKER.len();
+            continue;
+        }
         if !text[..abs].ends_with("](") {
             search_from = abs + MARKER.len();
             continue;
@@ -6717,7 +6978,7 @@ fn find_attachment_ref(text: &str) -> Option<(usize, usize, String, i64, bool)> 
         let is_image = open > 0 && bytes[open - 1] == b'!';
         let name = &text[open + 1..abs - 2];
         let start = if is_image { open - 1 } else { open };
-        let end = abs + MARKER.len() + close + 1;
+        let end = abs + MARKER.len() + digits.len() + 1;
         return Some((start, end, name.to_string(), id, is_image));
     }
     None
@@ -6750,7 +7011,13 @@ fn find_font_span(text: &str) -> Option<(usize, String, usize, usize, usize)> {
     const CLOSE: &str = "{{/f}}";
     let close_rel = text[open_end..].find(CLOSE)?;
     let close_start = open_end + close_rel;
-    Some((open, spec_clean, open_end, close_start, close_start + CLOSE.len()))
+    Some((
+        open,
+        spec_clean,
+        open_end,
+        close_start,
+        close_start + CLOSE.len(),
+    ))
 }
 
 /// Löst einen Span-Spec (`f:Name|s:18`) in FontFamily + Größe auf;
@@ -6780,7 +7047,12 @@ fn parse_table_row(line: &str) -> Option<Vec<String>> {
     if !(t.len() >= 2 && t.starts_with('|') && t.ends_with('|')) {
         return None;
     }
-    Some(t[1..t.len() - 1].split('|').map(|c| c.trim().to_string()).collect())
+    Some(
+        t[1..t.len() - 1]
+            .split('|')
+            .map(|c| c.trim().to_string())
+            .collect(),
+    )
 }
 
 /// Erkennung der Trennzeile `|---|:---:|`.
@@ -6857,17 +7129,22 @@ fn strip_attachment_ref(content: &str, attachment_id: i64) -> String {
     out
 }
 
-/// Sammelt alle im Markdown referenzierten Anhang-IDs `(attachment:N)`.
+/// Sammelt alle im Markdown referenzierten Anhang-IDs als echte
+/// Markdown-Links `](attachment:N)`; Freitext wie „(attachment:5)“ wird
+/// ignoriert, damit er das Aufräumen nicht blockiert.
 fn extract_attachment_ids(content: &str) -> Vec<i64> {
-    const MARKER: &str = "(attachment:";
+    const MARKER: &str = "](attachment:";
     let mut ids = Vec::new();
     let mut rest = content;
     while let Some(pos) = rest.find(MARKER) {
         let after = &rest[pos + MARKER.len()..];
         let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(id) = digits.parse::<i64>() {
-            if !ids.contains(&id) {
-                ids.push(id);
+        // Ziffern-ID plus unmittelbar folgende schließende Klammer verlangen.
+        if !digits.is_empty() && after[digits.len()..].starts_with(')') {
+            if let Ok(id) = digits.parse::<i64>() {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
             }
         }
         rest = after;
@@ -6936,26 +7213,11 @@ fn render_wiki_body(
         if trimmed.trim() == "---" {
             ui.separator();
         } else if let Some(h1) = trimmed.strip_prefix("# ") {
-            ui.label(
-                RichText::new(h1)
-                    .size(18.5)
-                    .strong()
-                    .color(p.text_primary),
-            );
+            ui.label(RichText::new(h1).size(18.5).strong().color(p.text_primary));
         } else if let Some(h2) = trimmed.strip_prefix("## ") {
-            ui.label(
-                RichText::new(h2)
-                    .size(16.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
+            ui.label(RichText::new(h2).size(16.0).strong().color(p.text_primary));
         } else if let Some(h3) = trimmed.strip_prefix("### ") {
-            ui.label(
-                RichText::new(h3)
-                    .size(14.5)
-                    .strong()
-                    .color(p.accent),
-            );
+            ui.label(RichText::new(h3).size(14.5).strong().color(p.accent));
         } else if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -6963,7 +7225,15 @@ fn render_wiki_body(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.label(RichText::new("•  ").size(body_size).color(p.text_primary));
-                render_wiki_line(ui, item, p, body_size, clicked, clicked_attachments, textures);
+                render_wiki_line(
+                    ui,
+                    item,
+                    p,
+                    body_size,
+                    clicked,
+                    clicked_attachments,
+                    textures,
+                );
             });
         } else if let Some(dot) = trimmed.find(". ") {
             let num = &trimmed[..dot];
@@ -6988,13 +7258,29 @@ fn render_wiki_body(
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    render_wiki_line(ui, line, p, body_size, clicked, clicked_attachments, textures);
+                    render_wiki_line(
+                        ui,
+                        line,
+                        p,
+                        body_size,
+                        clicked,
+                        clicked_attachments,
+                        textures,
+                    );
                 });
             }
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                render_wiki_line(ui, line, p, body_size, clicked, clicked_attachments, textures);
+                render_wiki_line(
+                    ui,
+                    line,
+                    p,
+                    body_size,
+                    clicked,
+                    clicked_attachments,
+                    textures,
+                );
             });
         }
         i += 1;
@@ -7138,7 +7424,8 @@ fn symbol_order(symbol: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn format_size(size_bytes: i64) -> String {    let bytes = size_bytes.max(0) as f64;
+fn format_size(size_bytes: i64) -> String {
+    let bytes = size_bytes.max(0) as f64;
     if bytes >= 1_048_576.0 {
         format!("{:.1} MB", bytes / 1_048_576.0)
     } else if bytes >= 1024.0 {
@@ -7148,20 +7435,38 @@ fn format_size(size_bytes: i64) -> String {    let bytes = size_bytes.max(0) as 
     }
 }
 
-fn decode_image_texture(
-    ctx: &egui::Context,
-    attachment_id: i64,
-    file_name: &str,
-    data: &[u8],
-) -> Option<egui::TextureHandle> {
+/// Dekodiert Bilddaten in ein `ColorImage` (ohne Textur-Upload, damit dieser
+/// auf dem UI-Thread erst bei Ankunft des Ergebnisses erfolgt).
+fn decode_image_data(data: &[u8]) -> Option<egui::ColorImage> {
     let rgba = image::load_from_memory(data).ok()?.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Some(ctx.load_texture(
-        format!("attachment_{attachment_id}_{file_name}"),
-        color_image,
-        egui::TextureOptions::LINEAR,
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_raw(),
     ))
+}
+
+/// Startet die Bild-Dekodierung in einem Hintergrund-Thread (inkl.
+/// `catch_unwind`, damit ein Panik in der Dekodierung die App nicht reißt);
+/// das Ergebnis wird per Kanal geliefert und pro Frame gepollt.
+fn spawn_image_decode_job(
+    attachment_id: i64,
+    file_name: String,
+    data: Vec<u8>,
+    is_wiki: bool,
+) -> BackgroundDecodeJob {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_image_data(&data)));
+        let _ = tx.send(result.unwrap_or(None));
+    });
+    BackgroundDecodeJob {
+        attachment_id,
+        file_name,
+        is_wiki,
+        receiver: rx,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7172,6 +7477,7 @@ fn render_attachments(
     textures: &mut HashMap<i64, egui::TextureHandle>,
     failed: &mut HashSet<i64>,
     db: Option<&NoteDb>,
+    jobs: &mut Vec<BackgroundDecodeJob>,
     open_request: &mut Option<i64>,
     delete_request: &mut Option<i64>,
 ) {
@@ -7189,21 +7495,20 @@ fn render_attachments(
     for att in attachments {
         match att.kind {
             AttachmentKind::Image => {
-                if !textures.contains_key(&att.id) && !failed.contains(&att.id) {
+                let in_flight = jobs.iter().any(|j| j.attachment_id == att.id);
+                if !textures.contains_key(&att.id) && !failed.contains(&att.id) && !in_flight {
                     if let Some(db) = db {
                         match db.get_attachment_data(att.id) {
                             Ok(data) => {
-                                match decode_image_texture(ui.ctx(), att.id, &att.file_name, &data)
-                                {
-                                    Some(texture) => {
-                                        textures.insert(att.id, texture);
-                                    }
-                                    None => {
-                                        // Dekodierung fehlgeschlagen: nicht in
-                                        // jedem Frame erneut versuchen.
-                                        failed.insert(att.id);
-                                    }
-                                }
+                                // Dekodierung + Textur-Upload laufen im
+                                // Hintergrund; das Ergebnis wird pro Frame
+                                // gepollt.
+                                jobs.push(spawn_image_decode_job(
+                                    att.id,
+                                    att.file_name.clone(),
+                                    data,
+                                    false,
+                                ));
                             }
                             Err(_) => {
                                 // Anhang nicht (mehr) lesbar: ebenfalls nicht
@@ -7222,11 +7527,8 @@ fn render_attachments(
                     let display = Vec2::new(native.x * scale, native.y * scale);
                     let image_resp = ui
                         .add(
-                            egui::Image::new(egui::load::SizedTexture::new(
-                                texture.id(),
-                                display,
-                            ))
-                            .corner_radius(CornerRadius::same(8)),
+                            egui::Image::new(egui::load::SizedTexture::new(texture.id(), display))
+                                .corner_radius(CornerRadius::same(8)),
                         )
                         .interact(Sense::click());
                     if image_resp.clicked() {
@@ -7359,7 +7661,7 @@ fn render_document_chip(
 
 #[cfg(test)]
 mod tests {
-    use super::MindGridApp;
+    use super::{extract_attachment_ids, find_attachment_ref, MindGridApp};
     use chrono::NaiveTime;
 
     #[test]
@@ -7374,6 +7676,46 @@ mod tests {
         );
         assert!(MindGridApp::parse_time_input("25:00").is_err());
         assert!(MindGridApp::parse_time_input("14.30").is_err());
-        assert!(MindGridApp::parse_time_input("").is_ok());
+        // Leere/Whitespace-Eingabe im Pflichtfeld ist ein Validierungsfehler.
+        assert!(MindGridApp::parse_time_input("").is_err());
+        assert!(MindGridApp::parse_time_input("   ").is_err());
+    }
+
+    #[test]
+    fn test_find_attachment_ref_continues_after_broken_ref() {
+        // Ref ohne schließende Klammer darf die Suche nicht abbrechen —
+        // der korrekte Ref dahinter muss gefunden werden.
+        let text = "![kaputt](attachment:12 ohne Klammer und [dok](attachment:7)";
+        let (start, end, name, id, is_image) = find_attachment_ref(text).unwrap();
+        assert_eq!(id, 7);
+        assert_eq!(name, "dok");
+        assert!(!is_image);
+        assert_eq!(&text[start..end], "[dok](attachment:7)");
+    }
+
+    #[test]
+    fn test_find_attachment_ref_valid_image() {
+        let text = "Vorher ![bild](attachment:5) Nachher";
+        let (start, end, name, id, is_image) = find_attachment_ref(text).unwrap();
+        assert_eq!(id, 5);
+        assert_eq!(name, "bild");
+        assert!(is_image);
+        assert_eq!(&text[start..end], "![bild](attachment:5)");
+    }
+
+    #[test]
+    fn test_extract_attachment_ids_rejects_free_text() {
+        // Echte Markdown-Links werden erkannt …
+        assert_eq!(
+            extract_attachment_ids("Text [a](attachment:3) und ![b](attachment:8)"),
+            vec![3, 8]
+        );
+        // … Freitext mit Marker nicht (blockiert sonst das Aufräumen).
+        assert!(extract_attachment_ids(
+            "Siehe (attachment:5) im Handbuch und attachment:7 ohne Klammern"
+        )
+        .is_empty());
+        // Unvollständige Links ohne schließende Klammer zählen ebenfalls nicht.
+        assert!(extract_attachment_ids("[a](attachment:9").is_empty());
     }
 }

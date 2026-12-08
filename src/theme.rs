@@ -1,4 +1,6 @@
-use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,313 +113,315 @@ fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
+/// Farbtabellen-Eintrag je Theme. Alle Farben als RGBA (unmultiplied), sodass
+/// die Werte 1:1 den bisherigen Literalen entsprechen; opake Farben nutzen
+/// Alpha 255.
+struct ThemeColors {
+    is_dark: bool,
+    bg_main: [u8; 4],
+    bg_sidebar: [u8; 4],
+    bg_card: [u8; 4],
+    bg_elevated: [u8; 4],
+    bg_input: [u8; 4],
+    bg_hover: [u8; 4],
+    border: [u8; 4],
+    border_subtle: [u8; 4],
+    text_primary: [u8; 4],
+    text_muted: [u8; 4],
+    danger: [u8; 4],
+    success: [u8; 4],
+    accent_soft_alpha: u8,
+    accent_border_alpha: u8,
+    danger_soft_alpha: u8,
+    success_soft_alpha: u8,
+    shadow_offset: [i8; 2],
+    shadow_blur: u8,
+    shadow_alpha: u8,
+}
+
+/// Index in `THEME_COLORS` (Reihenfolge wie in `ThemeId::ALL`).
+fn theme_table_index(theme: ThemeId) -> usize {
+    match theme {
+        ThemeId::Dark => 0,
+        ThemeId::Light => 1,
+        ThemeId::Nord => 2,
+        ThemeId::Sepia => 3,
+        ThemeId::TokyoNight => 4,
+        ThemeId::Catppuccin => 5,
+        ThemeId::Dracula => 6,
+        ThemeId::SolarizedLight => 7,
+        ThemeId::Transparent => 8,
+        ThemeId::TransparentLight => 9,
+    }
+}
+
+const THEME_COLORS: [ThemeColors; 10] = [
+    // Dark
+    ThemeColors {
+        is_dark: true,
+        bg_main: [11, 17, 30, 255],
+        bg_sidebar: [17, 24, 39, 255],
+        bg_card: [25, 34, 52, 255],
+        bg_elevated: [31, 42, 63, 255],
+        bg_input: [14, 20, 34, 255],
+        bg_hover: [37, 49, 74, 255],
+        border: [51, 65, 88, 255],
+        border_subtle: [36, 48, 69, 255],
+        text_primary: [241, 245, 249, 255],
+        text_muted: [148, 163, 184, 255],
+        danger: [248, 113, 113, 255],
+        success: [74, 222, 128, 255],
+        accent_soft_alpha: 42,
+        accent_border_alpha: 130,
+        danger_soft_alpha: 36,
+        success_soft_alpha: 32,
+        shadow_offset: [0, 6],
+        shadow_blur: 18,
+        shadow_alpha: 75,
+    },
+    // Light
+    ThemeColors {
+        is_dark: false,
+        bg_main: [244, 246, 251, 255],
+        bg_sidebar: [236, 240, 247, 255],
+        bg_card: [255, 255, 255, 255],
+        bg_elevated: [255, 255, 255, 255],
+        bg_input: [248, 250, 253, 255],
+        bg_hover: [232, 237, 246, 255],
+        border: [214, 222, 235, 255],
+        border_subtle: [229, 235, 244, 255],
+        text_primary: [15, 23, 42, 255],
+        text_muted: [100, 116, 139, 255],
+        danger: [220, 38, 38, 255],
+        success: [22, 163, 74, 255],
+        accent_soft_alpha: 28,
+        accent_border_alpha: 110,
+        danger_soft_alpha: 26,
+        success_soft_alpha: 26,
+        shadow_offset: [0, 4],
+        shadow_blur: 14,
+        shadow_alpha: 18,
+    },
+    // Nord
+    ThemeColors {
+        is_dark: true,
+        bg_main: [40, 46, 57, 255],
+        bg_sidebar: [46, 52, 64, 255],
+        bg_card: [56, 63, 78, 255],
+        bg_elevated: [63, 71, 88, 255],
+        bg_input: [36, 41, 51, 255],
+        bg_hover: [67, 76, 94, 255],
+        border: [76, 86, 106, 255],
+        border_subtle: [64, 73, 91, 255],
+        text_primary: [236, 239, 244, 255],
+        text_muted: [176, 185, 202, 255],
+        danger: [191, 97, 106, 255],
+        success: [163, 190, 140, 255],
+        accent_soft_alpha: 44,
+        accent_border_alpha: 130,
+        danger_soft_alpha: 36,
+        success_soft_alpha: 32,
+        shadow_offset: [0, 6],
+        shadow_blur: 16,
+        shadow_alpha: 65,
+    },
+    // Sepia
+    ThemeColors {
+        is_dark: false,
+        bg_main: [245, 239, 226, 255],
+        bg_sidebar: [237, 229, 211, 255],
+        bg_card: [253, 249, 240, 255],
+        bg_elevated: [255, 252, 245, 255],
+        bg_input: [250, 246, 236, 255],
+        bg_hover: [231, 221, 200, 255],
+        border: [212, 200, 178, 255],
+        border_subtle: [228, 218, 198, 255],
+        text_primary: [58, 44, 30, 255],
+        text_muted: [122, 104, 84, 255],
+        danger: [194, 65, 52, 255],
+        success: [46, 125, 50, 255],
+        accent_soft_alpha: 32,
+        accent_border_alpha: 115,
+        danger_soft_alpha: 26,
+        success_soft_alpha: 26,
+        shadow_offset: [0, 4],
+        shadow_blur: 14,
+        shadow_alpha: 22,
+    },
+    // Tokyo Night
+    ThemeColors {
+        is_dark: true,
+        bg_main: [26, 27, 38, 255],
+        bg_sidebar: [22, 22, 30, 255],
+        bg_card: [31, 35, 53, 255],
+        bg_elevated: [41, 46, 66, 255],
+        bg_input: [20, 21, 30, 255],
+        bg_hover: [47, 51, 77, 255],
+        border: [59, 66, 97, 255],
+        border_subtle: [42, 46, 66, 255],
+        text_primary: [192, 202, 245, 255],
+        text_muted: [154, 165, 206, 255],
+        danger: [247, 118, 142, 255],
+        success: [158, 206, 106, 255],
+        accent_soft_alpha: 44,
+        accent_border_alpha: 130,
+        danger_soft_alpha: 36,
+        success_soft_alpha: 32,
+        shadow_offset: [0, 6],
+        shadow_blur: 18,
+        shadow_alpha: 70,
+    },
+    // Catppuccin Mocha
+    ThemeColors {
+        is_dark: true,
+        bg_main: [30, 30, 46, 255],
+        bg_sidebar: [24, 24, 37, 255],
+        bg_card: [38, 38, 55, 255],
+        bg_elevated: [49, 50, 68, 255],
+        bg_input: [17, 17, 27, 255],
+        bg_hover: [54, 54, 78, 255],
+        border: [69, 71, 90, 255],
+        border_subtle: [49, 50, 68, 255],
+        text_primary: [205, 214, 244, 255],
+        text_muted: [166, 173, 200, 255],
+        danger: [243, 139, 168, 255],
+        success: [166, 227, 161, 255],
+        accent_soft_alpha: 44,
+        accent_border_alpha: 130,
+        danger_soft_alpha: 36,
+        success_soft_alpha: 32,
+        shadow_offset: [0, 6],
+        shadow_blur: 18,
+        shadow_alpha: 70,
+    },
+    // Dracula
+    ThemeColors {
+        is_dark: true,
+        bg_main: [40, 42, 54, 255],
+        bg_sidebar: [33, 34, 44, 255],
+        bg_card: [48, 50, 65, 255],
+        bg_elevated: [58, 60, 78, 255],
+        bg_input: [30, 32, 41, 255],
+        bg_hover: [58, 61, 80, 255],
+        border: [68, 71, 90, 255],
+        border_subtle: [56, 58, 76, 255],
+        text_primary: [248, 248, 242, 255],
+        text_muted: [162, 168, 200, 255],
+        danger: [255, 85, 85, 255],
+        success: [80, 250, 123, 255],
+        accent_soft_alpha: 46,
+        accent_border_alpha: 135,
+        danger_soft_alpha: 38,
+        success_soft_alpha: 34,
+        shadow_offset: [0, 6],
+        shadow_blur: 18,
+        shadow_alpha: 75,
+    },
+    // Solarized Light
+    ThemeColors {
+        is_dark: false,
+        bg_main: [253, 246, 227, 255],
+        bg_sidebar: [238, 232, 213, 255],
+        bg_card: [255, 254, 247, 255],
+        bg_elevated: [255, 254, 247, 255],
+        bg_input: [250, 244, 228, 255],
+        bg_hover: [234, 226, 205, 255],
+        border: [216, 208, 183, 255],
+        border_subtle: [230, 223, 201, 255],
+        text_primary: [7, 54, 66, 255],
+        text_muted: [101, 123, 131, 255],
+        danger: [220, 50, 47, 255],
+        success: [133, 153, 0, 255],
+        accent_soft_alpha: 30,
+        accent_border_alpha: 115,
+        danger_soft_alpha: 26,
+        success_soft_alpha: 26,
+        shadow_offset: [0, 4],
+        shadow_blur: 14,
+        shadow_alpha: 20,
+    },
+    // Transparent (Dunkel): Dunkle Glas-Optik, Flächen halbtransparent,
+    // Text voll deckend. Echte Durchsichtigkeit erfordert den transparenten
+    // Viewport aus main.rs.
+    ThemeColors {
+        is_dark: true,
+        bg_main: [28, 36, 55, 180],
+        bg_sidebar: [37, 47, 71, 190],
+        bg_card: [48, 60, 89, 195],
+        bg_elevated: [58, 71, 103, 220],
+        bg_input: [22, 29, 47, 205],
+        bg_hover: [66, 80, 114, 210],
+        border: [150, 165, 200, 110],
+        border_subtle: [115, 130, 165, 80],
+        text_primary: [241, 245, 249, 255],
+        text_muted: [174, 186, 209, 255],
+        danger: [248, 113, 113, 255],
+        success: [74, 222, 128, 255],
+        accent_soft_alpha: 44,
+        accent_border_alpha: 130,
+        danger_soft_alpha: 36,
+        success_soft_alpha: 32,
+        shadow_offset: [0, 6],
+        shadow_blur: 18,
+        shadow_alpha: 80,
+    },
+    // Transparent (Hell): Milchglas-Flächen, dunkler Text voll deckend.
+    // Echte Durchsichtigkeit erfordert den transparenten Viewport aus main.rs.
+    ThemeColors {
+        is_dark: false,
+        bg_main: [248, 250, 255, 185],
+        bg_sidebar: [238, 243, 251, 195],
+        bg_card: [255, 255, 255, 215],
+        bg_elevated: [255, 255, 255, 235],
+        bg_input: [242, 247, 253, 220],
+        bg_hover: [222, 231, 245, 210],
+        border: [120, 138, 172, 105],
+        border_subtle: [150, 165, 195, 80],
+        text_primary: [15, 23, 42, 255],
+        text_muted: [92, 107, 130, 255],
+        danger: [220, 38, 38, 255],
+        success: [22, 163, 74, 255],
+        accent_soft_alpha: 30,
+        accent_border_alpha: 115,
+        danger_soft_alpha: 26,
+        success_soft_alpha: 26,
+        shadow_offset: [0, 4],
+        shadow_blur: 14,
+        shadow_alpha: 28,
+    },
+];
+
 pub fn palette(theme: ThemeId, accent: AccentId) -> ThemePalette {
     let acc = accent.color();
-    match theme {
-        ThemeId::Light => {
-            let danger = Color32::from_rgb(220, 38, 38);
-            let success = Color32::from_rgb(22, 163, 74);
-            ThemePalette {
-                is_dark: false,
-                bg_main: Color32::from_rgb(244, 246, 251),
-                bg_sidebar: Color32::from_rgb(236, 240, 247),
-                bg_card: Color32::from_rgb(255, 255, 255),
-                bg_elevated: Color32::from_rgb(255, 255, 255),
-                bg_input: Color32::from_rgb(248, 250, 253),
-                bg_hover: Color32::from_rgb(232, 237, 246),
-                border: Color32::from_rgb(214, 222, 235),
-                border_subtle: Color32::from_rgb(229, 235, 244),
-                text_primary: Color32::from_rgb(15, 23, 42),
-                text_muted: Color32::from_rgb(100, 116, 139),
-                accent: acc,
-                accent_soft: with_alpha(acc, 28),
-                accent_border: with_alpha(acc, 110),
-                danger,
-                danger_soft: with_alpha(danger, 26),
-                success,
-                success_soft: with_alpha(success, 26),
-                shadow: Shadow {
-                    offset: [0, 4],
-                    blur: 14,
-                    spread: 0,
-                    color: Color32::from_black_alpha(18),
-                },
-            }
-        }
-        ThemeId::Dark => {
-            let danger = Color32::from_rgb(248, 113, 113);
-            let success = Color32::from_rgb(74, 222, 128);
-            ThemePalette {
-                is_dark: true,
-                bg_main: Color32::from_rgb(11, 17, 30),
-                bg_sidebar: Color32::from_rgb(17, 24, 39),
-                bg_card: Color32::from_rgb(25, 34, 52),
-                bg_elevated: Color32::from_rgb(31, 42, 63),
-                bg_input: Color32::from_rgb(14, 20, 34),
-                bg_hover: Color32::from_rgb(37, 49, 74),
-                border: Color32::from_rgb(51, 65, 88),
-                border_subtle: Color32::from_rgb(36, 48, 69),
-                text_primary: Color32::from_rgb(241, 245, 249),
-                text_muted: Color32::from_rgb(148, 163, 184),
-                accent: acc,
-                accent_soft: with_alpha(acc, 42),
-                accent_border: with_alpha(acc, 130),
-                danger,
-                danger_soft: with_alpha(danger, 36),
-                success,
-                success_soft: with_alpha(success, 32),
-                shadow: Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: Color32::from_black_alpha(75),
-                },
-            }
-        }
-        ThemeId::Nord => {
-            let danger = Color32::from_rgb(191, 97, 106);
-            let success = Color32::from_rgb(163, 190, 140);
-            ThemePalette {
-                is_dark: true,
-                bg_main: Color32::from_rgb(40, 46, 57),
-                bg_sidebar: Color32::from_rgb(46, 52, 64),
-                bg_card: Color32::from_rgb(56, 63, 78),
-                bg_elevated: Color32::from_rgb(63, 71, 88),
-                bg_input: Color32::from_rgb(36, 41, 51),
-                bg_hover: Color32::from_rgb(67, 76, 94),
-                border: Color32::from_rgb(76, 86, 106),
-                border_subtle: Color32::from_rgb(64, 73, 91),
-                text_primary: Color32::from_rgb(236, 239, 244),
-                text_muted: Color32::from_rgb(176, 185, 202),
-                accent: acc,
-                accent_soft: with_alpha(acc, 44),
-                accent_border: with_alpha(acc, 130),
-                danger,
-                danger_soft: with_alpha(danger, 36),
-                success,
-                success_soft: with_alpha(success, 32),
-                shadow: Shadow {
-                    offset: [0, 6],
-                    blur: 16,
-                    spread: 0,
-                    color: Color32::from_black_alpha(65),
-                },
-            }
-        }
-        ThemeId::Sepia => {
-            let danger = Color32::from_rgb(194, 65, 52);
-            let success = Color32::from_rgb(46, 125, 50);
-            ThemePalette {
-                is_dark: false,
-                bg_main: Color32::from_rgb(245, 239, 226),
-                bg_sidebar: Color32::from_rgb(237, 229, 211),
-                bg_card: Color32::from_rgb(253, 249, 240),
-                bg_elevated: Color32::from_rgb(255, 252, 245),
-                bg_input: Color32::from_rgb(250, 246, 236),
-                bg_hover: Color32::from_rgb(231, 221, 200),
-                border: Color32::from_rgb(212, 200, 178),
-                border_subtle: Color32::from_rgb(228, 218, 198),
-                text_primary: Color32::from_rgb(58, 44, 30),
-                text_muted: Color32::from_rgb(122, 104, 84),
-                accent: acc,
-                accent_soft: with_alpha(acc, 32),
-                accent_border: with_alpha(acc, 115),
-                danger,
-                danger_soft: with_alpha(danger, 26),
-                success,
-                success_soft: with_alpha(success, 26),
-                shadow: Shadow {
-                    offset: [0, 4],
-                    blur: 14,
-                    spread: 0,
-                    color: Color32::from_black_alpha(22),
-                },
-            }
-        }
-        ThemeId::TokyoNight => {
-            let danger = Color32::from_rgb(247, 118, 142);
-            let success = Color32::from_rgb(158, 206, 106);
-            ThemePalette {
-                is_dark: true,
-                bg_main: Color32::from_rgb(26, 27, 38),
-                bg_sidebar: Color32::from_rgb(22, 22, 30),
-                bg_card: Color32::from_rgb(31, 35, 53),
-                bg_elevated: Color32::from_rgb(41, 46, 66),
-                bg_input: Color32::from_rgb(20, 21, 30),
-                bg_hover: Color32::from_rgb(47, 51, 77),
-                border: Color32::from_rgb(59, 66, 97),
-                border_subtle: Color32::from_rgb(42, 46, 66),
-                text_primary: Color32::from_rgb(192, 202, 245),
-                text_muted: Color32::from_rgb(154, 165, 206),
-                accent: acc,
-                accent_soft: with_alpha(acc, 44),
-                accent_border: with_alpha(acc, 130),
-                danger,
-                danger_soft: with_alpha(danger, 36),
-                success,
-                success_soft: with_alpha(success, 32),
-                shadow: Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: Color32::from_black_alpha(70),
-                },
-            }
-        }
-        ThemeId::Catppuccin => {
-            let danger = Color32::from_rgb(243, 139, 168);
-            let success = Color32::from_rgb(166, 227, 161);
-            ThemePalette {
-                is_dark: true,
-                bg_main: Color32::from_rgb(30, 30, 46),
-                bg_sidebar: Color32::from_rgb(24, 24, 37),
-                bg_card: Color32::from_rgb(38, 38, 55),
-                bg_elevated: Color32::from_rgb(49, 50, 68),
-                bg_input: Color32::from_rgb(17, 17, 27),
-                bg_hover: Color32::from_rgb(54, 54, 78),
-                border: Color32::from_rgb(69, 71, 90),
-                border_subtle: Color32::from_rgb(49, 50, 68),
-                text_primary: Color32::from_rgb(205, 214, 244),
-                text_muted: Color32::from_rgb(166, 173, 200),
-                accent: acc,
-                accent_soft: with_alpha(acc, 44),
-                accent_border: with_alpha(acc, 130),
-                danger,
-                danger_soft: with_alpha(danger, 36),
-                success,
-                success_soft: with_alpha(success, 32),
-                shadow: Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: Color32::from_black_alpha(70),
-                },
-            }
-        }
-        ThemeId::Dracula => {
-            let danger = Color32::from_rgb(255, 85, 85);
-            let success = Color32::from_rgb(80, 250, 123);
-            ThemePalette {
-                is_dark: true,
-                bg_main: Color32::from_rgb(40, 42, 54),
-                bg_sidebar: Color32::from_rgb(33, 34, 44),
-                bg_card: Color32::from_rgb(48, 50, 65),
-                bg_elevated: Color32::from_rgb(58, 60, 78),
-                bg_input: Color32::from_rgb(30, 32, 41),
-                bg_hover: Color32::from_rgb(58, 61, 80),
-                border: Color32::from_rgb(68, 71, 90),
-                border_subtle: Color32::from_rgb(56, 58, 76),
-                text_primary: Color32::from_rgb(248, 248, 242),
-                text_muted: Color32::from_rgb(162, 168, 200),
-                accent: acc,
-                accent_soft: with_alpha(acc, 46),
-                accent_border: with_alpha(acc, 135),
-                danger,
-                danger_soft: with_alpha(danger, 38),
-                success,
-                success_soft: with_alpha(success, 34),
-                shadow: Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: Color32::from_black_alpha(75),
-                },
-            }
-        }
-        ThemeId::SolarizedLight => {
-            let danger = Color32::from_rgb(220, 50, 47);
-            let success = Color32::from_rgb(133, 153, 0);
-            ThemePalette {
-                is_dark: false,
-                bg_main: Color32::from_rgb(253, 246, 227),
-                bg_sidebar: Color32::from_rgb(238, 232, 213),
-                bg_card: Color32::from_rgb(255, 254, 247),
-                bg_elevated: Color32::from_rgb(255, 254, 247),
-                bg_input: Color32::from_rgb(250, 244, 228),
-                bg_hover: Color32::from_rgb(234, 226, 205),
-                border: Color32::from_rgb(216, 208, 183),
-                border_subtle: Color32::from_rgb(230, 223, 201),
-                text_primary: Color32::from_rgb(7, 54, 66),
-                text_muted: Color32::from_rgb(101, 123, 131),
-                accent: acc,
-                accent_soft: with_alpha(acc, 30),
-                accent_border: with_alpha(acc, 115),
-                danger,
-                danger_soft: with_alpha(danger, 26),
-                success,
-                success_soft: with_alpha(success, 26),
-                shadow: Shadow {
-                    offset: [0, 4],
-                    blur: 14,
-                    spread: 0,
-                    color: Color32::from_black_alpha(20),
-                },
-            }
-        }
-        ThemeId::Transparent => {
-            // Dunkle Glas-Optik: Flächen halbtransparent, Text voll deckend.
-            // Echte Durchsichtigkeit erfordert den transparenten Viewport aus main.rs.
-            let danger = Color32::from_rgb(248, 113, 113);
-            let success = Color32::from_rgb(74, 222, 128);
-            ThemePalette {
-                is_dark: true,
-                bg_main: Color32::from_rgba_unmultiplied(28, 36, 55, 180),
-                bg_sidebar: Color32::from_rgba_unmultiplied(37, 47, 71, 190),
-                bg_card: Color32::from_rgba_unmultiplied(48, 60, 89, 195),
-                bg_elevated: Color32::from_rgba_unmultiplied(58, 71, 103, 220),
-                bg_input: Color32::from_rgba_unmultiplied(22, 29, 47, 205),
-                bg_hover: Color32::from_rgba_unmultiplied(66, 80, 114, 210),
-                border: Color32::from_rgba_unmultiplied(150, 165, 200, 110),
-                border_subtle: Color32::from_rgba_unmultiplied(115, 130, 165, 80),
-                text_primary: Color32::from_rgb(241, 245, 249),
-                text_muted: Color32::from_rgb(174, 186, 209),
-                accent: acc,
-                accent_soft: with_alpha(acc, 44),
-                accent_border: with_alpha(acc, 130),
-                danger,
-                danger_soft: with_alpha(danger, 36),
-                success,
-                success_soft: with_alpha(success, 32),
-                shadow: Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: Color32::from_black_alpha(80),
-                },
-            }
-        }
-        ThemeId::TransparentLight => {
-            // Helle Glas-Optik: Milchglas-Flächen, dunkler Text voll deckend.
-            // Echte Durchsichtigkeit erfordert den transparenten Viewport aus main.rs.
-            let danger = Color32::from_rgb(220, 38, 38);
-            let success = Color32::from_rgb(22, 163, 74);
-            ThemePalette {
-                is_dark: false,
-                bg_main: Color32::from_rgba_unmultiplied(248, 250, 255, 185),
-                bg_sidebar: Color32::from_rgba_unmultiplied(238, 243, 251, 195),
-                bg_card: Color32::from_rgba_unmultiplied(255, 255, 255, 215),
-                bg_elevated: Color32::from_rgba_unmultiplied(255, 255, 255, 235),
-                bg_input: Color32::from_rgba_unmultiplied(242, 247, 253, 220),
-                bg_hover: Color32::from_rgba_unmultiplied(222, 231, 245, 210),
-                border: Color32::from_rgba_unmultiplied(120, 138, 172, 105),
-                border_subtle: Color32::from_rgba_unmultiplied(150, 165, 195, 80),
-                text_primary: Color32::from_rgb(15, 23, 42),
-                text_muted: Color32::from_rgb(92, 107, 130),
-                accent: acc,
-                accent_soft: with_alpha(acc, 30),
-                accent_border: with_alpha(acc, 115),
-                danger,
-                danger_soft: with_alpha(danger, 26),
-                success,
-                success_soft: with_alpha(success, 26),
-                shadow: Shadow {
-                    offset: [0, 4],
-                    blur: 14,
-                    spread: 0,
-                    color: Color32::from_black_alpha(28),
-                },
-            }
-        }
+    let c = &THEME_COLORS[theme_table_index(theme)];
+    let rgba = |v: [u8; 4]| Color32::from_rgba_unmultiplied(v[0], v[1], v[2], v[3]);
+    let danger = rgba(c.danger);
+    let success = rgba(c.success);
+    ThemePalette {
+        is_dark: c.is_dark,
+        bg_main: rgba(c.bg_main),
+        bg_sidebar: rgba(c.bg_sidebar),
+        bg_card: rgba(c.bg_card),
+        bg_elevated: rgba(c.bg_elevated),
+        bg_input: rgba(c.bg_input),
+        bg_hover: rgba(c.bg_hover),
+        border: rgba(c.border),
+        border_subtle: rgba(c.border_subtle),
+        text_primary: rgba(c.text_primary),
+        text_muted: rgba(c.text_muted),
+        accent: acc,
+        accent_soft: with_alpha(acc, c.accent_soft_alpha),
+        accent_border: with_alpha(acc, c.accent_border_alpha),
+        danger,
+        danger_soft: with_alpha(danger, c.danger_soft_alpha),
+        success,
+        success_soft: with_alpha(success, c.success_soft_alpha),
+        shadow: Shadow {
+            offset: c.shadow_offset,
+            blur: c.shadow_blur,
+            spread: 0,
+            color: Color32::from_black_alpha(c.shadow_alpha),
+        },
     }
 }
 
@@ -486,10 +490,9 @@ pub fn apply_theme(ctx: &egui::Context, theme: ThemeId, accent: AccentId) -> The
             TextStyle::Small,
             FontId::new(12.0, FontFamily::Proportional),
         );
-        style.text_styles.insert(
-            TextStyle::Body,
-            FontId::new(14.0, FontFamily::Proportional),
-        );
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
         style.text_styles.insert(
             TextStyle::Button,
             FontId::new(13.5, FontFamily::Proportional),
@@ -505,4 +508,134 @@ pub fn apply_theme(ctx: &egui::Context, theme: ThemeId, accent: AccentId) -> The
     });
 
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_index_covers_all_themes() {
+        assert_eq!(THEME_COLORS.len(), ThemeId::ALL.len());
+        let mut seen = [false; 10];
+        for theme in ThemeId::ALL {
+            let idx = theme_table_index(*theme);
+            assert!(idx < THEME_COLORS.len());
+            assert!(!seen[idx], "Doppelter Tabellenindex für {theme:?}");
+            seen[idx] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+    }
+
+    /// Spot-Checks: Tabellenwerte gegen die alten Literal-Werte (RGBA,
+    /// unmultiplied – nicht über r()/g()/b() transluzenter Farben lesen).
+    #[test]
+    fn table_matches_old_literal_values() {
+        let dark = &THEME_COLORS[theme_table_index(ThemeId::Dark)];
+        assert!(dark.is_dark);
+        assert_eq!(dark.bg_main, [11, 17, 30, 255]);
+        assert_eq!(dark.bg_card, [25, 34, 52, 255]);
+        assert_eq!(dark.border_subtle, [36, 48, 69, 255]);
+        assert_eq!(dark.accent_soft_alpha, 42);
+        assert_eq!(dark.shadow_blur, 18);
+        assert_eq!(dark.shadow_alpha, 75);
+
+        let light = &THEME_COLORS[theme_table_index(ThemeId::Light)];
+        assert!(!light.is_dark);
+        assert_eq!(light.bg_main, [244, 246, 251, 255]);
+        assert_eq!(light.danger, [220, 38, 38, 255]);
+        assert_eq!(light.shadow_offset, [0, 4]);
+
+        assert_eq!(
+            THEME_COLORS[theme_table_index(ThemeId::Nord)].border,
+            [76, 86, 106, 255]
+        );
+        assert_eq!(
+            THEME_COLORS[theme_table_index(ThemeId::Sepia)].text_primary,
+            [58, 44, 30, 255]
+        );
+        assert_eq!(
+            THEME_COLORS[theme_table_index(ThemeId::TokyoNight)].bg_hover,
+            [47, 51, 77, 255]
+        );
+        assert_eq!(
+            THEME_COLORS[theme_table_index(ThemeId::Catppuccin)].bg_input,
+            [17, 17, 27, 255]
+        );
+        assert_eq!(
+            THEME_COLORS[theme_table_index(ThemeId::Dracula)].accent_border_alpha,
+            135
+        );
+        assert_eq!(
+            THEME_COLORS[theme_table_index(ThemeId::SolarizedLight)].success,
+            [133, 153, 0, 255]
+        );
+
+        // Transparente Themes behalten ihre Alpha-Werte.
+        let transparent = &THEME_COLORS[theme_table_index(ThemeId::Transparent)];
+        assert_eq!(transparent.bg_main, [28, 36, 55, 180]);
+        assert_eq!(transparent.bg_card, [48, 60, 89, 195]);
+        assert_eq!(transparent.border, [150, 165, 200, 110]);
+        assert_eq!(transparent.shadow_alpha, 80);
+
+        let transparent_light = &THEME_COLORS[theme_table_index(ThemeId::TransparentLight)];
+        assert_eq!(transparent_light.bg_elevated, [255, 255, 255, 235]);
+        assert_eq!(transparent_light.border_subtle, [150, 165, 195, 80]);
+    }
+
+    /// palette() muss die Tabelle 1:1 abbilden. Opake Farben (Alpha 255) sind
+    /// in Color32 premultiplied == unmultiplied und direkt vergleichbar;
+    /// transluzente Farben nur über alpha() und die Tabelle prüfen, sonst
+    /// scheitern Assertions an Premultiplied-Rundung.
+    #[test]
+    fn palette_matches_table_for_all_themes_and_accents() {
+        for theme in ThemeId::ALL {
+            let c = &THEME_COLORS[theme_table_index(*theme)];
+            for accent in AccentId::ALL {
+                let p = palette(*theme, *accent);
+                assert_eq!(p.is_dark, c.is_dark);
+
+                for (actual, expected) in [
+                    (p.bg_main, c.bg_main),
+                    (p.bg_sidebar, c.bg_sidebar),
+                    (p.bg_card, c.bg_card),
+                    (p.bg_elevated, c.bg_elevated),
+                    (p.bg_input, c.bg_input),
+                    (p.bg_hover, c.bg_hover),
+                    (p.border, c.border),
+                    (p.border_subtle, c.border_subtle),
+                    (p.text_primary, c.text_primary),
+                    (p.text_muted, c.text_muted),
+                    (p.danger, c.danger),
+                    (p.success, c.success),
+                ] {
+                    assert_eq!(actual.a(), expected[3]);
+                    if expected[3] == 255 {
+                        assert_eq!(
+                            [actual.r(), actual.g(), actual.b()],
+                            [expected[0], expected[1], expected[2]]
+                        );
+                    }
+                }
+
+                let acc = accent.color();
+                assert_eq!(p.accent, acc);
+                assert_eq!(p.accent_soft.a(), c.accent_soft_alpha);
+                // accent_soft ist transluzent (premultiplied) – gegen den
+                // erwarteten Konstruktionsweg from_rgba_unmultiplied prüfen.
+                assert_eq!(
+                    p.accent_soft,
+                    Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), c.accent_soft_alpha)
+                );
+                assert_eq!(p.accent_border.a(), c.accent_border_alpha);
+                assert_eq!(p.danger_soft.a(), c.danger_soft_alpha);
+                assert_eq!(p.success_soft.a(), c.success_soft_alpha);
+
+                assert_eq!(p.shadow.offset, c.shadow_offset);
+                assert_eq!(p.shadow.blur, c.shadow_blur);
+                assert_eq!(p.shadow.spread, 0);
+                assert_eq!(p.shadow.color.a(), c.shadow_alpha);
+            }
+        }
+    }
 }

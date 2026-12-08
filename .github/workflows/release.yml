@@ -29,6 +29,22 @@ jobs:
       - name: Cargo-Cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Version gegen Tag prüfen
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if (-not $tag.StartsWith('v')) {
+            Write-Error "Tag '$tag' entspricht nicht dem erwarteten Format 'v*'."
+            exit 1
+          }
+          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $expected = $tag.TrimStart('v')
+          if ($cargoVersion -ne $expected) {
+            Write-Error "Tag ($tag) passt nicht zur Version in Cargo.toml ($cargoVersion)."
+            exit 1
+          }
+          Write-Host "Version stimmt mit Tag überein: $cargoVersion"
+
       - name: Tests ausführen
         run: cargo test --locked
 

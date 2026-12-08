@@ -1,10 +1,13 @@
 use chrono::{Local, NaiveDate, NaiveTime};
-use rusqlite::{params, Connection};
+use rusqlite::{params, params_from_iter, Connection};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
 use crate::markdown::ImportedNote;
-use crate::models::{Appointment, Article, ArticleSummary, Attachment, AttachmentKind, DaySummary, Note};
+use crate::models::{
+    Appointment, Article, ArticleSummary, Attachment, AttachmentKind, DaySummary, Note,
+};
 
 pub struct NoteDb {
     conn: Connection,
@@ -29,11 +32,24 @@ impl NoteDb {
         // DELETE journal mode avoids -shm shared-memory files that break across hosts.
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
-             PRAGMA journal_mode = DELETE;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;",
         )
         .map_err(|e| format!("SQLite PRAGMA-Konfiguration fehlgeschlagen: {e}"))?;
+
+        // Journal-Modus einzeln setzen und Rückgabewert prüfen: PRAGMA
+        // journal_mode liefert den tatsächlich aktiven Modus zurück. Fällt er
+        // still auf etwas anderes zurück (z. B. weil eine andere Verbindung
+        // die Datei hält), wäre das ein späteres locking-desaster.
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode = DELETE;", [], |row| row.get(0))
+            .map_err(|e| format!("Journal-Modus konnte nicht gesetzt werden: {e}"))?;
+        if !journal_mode.eq_ignore_ascii_case("delete") {
+            return Err(format!(
+                "Journal-Modus DELETE konnte nicht gesetzt werden (aktiv: '{journal_mode}'). \
+                 Prüfen, ob eine andere Anwendung die Datenbank sperrt."
+            ));
+        }
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS notes (
@@ -100,8 +116,10 @@ impl NoteDb {
             )
             .map_err(|e| format!("Schema-Prüfung code_language fehlgeschlagen: {e}"))?;
         if column_count == 0 {
-            conn.execute_batch("ALTER TABLE notes ADD COLUMN code_language TEXT NOT NULL DEFAULT '';")
-                .map_err(|e| format!("Migration code_language fehlgeschlagen: {e}"))?;
+            conn.execute_batch(
+                "ALTER TABLE notes ADD COLUMN code_language TEXT NOT NULL DEFAULT '';",
+            )
+            .map_err(|e| format!("Migration code_language fehlgeschlagen: {e}"))?;
         }
 
         // Deutsche Umlaute: SQLite lower()/COLLATE NOCASE folden nur ASCII.
@@ -118,6 +136,31 @@ impl NoteDb {
             },
         )
         .map_err(|e| format!("SQL-Funktion lower_de konnte nicht registriert werden: {e}"))?;
+
+        // Migration für bestehende Datenbanken: Spalte title_lower nachziehen
+        // und einen UNIQUE-Index darauf setzen, damit Titel-Eindeutigkeit
+        // unabhängig von Groß-/Kleinschreibung und Umlauten DB-seitig gilt.
+        // (Frische Datenbanken laufen über denselben Pfad.)
+        let title_lower_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('articles') WHERE name = 'title_lower'",
+                [],
+                |row| row.get(0usize),
+            )
+            .map_err(|e| format!("Schema-Prüfung title_lower fehlgeschlagen: {e}"))?;
+        if title_lower_count == 0 {
+            conn.execute_batch(
+                "ALTER TABLE articles ADD COLUMN title_lower TEXT NOT NULL DEFAULT '';",
+            )
+            .map_err(|e| format!("Migration title_lower fehlgeschlagen: {e}"))?;
+            Self::resolve_article_title_duplicates(&conn)?;
+            conn.execute_batch(
+                "UPDATE articles SET title_lower = lower_de(title);
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_title_lower
+                     ON articles(title_lower);",
+            )
+            .map_err(|e| format!("Migration title_lower-Index fehlgeschlagen: {e}"))?;
+        }
 
         let data_version = Self::query_data_version(&conn).unwrap_or(0);
 
@@ -152,7 +195,7 @@ impl NoteDb {
         author: &str,
         code_language: &str,
     ) -> Result<i64, String> {
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_str = Self::now_str();
         let date_str = date.format("%Y-%m-%d").to_string();
         let time_str = time.format("%H:%M:%S").to_string();
 
@@ -163,8 +206,6 @@ impl NoteDb {
                 params![date_str, time_str, symbol, content, author, code_language, now_str, now_str],
             )
             .map_err(|e| format!("Notiz konnte nicht gespeichert werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -173,7 +214,7 @@ impl NoteDb {
         entries: &[ImportedNote],
         author: &str,
     ) -> Result<usize, String> {
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_str = Self::now_str();
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -181,21 +222,27 @@ impl NoteDb {
 
         {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "INSERT INTO notes (note_date, note_time, symbol, content, author, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )
                 .map_err(|e| format!("Import-Statement konnte nicht vorbereitet werden: {e}"))?;
 
-            for (date, time, symbol, content) in entries {
-                let date_str = date.format("%Y-%m-%d").to_string();
-                let time_str = time.format("%H:%M:%S").to_string();
+            for note in entries {
+                let date_str = note.date.format("%Y-%m-%d").to_string();
+                let time_str = note.time.format("%H:%M:%S").to_string();
+                // Pro Notiz mitgegebener Autor hat Vorrang vor dem Sammel-Autor.
+                let note_author = if note.author.is_empty() {
+                    author
+                } else {
+                    note.author.as_str()
+                };
                 stmt.execute(params![
                     date_str,
                     time_str,
-                    symbol,
-                    content,
-                    author,
+                    note.symbol,
+                    note.body,
+                    note_author,
                     now_str,
                     now_str
                 ])
@@ -205,11 +252,10 @@ impl NoteDb {
 
         tx.commit()
             .map_err(|e| format!("Import-Transaktion konnte nicht abgeschlossen werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         Ok(entries.len())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_note(
         &mut self,
         id: i64,
@@ -222,7 +268,7 @@ impl NoteDb {
     ) -> Result<(), String> {
         // Millisekunden-Prazision, damit mehrere Clients in derselben Sekunde
         // nicht dieselbe updated_at-Version erzeugen (optimistische Sperre).
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let now_str = Self::now_str();
         let date_str = date.format("%Y-%m-%d").to_string();
         let time_str = time.format("%H:%M:%S").to_string();
 
@@ -236,8 +282,6 @@ impl NoteDb {
                 params![date_str, time_str, symbol, content, code_language, now_str, id, expected_updated_at],
             )
             .map_err(|e| format!("Notiz konnte nicht aktualisiert werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         if affected == 0 {
             return Err(Self::update_conflict_error(
                 self.note_row_exists(id),
@@ -266,13 +310,74 @@ impl NoteDb {
         }
     }
 
+    /// Löst vor dem UNIQUE-Index auf title_lower bestehende, case-insensitive
+    /// Duplikattitel auf: Aufeinanderfolgende Duplikate erhalten Suffixe
+    /// „ (2)", „ (3)" … (geprüft mit lower_de-Semantik, also to_lowercase).
+    fn resolve_article_title_duplicates(conn: &Connection) -> Result<(), String> {
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare_cached("SELECT id, title FROM articles ORDER BY id ASC")
+                .map_err(|e| format!("Duplikatprüfung der Artikeltitel fehlgeschlagen: {e}"))?;
+            let mapped = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| format!("Duplikatprüfung der Artikeltitel fehlgeschlagen: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Duplikatprüfung der Artikeltitel fehlgeschlagen: {e}"))?;
+            mapped
+        };
+
+        let mut used: HashSet<String> = HashSet::with_capacity(rows.len());
+        let mut renames: Vec<(i64, String)> = Vec::new();
+        for (id, title) in rows {
+            let mut candidate = title.clone();
+            let mut suffix = 2;
+            while !used.insert(candidate.to_lowercase()) {
+                candidate = format!("{title} ({suffix})");
+                suffix += 1;
+            }
+            if candidate != title {
+                renames.push((id, candidate));
+            }
+        }
+
+        if renames.is_empty() {
+            return Ok(());
+        }
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("Duplikat-Migration konnte nicht gestartet werden: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare_cached("UPDATE articles SET title = ?1 WHERE id = ?2")
+                .map_err(|e| format!("Duplikat-Migration fehlgeschlagen: {e}"))?;
+            for (id, new_title) in &renames {
+                stmt.execute(params![new_title, id]).map_err(|e| {
+                    format!("Duplikat-Titel „{new_title}“ konnte nicht umbenannt werden: {e}")
+                })?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("Duplikat-Migration konnte nicht abgeschlossen werden: {e}"))?;
+        Ok(())
+    }
+
+    /// Erkennt UNIQUE-Verletzungen zuverlässig über den SQLite-Fehlercode
+    /// statt über fragiles Matching auf den Fehlertext. Extended Code 2067
+    /// = SQLITE_CONSTRAINT_UNIQUE.
+    fn is_unique_violation(err: &rusqlite::Error) -> bool {
+        match err {
+            rusqlite::Error::SqliteFailure(ffi, _) => {
+                ffi.code == rusqlite::ErrorCode::ConstraintViolation && ffi.extended_code == 2067
+            }
+            _ => false,
+        }
+    }
+
     pub fn delete_note(&mut self, id: i64) -> Result<(), String> {
         let affected = self
             .conn
             .execute("DELETE FROM notes WHERE id = ?1", params![id])
             .map_err(|e| format!("Notiz konnte nicht gelöscht werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         if affected == 0 {
             return Err("Notiz wurde bereits von einem anderen Client gelöscht.".into());
         }
@@ -285,8 +390,6 @@ impl NoteDb {
             .conn
             .execute("DELETE FROM notes WHERE note_date = ?1", params![date_str])
             .map_err(|e| format!("Notizen des Tages konnten nicht gelöscht werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         Ok(deleted)
     }
 
@@ -296,32 +399,35 @@ impl NoteDb {
         newest_first: bool,
     ) -> Result<Vec<Note>, String> {
         let date_str = date.format("%Y-%m-%d").to_string();
-        let order = if newest_first { "DESC" } else { "ASC" };
-        let sql = format!(
-            "SELECT id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at
-             FROM notes WHERE note_date = ?1 ORDER BY note_time {order}, id {order}"
-        );
+        // Zwei konstante SQL-Varianten statt format! – so kann prepare_cached
+        // beide Sortierungen wiederverwenden.
+        const SQL_OLDEST_FIRST: &str = "SELECT id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at
+             FROM notes WHERE note_date = ?1 ORDER BY note_time ASC, id ASC";
+        const SQL_NEWEST_FIRST: &str = "SELECT id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at
+             FROM notes WHERE note_date = ?1 ORDER BY note_time DESC, id DESC";
+        let sql = if newest_first {
+            SQL_NEWEST_FIRST
+        } else {
+            SQL_OLDEST_FIRST
+        };
 
         let mut stmt = self
             .conn
-            .prepare(&sql)
+            .prepare_cached(sql)
             .map_err(|e| format!("Abfrage-Vorbereitung fehlgeschlagen: {e}"))?;
 
         let rows = stmt
             .query_map(params![date_str], Self::map_note_row)
             .map_err(|e| format!("Notizen konnten nicht geladen werden: {e}"))?;
 
-        let mut result = Vec::new();
-        for r in rows {
-            result.push(r.map_err(|e| format!("Zeilenfehler: {e}"))?);
-        }
-        Ok(result)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))
     }
 
     pub fn get_all_date_counts(&self) -> Result<Vec<DaySummary>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT note_date, COUNT(*) as cnt
                  FROM notes
                  GROUP BY note_date
@@ -338,14 +444,15 @@ impl NoteDb {
             .map_err(|e| format!("Datumsübersicht Abfrage fehlgeschlagen: {e}"))?;
 
         let mut result = Vec::new();
-        for r in rows {
-            let (d_str, cnt) = r.map_err(|e| format!("Zeilenfehler: {e}"))?;
-            let date = NaiveDate::parse_from_str(&d_str, "%Y-%m-%d").map_err(|e| {
-                format!("Ungültiges Datum in der Datenbank: '{d_str}' ({e})")
-            })?;
+        for (d_str, cnt) in rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))?
+        {
+            let date = NaiveDate::parse_from_str(&d_str, "%Y-%m-%d")
+                .map_err(|e| format!("Ungültiges Datum in der Datenbank: '{d_str}' ({e})"))?;
             result.push(DaySummary {
                 date,
-                count: cnt.max(0) as usize,
+                count: cnt as usize,
             });
         }
         Ok(result)
@@ -382,7 +489,7 @@ impl NoteDb {
         );
         if has_query {
             sql.push_str(
-                " AND (content LIKE ?1 ESCAPE '\\' OR note_date LIKE ?1 ESCAPE '\\' OR author LIKE ?1 ESCAPE '\\')",
+                " AND (lower_de(content) LIKE lower_de(?1) ESCAPE '\\' OR lower_de(note_date) LIKE lower_de(?1) ESCAPE '\\' OR lower_de(author) LIKE lower_de(?1) ESCAPE '\\')",
             );
         }
         if symbol_filter.is_some() {
@@ -392,14 +499,11 @@ impl NoteDb {
                 sql.push_str(" AND symbol = ?1");
             }
         }
-        sql.push_str(&format!(
-            " ORDER BY note_date DESC, note_time DESC LIMIT {}",
-            SEARCH_LIMIT + 1
-        ));
+        sql.push_str(" ORDER BY note_date DESC, note_time DESC LIMIT 201");
 
         let mut stmt = self
             .conn
-            .prepare(&sql)
+            .prepare_cached(&sql)
             .map_err(|e| format!("Suche fehlgeschlagen: {e}"))?;
 
         let rows = match (has_query, symbol_filter) {
@@ -410,10 +514,9 @@ impl NoteDb {
         }
         .map_err(|e| format!("Suchausführung fehlgeschlagen: {e}"))?;
 
-        let mut result = Vec::new();
-        for r in rows {
-            result.push(r.map_err(|e| format!("Zeilenfehler: {e}"))?);
-        }
+        let mut result = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))?;
         let has_more = result.len() as i64 > SEARCH_LIMIT;
         result.truncate(SEARCH_LIMIT as usize);
         Ok((result, has_more))
@@ -422,7 +525,7 @@ impl NoteDb {
     pub fn get_all_notes(&self) -> Result<Vec<Note>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at
                  FROM notes ORDER BY note_date ASC, note_time ASC, id ASC",
             )
@@ -432,11 +535,8 @@ impl NoteDb {
             .query_map([], Self::map_note_row)
             .map_err(|e| format!("Export-Laden fehlgeschlagen: {e}"))?;
 
-        let mut result = Vec::new();
-        for r in rows {
-            result.push(r.map_err(|e| format!("Zeilenfehler: {e}"))?);
-        }
-        Ok(result)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))
     }
 
     pub fn total_note_count(&self) -> Result<usize, String> {
@@ -444,7 +544,7 @@ impl NoteDb {
             .conn
             .query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))
             .map_err(|e| format!("Zählung fehlgeschlagen: {e}"))?;
-        Ok(count.max(0) as usize)
+        Ok(count as usize)
     }
 
     pub fn insert_appointment(
@@ -455,7 +555,7 @@ impl NoteDb {
         title: &str,
         details: &str,
     ) -> Result<i64, String> {
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_str = Self::now_str();
         let date_str = date.format("%Y-%m-%d").to_string();
         let start_str = start_time.format("%H:%M:%S").to_string();
         let end_str = end_time.map(|t| t.format("%H:%M:%S").to_string());
@@ -467,11 +567,10 @@ impl NoteDb {
                 params![date_str, start_str, end_str, title, details, now_str, now_str],
             )
             .map_err(|e| format!("Termin konnte nicht gespeichert werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         Ok(self.conn.last_insert_rowid())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_appointment(
         &mut self,
         id: i64,
@@ -483,7 +582,7 @@ impl NoteDb {
         expected_updated_at: Option<&str>,
     ) -> Result<(), String> {
         // Millisekunden-Prazision, analog zu update_note.
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let now_str = Self::now_str();
         let date_str = date.format("%Y-%m-%d").to_string();
         let start_str = start_time.format("%H:%M:%S").to_string();
         let end_str = end_time.map(|t| t.format("%H:%M:%S").to_string());
@@ -497,12 +596,14 @@ impl NoteDb {
                 params![date_str, start_str, end_str, title, details, now_str, id, expected_updated_at],
             )
             .map_err(|e| format!("Termin konnte nicht aktualisiert werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         if affected == 0 {
             let exists = self
                 .conn
-                .query_row("SELECT 1 FROM appointments WHERE id = ?1", params![id], |_| Ok(()))
+                .query_row(
+                    "SELECT 1 FROM appointments WHERE id = ?1",
+                    params![id],
+                    |_| Ok(()),
+                )
                 .is_ok();
             return Err(Self::update_conflict_error(exists, "Termin"));
         }
@@ -510,16 +611,21 @@ impl NoteDb {
     }
 
     /// Liest das Datum einer Notiz per ID (für still gesicherte Updates beim Beenden).
-    pub fn get_note_date(&self, id: i64) -> Option<NaiveDate> {
-        let date_str: String = self
-            .conn
-            .query_row(
-                "SELECT note_date FROM notes WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .ok()?;
-        NaiveDate::parse_from_str(&date_str, "%Y-%m-%d").ok()
+    /// Liefert `Ok(None)` für fehlende Notizen; alle anderen Fehler werden
+    /// als `Err` weitergereicht statt still verschluckt zu werden.
+    pub fn get_note_date(&self, id: i64) -> Result<Option<NaiveDate>, String> {
+        let date_str: String = match self.conn.query_row(
+            "SELECT note_date FROM notes WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        ) {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(format!("Notiz-Datum konnte nicht gelesen werden: {e}")),
+        };
+        NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|e| format!("Ungültiges Notiz-Datum in der Datenbank: '{date_str}' ({e})"))
     }
 
     // ---------- Wissensdatenbank (Artikel) ----------
@@ -570,23 +676,24 @@ impl NoteDb {
             )
             .is_ok();
         if dup {
-            return Err(format!("Es gibt bereits einen Artikel mit dem Titel „{title}“."));
+            return Err(format!(
+                "Es gibt bereits einen Artikel mit dem Titel „{title}“."
+            ));
         }
         let now_str = Self::now_str();
         self.conn
             .execute(
-                "INSERT INTO articles (title, content, category, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO articles (title, title_lower, content, category, created_at, updated_at)
+                 VALUES (?1, lower_de(?1), ?2, ?3, ?4, ?5)",
                 params![title, content, category.trim(), now_str, now_str],
             )
             .map_err(|e| {
-                if e.to_string().contains("UNIQUE") {
+                if Self::is_unique_violation(&e) {
                     format!("Es gibt bereits einen Artikel mit dem Titel „{title}“.")
                 } else {
                     format!("Artikel konnte nicht erstellt werden: {e}")
                 }
             })?;
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -614,29 +721,38 @@ impl NoteDb {
             )
             .is_ok();
         if dup {
-            return Err(format!("Es gibt bereits einen Artikel mit dem Titel „{title}“."));
+            return Err(format!(
+                "Es gibt bereits einen Artikel mit dem Titel „{title}“."
+            ));
         }
         let now_str = Self::now_str();
         let affected = self
             .conn
             .execute(
-                "UPDATE articles SET title = ?1, content = ?2, category = ?3, updated_at = ?4
+                "UPDATE articles SET title = ?1, title_lower = lower_de(?1), content = ?2, category = ?3, updated_at = ?4
                  WHERE id = ?5 AND (?6 IS NULL OR updated_at = ?6)",
-                params![title, content, category.trim(), now_str, id, expected_updated_at],
+                params![
+                    title,
+                    content,
+                    category.trim(),
+                    now_str,
+                    id,
+                    expected_updated_at
+                ],
             )
             .map_err(|e| {
-                if e.to_string().contains("UNIQUE") {
+                if Self::is_unique_violation(&e) {
                     format!("Es gibt bereits einen Artikel mit dem Titel „{title}“.")
                 } else {
                     format!("Artikel konnte nicht aktualisiert werden: {e}")
                 }
             })?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         if affected == 0 {
             let exists = self
                 .conn
-                .query_row("SELECT 1 FROM articles WHERE id = ?1", params![id], |_| Ok(()))
+                .query_row("SELECT 1 FROM articles WHERE id = ?1", params![id], |_| {
+                    Ok(())
+                })
                 .is_ok();
             return Err(Self::update_conflict_error(exists, "Artikel"));
         }
@@ -648,7 +764,6 @@ impl NoteDb {
             .conn
             .execute("DELETE FROM articles WHERE id = ?1", params![id])
             .map_err(|e| format!("Artikel konnte nicht gelöscht werden: {e}"))?;
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         if affected == 0 {
             return Err("Artikel wurde bereits von einem anderen Client gelöscht.".into());
         }
@@ -687,7 +802,7 @@ impl NoteDb {
     pub fn get_article_summaries(&self) -> Result<Vec<ArticleSummary>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, title, category, updated_at
                  FROM articles ORDER BY lower_de(title)",
             )
@@ -695,11 +810,8 @@ impl NoteDb {
         let rows = stmt
             .query_map([], Self::map_article_summary_row)
             .map_err(|e| format!("Artikel konnten nicht geladen werden: {e}"))?;
-        let mut result = Vec::new();
-        for r in rows {
-            result.push(r.map_err(|e| format!("Artikel-Zeile konnte nicht gelesen werden: {e}"))?);
-        }
-        Ok(result)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Artikel-Zeile konnte nicht gelesen werden: {e}"))
     }
 
     /// Volltextsuche über Titel, Kategorie und Inhalt.
@@ -708,30 +820,23 @@ impl NoteDb {
         if trimmed.is_empty() {
             return self.get_article_summaries();
         }
-        let escaped = trimmed
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
+        let pattern = Self::escape_like_pattern(trimmed);
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, title, category, updated_at
                  FROM articles
-                 WHERE title LIKE ?1 ESCAPE '\\'
-                    OR category LIKE ?1 ESCAPE '\\'
-                    OR content LIKE ?1 ESCAPE '\\'
-                 ORDER BY title COLLATE NOCASE",
+                 WHERE lower_de(title) LIKE lower_de(?1) ESCAPE '\\'
+                    OR lower_de(category) LIKE lower_de(?1) ESCAPE '\\'
+                    OR lower_de(content) LIKE lower_de(?1) ESCAPE '\\'
+                 ORDER BY lower_de(title)",
             )
             .map_err(|e| format!("Artikel-Suche fehlgeschlagen: {e}"))?;
         let rows = stmt
             .query_map(params![pattern], Self::map_article_summary_row)
             .map_err(|e| format!("Artikel-Suche fehlgeschlagen: {e}"))?;
-        let mut result = Vec::new();
-        for r in rows {
-            result.push(r.map_err(|e| format!("Artikel-Zeile konnte nicht gelesen werden: {e}"))?);
-        }
-        Ok(result)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Artikel-Zeile konnte nicht gelesen werden: {e}"))
     }
 
     /// Artikel, die `[[title]]` verlinken (Backlinks); case-insensitiv per lower_de().
@@ -739,7 +844,7 @@ impl NoteDb {
         let pattern = format!("[[{}]]", title.trim());
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, title, category, updated_at
                  FROM articles
                  WHERE instr(lower_de(content), lower_de(?1)) > 0
@@ -749,11 +854,8 @@ impl NoteDb {
         let rows = stmt
             .query_map(params![pattern], Self::map_article_summary_row)
             .map_err(|e| format!("Backlink-Abfrage fehlgeschlagen: {e}"))?;
-        let mut result = Vec::new();
-        for r in rows {
-            result.push(r.map_err(|e| format!("Artikel-Zeile konnte nicht gelesen werden: {e}"))?);
-        }
-        Ok(result)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Artikel-Zeile konnte nicht gelesen werden: {e}"))
     }
 
     pub fn delete_appointment(&mut self, id: i64) -> Result<(), String> {
@@ -761,8 +863,6 @@ impl NoteDb {
             .conn
             .execute("DELETE FROM appointments WHERE id = ?1", params![id])
             .map_err(|e| format!("Termin konnte nicht gelöscht werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         if affected == 0 {
             return Err("Termin wurde bereits von einem anderen Client gelöscht.".into());
         }
@@ -773,7 +873,7 @@ impl NoteDb {
         let date_str = date.format("%Y-%m-%d").to_string();
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, appt_date, start_time, end_time, title, details, created_at, updated_at
                  FROM appointments WHERE appt_date = ?1 ORDER BY start_time ASC, id ASC",
             )
@@ -783,11 +883,8 @@ impl NoteDb {
             .query_map(params![date_str], Self::map_appointment_row)
             .map_err(|e| format!("Termine konnten nicht geladen werden: {e}"))?;
 
-        let mut result = Vec::new();
-        for r in rows {
-            result.push(r.map_err(|e| format!("Zeilenfehler: {e}"))?);
-        }
-        Ok(result)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))
     }
 
     /// Alle Termine im geschlossenen Datumsintervall (für die Monatsansicht).
@@ -800,7 +897,7 @@ impl NoteDb {
         let end_str = end.format("%Y-%m-%d").to_string();
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, appt_date, start_time, end_time, title, details, created_at, updated_at
                  FROM appointments WHERE appt_date BETWEEN ?1 AND ?2
                  ORDER BY appt_date ASC, start_time ASC, id ASC",
@@ -811,11 +908,8 @@ impl NoteDb {
             .query_map(params![start_str, end_str], Self::map_appointment_row)
             .map_err(|e| format!("Termine konnten nicht geladen werden: {e}"))?;
 
-        let mut result = Vec::new();
-        for r in rows {
-            result.push(r.map_err(|e| format!("Zeilenfehler: {e}"))?);
-        }
-        Ok(result)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))
     }
 
     fn map_appointment_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Appointment> {
@@ -828,14 +922,17 @@ impl NoteDb {
         let start_time = NaiveTime::parse_from_str(&s_str, "%H:%M:%S")
             .or_else(|_| NaiveTime::parse_from_str(&s_str, "%H:%M"))
             .map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
             })?;
-        let end_time = e_str
-            .and_then(|t| {
-                NaiveTime::parse_from_str(&t, "%H:%M:%S")
-                    .or_else(|_| NaiveTime::parse_from_str(&t, "%H:%M"))
-                    .ok()
-            });
+        let end_time = e_str.and_then(|t| {
+            NaiveTime::parse_from_str(&t, "%H:%M:%S")
+                .or_else(|_| NaiveTime::parse_from_str(&t, "%H:%M"))
+                .ok()
+        });
 
         Ok(Appointment {
             id: row.get(0)?,
@@ -856,36 +953,66 @@ impl NoteDb {
         kind: AttachmentKind,
         data: &[u8],
     ) -> Result<i64, String> {
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_str = Self::now_str();
 
         self.conn
             .execute(
                 "INSERT INTO attachments (note_id, file_name, kind, data, size_bytes, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![note_id, file_name, kind.as_str(), data, data.len() as i64, now_str],
+                params![
+                    note_id,
+                    file_name,
+                    kind.as_str(),
+                    data,
+                    data.len() as i64,
+                    now_str
+                ],
             )
             .map_err(|e| format!("Anhang konnte nicht gespeichert werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn get_attachments_for_note(&self, note_id: i64) -> Result<Vec<Attachment>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, file_name, kind, size_bytes, created_at
-                 FROM attachments WHERE note_id = ?1 ORDER BY id ASC",
-            )
-            .map_err(|e| format!("Anhänge konnten nicht geladen werden: {e}"))?;
-
-        let rows = stmt
-            .query_map(params![note_id], Self::map_attachment_row)
-            .map_err(|e| format!("Anhänge Abfrage fehlgeschlagen: {e}"))?;
+    /// Lädt die Anhänge mehrerer Notizen mit EINEM Batch-Query pro Chunk
+    /// (`WHERE note_id IN (...)` statt Einzelabfragen). IDs werden dedupliziert
+    /// und ungültige IDs (≤ 0) gefiltert; liefert `(note_id, Anhang)`-Paare,
+    /// sortiert nach note_id und Anhang-ID.
+    pub fn get_attachments_for_notes(
+        &self,
+        note_ids: &[i64],
+    ) -> Result<Vec<(i64, Attachment)>, String> {
+        let mut unique_ids: Vec<i64> = Vec::with_capacity(note_ids.len());
+        for &id in note_ids {
+            if id > 0 && !unique_ids.contains(&id) {
+                unique_ids.push(id);
+            }
+        }
 
         let mut result = Vec::new();
-        for r in rows {
-            result.push(r.map_err(|e| format!("Zeilenfehler: {e}"))?);
+        for chunk in unique_ids.chunks(500) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT note_id, id, file_name, kind, size_bytes, created_at
+                 FROM attachments WHERE note_id IN ({placeholders})
+                 ORDER BY note_id ASC, id ASC"
+            );
+            let mut stmt = self
+                .conn
+                .prepare_cached(&sql)
+                .map_err(|e| format!("Anhänge konnten nicht geladen werden: {e}"))?;
+            let rows = stmt
+                .query_map(params_from_iter(chunk.iter().copied()), |row| {
+                    let note_id: i64 = row.get(0)?;
+                    let attachment = Self::map_attachment_row_at(row, 1)?;
+                    Ok((note_id, attachment))
+                })
+                .map_err(|e| format!("Anhänge Abfrage fehlgeschlagen: {e}"))?;
+            result.extend(
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Zeilenfehler: {e}"))?,
+            );
         }
         Ok(result)
     }
@@ -903,10 +1030,11 @@ impl NoteDb {
     pub fn delete_attachment(&mut self, attachment_id: i64) -> Result<(), String> {
         let affected = self
             .conn
-            .execute("DELETE FROM attachments WHERE id = ?1", params![attachment_id])
+            .execute(
+                "DELETE FROM attachments WHERE id = ?1",
+                params![attachment_id],
+            )
             .map_err(|e| format!("Anhang konnte nicht gelöscht werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         if affected == 0 {
             return Err("Anhang wurde bereits gelöscht und existiert nicht mehr.".into());
         }
@@ -914,13 +1042,23 @@ impl NoteDb {
     }
 
     fn map_attachment_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attachment> {
-        let kind_str: String = row.get(2)?;
+        Self::map_attachment_row_at(row, 0)
+    }
+
+    /// Mappt eine Anhangszeile ab Spalten-Offset `offset` (Standard 0), damit
+    /// auch Batch-Queries mit vorangestellter note_id-Spalte dieselbe
+    /// Mapping-Logik verwenden können.
+    fn map_attachment_row_at(
+        row: &rusqlite::Row<'_>,
+        offset: usize,
+    ) -> rusqlite::Result<Attachment> {
+        let kind_str: String = row.get(offset + 2)?;
         Ok(Attachment {
-            id: row.get(0)?,
-            file_name: row.get(1)?,
+            id: row.get(offset)?,
+            file_name: row.get(offset + 1)?,
             kind: AttachmentKind::from_str(&kind_str),
-            size_bytes: row.get(3)?,
-            created_at: row.get(4)?,
+            size_bytes: row.get(offset + 3)?,
+            created_at: row.get(offset + 4)?,
         })
     }
 
@@ -931,7 +1069,7 @@ impl NoteDb {
         kind: AttachmentKind,
         data: &[u8],
     ) -> Result<i64, String> {
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_str = Self::now_str();
 
         self.conn
             .execute(
@@ -940,15 +1078,13 @@ impl NoteDb {
                 params![article_id, file_name, kind.as_str(), data, data.len() as i64, now_str],
             )
             .map_err(|e| format!("Anhang konnte nicht gespeichert werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         Ok(self.conn.last_insert_rowid())
     }
 
     pub fn get_attachments_for_article(&self, article_id: i64) -> Result<Vec<Attachment>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, file_name, kind, size_bytes, created_at
                  FROM article_attachments WHERE article_id = ?1 ORDER BY id ASC",
             )
@@ -958,11 +1094,8 @@ impl NoteDb {
             .query_map(params![article_id], Self::map_attachment_row)
             .map_err(|e| format!("Anhänge Abfrage fehlgeschlagen: {e}"))?;
 
-        let mut result = Vec::new();
-        for r in rows {
-            result.push(r.map_err(|e| format!("Zeilenfehler: {e}"))?);
-        }
-        Ok(result)
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))
     }
 
     pub fn get_article_attachment_meta(&self, attachment_id: i64) -> Result<Attachment, String> {
@@ -994,8 +1127,6 @@ impl NoteDb {
                 params![attachment_id],
             )
             .map_err(|e| format!("Anhang konnte nicht gelöscht werden: {e}"))?;
-
-        self.last_data_version = Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
         if affected == 0 {
             return Err("Anhang wurde bereits gelöscht und existiert nicht mehr.".into());
         }
@@ -1003,39 +1134,53 @@ impl NoteDb {
     }
 
     /// Entfernt Artikel-Anhänge, die im Artikelinhalt nicht mehr referenziert
-    /// werden (z. B. nach dem Löschen einer Einfügung im Editor).
+    /// werden (z. B. nach dem Löschen einer Einfügung im Editor). `keep_ids`
+    /// wird dedupliziert; gelöscht wird in Chunks von 500 IDs, damit die
+    /// Parameteranzahl unabhängig von der Referenzanzahl begrenzt bleibt.
     pub fn delete_unreferenced_article_attachments(
         &mut self,
         article_id: i64,
         keep_ids: &[i64],
     ) -> Result<usize, String> {
-        let placeholders = keep_ids
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", i + 2))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = if keep_ids.is_empty() {
-            "DELETE FROM article_attachments WHERE article_id = ?1".to_string()
-        } else {
-            format!(
-                "DELETE FROM article_attachments
-                 WHERE article_id = ?1 AND id NOT IN ({placeholders})"
-            )
+        let keep: HashSet<i64> = keep_ids.iter().copied().collect();
+        let existing: Vec<i64> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id FROM article_attachments WHERE article_id = ?1")
+                .map_err(|e| format!("Bereinigung der Anhänge fehlgeschlagen: {e}"))?;
+            let mapped = stmt
+                .query_map(params![article_id], |row| row.get(0))
+                .map_err(|e| format!("Bereinigung der Anhänge fehlgeschlagen: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Bereinigung der Anhänge fehlgeschlagen: {e}"))?;
+            mapped
         };
-        let mut param_refs: Vec<&dyn rusqlite::ToSql> = vec![&article_id];
-        for id in keep_ids {
-            param_refs.push(id);
+        let to_delete: Vec<i64> = existing
+            .into_iter()
+            .filter(|id| !keep.contains(id))
+            .collect();
+
+        let mut deleted = 0usize;
+        for chunk in to_delete.chunks(500) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "DELETE FROM article_attachments
+                 WHERE id IN ({placeholders}) AND article_id = ?{}",
+                chunk.len() + 1
+            );
+            let affected = self
+                .conn
+                .execute(
+                    &sql,
+                    params_from_iter(chunk.iter().copied().chain(std::iter::once(article_id))),
+                )
+                .map_err(|e| format!("Bereinigung der Anhänge fehlgeschlagen: {e}"))?;
+            deleted += affected;
         }
-        let affected = self
-            .conn
-            .execute(&sql, param_refs.as_slice())
-            .map_err(|e| format!("Bereinigung der Anhänge fehlgeschlagen: {e}"))?;
-        if affected > 0 {
-            self.last_data_version =
-                Self::query_data_version(&self.conn).unwrap_or(self.last_data_version);
-        }
-        Ok(affected)
+        Ok(deleted)
     }
 
     fn map_note_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
@@ -1047,7 +1192,11 @@ impl NoteDb {
         let note_time = NaiveTime::parse_from_str(&t_str, "%H:%M:%S")
             .or_else(|_| NaiveTime::parse_from_str(&t_str, "%H:%M"))
             .map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
             })?;
 
         Ok(Note {
@@ -1099,7 +1248,8 @@ mod tests {
         assert_eq!(notes[0].content, "Erste Tagesnotiz");
         assert_eq!(notes[1].symbol, "💡");
 
-        db.update_note(id1, d1, t1, "✅", "Erledigt", "", None).expect("update");
+        db.update_note(id1, d1, t1, "✅", "Erledigt", "", None)
+            .expect("update");
         let updated = db.get_notes_for_date(d1, false).expect("get updated");
         assert_eq!(updated[0].symbol, "✅");
         assert_eq!(updated[0].content, "Erledigt");
@@ -1165,7 +1315,12 @@ mod tests {
             .add_attachment(note_id, "bericht.pdf", AttachmentKind::Document, &[9, 9])
             .expect("add doc");
 
-        let attachments = db.get_attachments_for_note(note_id).expect("list");
+        let attachments = db
+            .get_attachments_for_notes(&[note_id])
+            .expect("list")
+            .into_iter()
+            .map(|(_, a)| a)
+            .collect::<Vec<_>>();
         assert_eq!(attachments.len(), 2);
         assert_eq!(attachments[0].file_name, "bild.png");
         assert_eq!(attachments[0].kind, AttachmentKind::Image);
@@ -1181,7 +1336,10 @@ mod tests {
 
         // Deleting the note cascades to remaining attachments
         db.delete_note(note_id).expect("delete note");
-        assert!(db.get_attachments_for_note(note_id).expect("list").is_empty());
+        assert!(db
+            .get_attachments_for_notes(&[note_id])
+            .expect("list")
+            .is_empty());
 
         // Kind detection from file names
         assert_eq!(
@@ -1324,9 +1482,13 @@ mod tests {
             .insert_note(d1, t, "📝", "Falscher Tag", "tester", "")
             .expect("insert");
 
-        db.update_note(id, d2, t, "📝", "Richtiger Tag", "", None).expect("update");
+        db.update_note(id, d2, t, "📝", "Richtiger Tag", "", None)
+            .expect("update");
 
-        assert!(db.get_notes_for_date(d1, false).expect("old day").is_empty());
+        assert!(db
+            .get_notes_for_date(d1, false)
+            .expect("old day")
+            .is_empty());
         let moved = db.get_notes_for_date(d2, false).expect("new day");
         assert_eq!(moved.len(), 1);
         assert_eq!(moved[0].content, "Richtiger Tag");
@@ -1371,12 +1533,32 @@ mod tests {
         let t2 = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
 
         let entries = vec![
-            (d, t1, "📝".to_string(), "Fortschritt 100% erreicht".to_string()),
-            (d, t2, "💡".to_string(), "Variable foo_bar getestet".to_string()),
-            (d, t2, "🐛".to_string(), "Normaler Text".to_string()),
+            ImportedNote {
+                date: d,
+                time: t1,
+                symbol: "📝".to_string(),
+                author: String::new(),
+                body: "Fortschritt 100% erreicht".to_string(),
+            },
+            ImportedNote {
+                date: d,
+                time: t2,
+                symbol: "💡".to_string(),
+                author: String::new(),
+                body: "Variable foo_bar getestet".to_string(),
+            },
+            ImportedNote {
+                date: d,
+                time: t2,
+                symbol: "🐛".to_string(),
+                author: "eigener Autor".to_string(),
+                body: "Normaler Text".to_string(),
+            },
         ];
 
-        let inserted = db.insert_notes_batch(&entries, "tester").expect("batch insert");
+        let inserted = db
+            .insert_notes_batch(&entries, "tester")
+            .expect("batch insert");
         assert_eq!(inserted, 3);
         assert_eq!(db.total_note_count().unwrap(), 3);
 
@@ -1466,11 +1648,7 @@ mod tests {
 
         // Anlegen, Duplikat-Titel und leerer Titel abweisen
         let id1 = db
-            .insert_article(
-                "Rust",
-                "Systemsprache. Siehe [[C++]].",
-                "Programmierung",
-            )
+            .insert_article("Rust", "Systemsprache. Siehe [[C++]].", "Programmierung")
             .expect("insert article 1");
         assert!(db.insert_article("Rust", "Duplikat", "").is_err());
         assert!(db.insert_article("   ", "Leer", "").is_err());
@@ -1500,7 +1678,11 @@ mod tests {
 
         // Backlinks über [[Wikilinks]] (case-insensitiv)
         let id2 = db
-            .insert_article("Programmiersprachen", "Vergleich mit [[rust]] lohnt sich.", "")
+            .insert_article(
+                "Programmiersprachen",
+                "Vergleich mit [[rust]] lohnt sich.",
+                "",
+            )
             .expect("insert article 4");
         let backlinks = db.get_backlinks("Rust").expect("backlinks");
         assert_eq!(backlinks.len(), 1);
@@ -1508,8 +1690,14 @@ mod tests {
 
         // Update mit optimistischer Sperre
         let loaded = db.get_article(id1).expect("load");
-        db.update_article(id1, "Rust", "Aktualisiert", "Prog", Some(&loaded.updated_at))
-            .expect("update");
+        db.update_article(
+            id1,
+            "Rust",
+            "Aktualisiert",
+            "Prog",
+            Some(&loaded.updated_at),
+        )
+        .expect("update");
         let err = db
             .update_article(id1, "Rust", "Konflikt", "", Some(&loaded.updated_at))
             .expect_err("stale update must fail");
@@ -1525,7 +1713,10 @@ mod tests {
         // Löschen
         db.delete_article(id2).expect("delete");
         assert!(db.delete_article(id2).is_err());
-        assert!(db.get_article_by_title("Programmiersprachen").unwrap().is_none());
+        assert!(db
+            .get_article_by_title("Programmiersprachen")
+            .unwrap()
+            .is_none());
 
         let _ = fs::remove_file(&path);
     }
@@ -1535,7 +1726,8 @@ mod tests {
         let path = temp_db_path("umlauts");
         let mut db = NoteDb::open(&path).expect("open db");
 
-        db.insert_article("Ärger", "Zorn.", "").expect("insert Ärger");
+        db.insert_article("Ärger", "Zorn.", "")
+            .expect("insert Ärger");
 
         // Titel-Lookup mit Umlauten unabhängig von Groß-/Kleinschreibung
         assert!(db.get_article_by_title("ärger").unwrap().is_some());
@@ -1560,8 +1752,10 @@ mod tests {
 
         // Sortierung case-insensitiv per lower_de(): „Rust" sortiert unter „R",
         // nicht hinter „Z". (Volle deutsche Collation ä-a wäre nur per ICU.)
-        db.insert_article("Rust", "Systemsprache.", "").expect("insert Rust");
-        db.insert_article("alpha", "Erster.", "").expect("insert alpha");
+        db.insert_article("Rust", "Systemsprache.", "")
+            .expect("insert Rust");
+        db.insert_article("alpha", "Erster.", "")
+            .expect("insert alpha");
         let summaries = db.get_article_summaries().expect("summaries");
         assert_eq!(summaries[0].title, "alpha");
 
@@ -1571,7 +1765,7 @@ mod tests {
     #[test]
     fn test_invalid_dates_return_errors() {
         let path = temp_db_path("invalid_dates");
-        let mut db = NoteDb::open(&path).expect("open db");
+        let db = NoteDb::open(&path).expect("open db");
 
         // Zeile mit ungültigem Datum direkt per SQL einschleusen
         db.conn
@@ -1585,6 +1779,162 @@ mod tests {
         // Keine stille Ersetzung durch „heute"/„00:00:00" mehr, sondern Fehler
         assert!(db.get_all_notes().is_err());
         assert!(db.get_all_date_counts().is_err());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_get_attachments_for_notes_batch() {
+        let path = temp_db_path("attachments_batch");
+        let mut db = NoteDb::open(&path).expect("open db");
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let t = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+        let note_a = db
+            .insert_note(d, t, "📝", "Notiz A", "tester", "")
+            .expect("insert A");
+        let note_b = db
+            .insert_note(d, t, "💡", "Notiz B", "tester", "")
+            .expect("insert B");
+
+        db.add_attachment(note_a, "a1.png", AttachmentKind::Image, &[1])
+            .expect("att A1");
+        db.add_attachment(note_a, "a2.pdf", AttachmentKind::Document, &[2, 2])
+            .expect("att A2");
+        db.add_attachment(note_b, "b1.txt", AttachmentKind::Document, &[3])
+            .expect("att B1");
+
+        // Doppelte IDs werden dedupliziert, ungültige/leere gefiltert.
+        let pairs = db
+            .get_attachments_for_notes(&[note_a, note_b, note_a, 0, -1])
+            .expect("batch");
+        assert_eq!(
+            pairs.len(),
+            3,
+            "duplicates and invalid ids must be filtered"
+        );
+        assert_eq!(pairs[0].0, note_a);
+        assert_eq!(pairs[0].1.file_name, "a1.png");
+        assert_eq!(pairs[0].1.kind, AttachmentKind::Image);
+        assert_eq!(pairs[1].0, note_a);
+        assert_eq!(pairs[1].1.file_name, "a2.pdf");
+        assert_eq!(pairs[1].1.size_bytes, 2);
+        assert_eq!(pairs[2].0, note_b);
+        assert_eq!(pairs[2].1.file_name, "b1.txt");
+
+        // Unbekannte IDs liefern schlicht keine Paare.
+        assert!(db
+            .get_attachments_for_notes(&[999_999])
+            .expect("batch unknown")
+            .is_empty());
+        assert!(db.get_attachments_for_notes(&[]).expect("empty").is_empty());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_title_lower_unique_index_enforced() {
+        let path = temp_db_path("title_unique");
+        let mut db = NoteDb::open(&path).expect("open db");
+
+        db.insert_article("Rust", "Erster.", "").expect("insert");
+        // App-Level-Check (case-insensitive) greift weiterhin:
+        assert!(db.insert_article("rust", "Duplikat", "").is_err());
+
+        // DB-seitige Garantie: direkter INSERT unter Umgehung des App-Checks
+        // scheitert am UNIQUE-Index auf title_lower.
+        let direct = db.conn.execute(
+            "INSERT INTO articles (title, title_lower, content, category, created_at, updated_at)
+             VALUES ('RUST', lower_de('RUST'), 'Direkt', '', 'x', 'x')",
+            [],
+        );
+        assert!(
+            direct.is_err(),
+            "UNIQUE index on title_lower must reject this"
+        );
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_title_lower_migration_resolves_duplicates() {
+        use rusqlite::Connection;
+
+        let path = temp_db_path("title_migration");
+        {
+            let conn = Connection::open(&path).expect("create old db");
+            conn.execute_batch(
+                "CREATE TABLE articles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL UNIQUE,
+                    content TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO articles (title, content, category, created_at, updated_at)
+                VALUES ('Rust', 'a', '', 'x', 'x'),
+                       ('RUST', 'b', '', 'x', 'x');",
+            )
+            .expect("seed old schema");
+        }
+
+        let mut db = NoteDb::open(&path).expect("open migrated db");
+        // Case-Duplikat wurde vor dem Index mit Suffix „ (2)" aufgelöst.
+        let renamed = db.get_article_by_title("RUST (2)").expect("lookup");
+        assert!(renamed.is_some(), "duplicate must be renamed with suffix");
+        assert_eq!(renamed.as_ref().unwrap().title, "RUST (2)");
+        assert!(db.get_article_by_title("Rust").unwrap().is_some());
+
+        // UNIQUE-Index erzwingt Eindeutigkeit auch über Umlaut-/Schreibvarianten.
+        assert!(db.insert_article("rUsT", "Duplikat", "").is_err());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_now_str_format_is_uniform() {
+        let path = temp_db_path("now_str_format");
+        let mut db = NoteDb::open(&path).expect("open db");
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let t = NaiveTime::from_hms_opt(8, 15, 0).unwrap();
+
+        let note_id = db
+            .insert_note(d, t, "📝", "Format-Test", "tester", "")
+            .expect("insert note");
+        db.insert_appointment(d, t, None, "Termin", "")
+            .expect("insert appointment");
+        db.add_attachment(note_id, "a.txt", AttachmentKind::Document, &[1])
+            .expect("add attachment");
+        db.insert_article("Formatartikel", "Inhalt", "")
+            .expect("insert article");
+
+        let mut stamps: Vec<String> = Vec::new();
+        let notes = db.get_notes_for_date(d, false).expect("notes");
+        stamps.push(notes[0].created_at.clone());
+        stamps.push(notes[0].updated_at.clone());
+
+        let appts = db.get_appointments_for_date(d).expect("appointments");
+        stamps.push(appts[0].created_at.clone());
+        stamps.push(appts[0].updated_at.clone());
+
+        let attachments = db
+            .get_attachments_for_notes(&[note_id])
+            .expect("attachments")
+            .into_iter()
+            .map(|(_, a)| a)
+            .collect::<Vec<_>>();
+        stamps.push(attachments[0].created_at.clone());
+
+        let article = db.get_article_by_title("Formatartikel").unwrap().unwrap();
+        stamps.push(article.created_at.clone());
+        stamps.push(article.updated_at.clone());
+
+        for stamp in &stamps {
+            chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S%.3f")
+                .unwrap_or_else(|e| panic!("Zeitstempel nicht im %.3f-Format: '{stamp}' ({e})"));
+        }
 
         let _ = fs::remove_file(&path);
     }

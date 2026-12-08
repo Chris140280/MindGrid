@@ -72,9 +72,8 @@ fn note_card_header_button_stays_clickable() {
                     cc.set(true);
                 }
                 let note_response = egui::Frame::new().show(ui, |ui| {
-                    let resp = ui.add(
-                        egui::Button::new("Bearbeiten").min_size(egui::vec2(120.0, 40.0)),
-                    );
+                    let resp =
+                        ui.add(egui::Button::new("Bearbeiten").min_size(egui::vec2(120.0, 40.0)));
                     br.set(resp.rect);
                     if resp.clicked() {
                         bc.set(true);
@@ -128,9 +127,8 @@ fn old_pattern_loses_button_click() {
         let _ = ctx.run(frame_input(t as f64 * 0.05, events), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let card = egui::Frame::new().show(ui, |ui| {
-                    let resp = ui.add(
-                        egui::Button::new("Bearbeiten").min_size(egui::vec2(120.0, 40.0)),
-                    );
+                    let resp =
+                        ui.add(egui::Button::new("Bearbeiten").min_size(egui::vec2(120.0, 40.0)));
                     br.set(resp.rect);
                     if resp.clicked() {
                         bc.set(true);
@@ -184,7 +182,11 @@ fn editor_window_shrinks_and_stays_shrunk() {
             )));
         }
         if t == 20 {
-            click_at(&mut events, egui::Pos2::new(100.0, last_rect.center().y), false);
+            click_at(
+                &mut events,
+                egui::Pos2::new(100.0, last_rect.center().y),
+                false,
+            );
         }
 
         let _ = ctx.run(frame_input(t as f64 * 0.05, events), |ctx| {
@@ -208,19 +210,20 @@ fn editor_window_shrinks_and_stays_shrunk() {
                 .default_size(egui::vec2(880.0, 620.0))
                 .show(ctx, |ui| {
                     // Fix-Muster: feste Leisten als Panels im Fenster.
-                    egui::TopBottomPanel::top("note_editor_window_top")
-                        .show_inside(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.button("Maximieren");
-                            });
+                    egui::TopBottomPanel::top("note_editor_window_top").show_inside(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let _ = ui.button("Maximieren");
                         });
-                    egui::TopBottomPanel::bottom("note_editor_window_bottom")
-                        .show_inside(ui, |ui| {
+                    });
+                    egui::TopBottomPanel::bottom("note_editor_window_bottom").show_inside(
+                        ui,
+                        |ui| {
                             ui.horizontal(|ui| {
-                                ui.button("Speichern");
-                                ui.button("Fertig");
+                                let _ = ui.button("Speichern");
+                                let _ = ui.button("Fertig");
                             });
-                        });
+                        },
+                    );
                     egui::CentralPanel::default().show_inside(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .auto_shrink(false)
@@ -262,9 +265,9 @@ fn editor_window_shrinks_and_stays_shrunk() {
                 });
         });
 
-        if let Some(rect) = ctx.memory(|mem| mem.area_rect(egui::Id::new(
-            "Notiz bearbeiten – 03.12.2026",
-        ))) {
+        if let Some(rect) =
+            ctx.memory(|mem| mem.area_rect(egui::Id::new("Notiz bearbeiten – 03.12.2026")))
+        {
             if initial_height.is_nan() && t >= 1 {
                 initial_height = rect.height();
             }

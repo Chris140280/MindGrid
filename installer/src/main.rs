@@ -86,9 +86,7 @@ impl SetupApp {
 
         let exe_path = target_dir.join("mindgrid.exe");
         if let Err(e) = fs::write(&exe_path, APP_EXE) {
-            self.error_msg = Some(format!(
-                "mindgrid.exe konnte nicht geschrieben werden: {e}"
-            ));
+            self.error_msg = Some(format!("mindgrid.exe konnte nicht geschrieben werden: {e}"));
             return;
         }
         self.status_log
@@ -101,8 +99,9 @@ impl SetupApp {
         if let Ok(current_exe) = std::env::current_exe() {
             if current_exe != uninstall_exe {
                 if let Err(e) = fs::copy(&current_exe, &uninstall_exe) {
-                    self.status_log
-                        .push(format!("⚠ Deinstallationsprogramm konnte nicht kopiert werden: {e}"));
+                    self.status_log.push(format!(
+                        "⚠ Deinstallationsprogramm konnte nicht kopiert werden: {e}"
+                    ));
                 }
             }
         }
@@ -469,7 +468,13 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path) -> Resul
     );
 
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &ps_script,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("PowerShell-Aufruf fehlgeschlagen: {e}"))?;

@@ -78,7 +78,8 @@ impl<'a> IconCtx<'a> {
 
     fn poly(&self, pts: &[(f32, f32)], fill: Color32, stroke: Stroke) {
         let mapped = pts.iter().map(|&(x, y)| self.p(x, y)).collect();
-        self.painter.add(Shape::convex_polygon(mapped, fill, stroke));
+        self.painter
+            .add(Shape::convex_polygon(mapped, fill, stroke));
     }
 
     fn polyline(&self, pts: &[(f32, f32)], width: f32, color: Color32) {
@@ -156,9 +157,20 @@ pub fn paint_ui_icon(painter: &Painter, rect: Rect, icon: UiIcon, tint_override:
         UiIcon::Settings => paint_gear(&c),
         UiIcon::SidebarOverview => paint_overview_folder(&c),
         UiIcon::Search => paint_search(&c),
-        UiIcon::Clear => paint_clear(&c, tint_override.unwrap_or(Color32::from_rgb(148, 163, 184))),
-        UiIcon::PrevDay => paint_chevron(&c, true, tint_override.unwrap_or(Color32::from_rgb(96, 165, 250))),
-        UiIcon::NextDay => paint_chevron(&c, false, tint_override.unwrap_or(Color32::from_rgb(96, 165, 250))),
+        UiIcon::Clear => paint_clear(
+            &c,
+            tint_override.unwrap_or(Color32::from_rgb(148, 163, 184)),
+        ),
+        UiIcon::PrevDay => paint_chevron(
+            &c,
+            true,
+            tint_override.unwrap_or(Color32::from_rgb(96, 165, 250)),
+        ),
+        UiIcon::NextDay => paint_chevron(
+            &c,
+            false,
+            tint_override.unwrap_or(Color32::from_rgb(96, 165, 250)),
+        ),
         UiIcon::SortDesc => paint_sort(&c, true),
         UiIcon::SortAsc => paint_sort(&c, false),
         UiIcon::Clock => paint_clock(&c),
@@ -197,9 +209,30 @@ fn paint_note(c: &IconCtx<'_>) {
         Color32::from_rgb(59, 130, 246),
     );
     // Text lines
-    c.line(0.26, 0.40, 0.62, 0.40, 0.055, Color32::from_rgb(148, 163, 184));
-    c.line(0.26, 0.54, 0.56, 0.54, 0.055, Color32::from_rgb(148, 163, 184));
-    c.line(0.26, 0.68, 0.46, 0.68, 0.055, Color32::from_rgb(148, 163, 184));
+    c.line(
+        0.26,
+        0.40,
+        0.62,
+        0.40,
+        0.055,
+        Color32::from_rgb(148, 163, 184),
+    );
+    c.line(
+        0.26,
+        0.54,
+        0.56,
+        0.54,
+        0.055,
+        Color32::from_rgb(148, 163, 184),
+    );
+    c.line(
+        0.26,
+        0.68,
+        0.46,
+        0.68,
+        0.055,
+        Color32::from_rgb(148, 163, 184),
+    );
 
     // Overlapping amber pencil (bottom-right)
     c.poly(
@@ -249,14 +282,17 @@ fn paint_idea(c: &IconCtx<'_>) {
         Stroke::new(c.s(0.04), Color32::from_rgb(234, 179, 8)),
     );
     // Inner highlight
-    c.painter.circle_filled(
-        c.p(0.43, 0.36),
-        c.s(0.07),
-        Color32::from_rgb(254, 249, 195),
-    );
+    c.painter
+        .circle_filled(c.p(0.43, 0.36), c.s(0.07), Color32::from_rgb(254, 249, 195));
     // Filament
     c.polyline(
-        &[(0.43, 0.56), (0.46, 0.45), (0.50, 0.50), (0.54, 0.45), (0.57, 0.56)],
+        &[
+            (0.43, 0.56),
+            (0.46, 0.45),
+            (0.50, 0.50),
+            (0.54, 0.45),
+            (0.57, 0.56),
+        ],
         0.04,
         Color32::from_rgb(217, 119, 6),
     );
@@ -301,33 +337,24 @@ fn paint_warning(c: &IconCtx<'_>) {
 
 fn paint_urgent(c: &IconCtx<'_>) {
     // Outer coral-red/orange flame composed of convex shapes
-    c.painter.circle_filled(
-        c.p(0.50, 0.64),
-        c.s(0.27),
-        Color32::from_rgb(239, 68, 68),
-    );
+    c.painter
+        .circle_filled(c.p(0.50, 0.64), c.s(0.27), Color32::from_rgb(239, 68, 68));
     c.poly(
         &[(0.24, 0.62), (0.52, 0.10), (0.76, 0.62)],
         Color32::from_rgb(239, 68, 68),
         Stroke::NONE,
     );
     // Mid orange tongue
-    c.painter.circle_filled(
-        c.p(0.51, 0.66),
-        c.s(0.20),
-        Color32::from_rgb(249, 115, 22),
-    );
+    c.painter
+        .circle_filled(c.p(0.51, 0.66), c.s(0.20), Color32::from_rgb(249, 115, 22));
     c.poly(
         &[(0.33, 0.66), (0.53, 0.25), (0.70, 0.66)],
         Color32::from_rgb(249, 115, 22),
         Stroke::NONE,
     );
     // Inner golden core
-    c.painter.circle_filled(
-        c.p(0.50, 0.71),
-        c.s(0.12),
-        Color32::from_rgb(250, 204, 21),
-    );
+    c.painter
+        .circle_filled(c.p(0.50, 0.71), c.s(0.12), Color32::from_rgb(250, 204, 21));
     c.poly(
         &[(0.39, 0.72), (0.50, 0.45), (0.61, 0.72)],
         Color32::from_rgb(250, 204, 21),
@@ -337,7 +364,14 @@ fn paint_urgent(c: &IconCtx<'_>) {
 
 fn paint_pinned(c: &IconCtx<'_>) {
     // Metallic needle
-    c.line(0.42, 0.58, 0.18, 0.84, 0.065, Color32::from_rgb(148, 163, 184));
+    c.line(
+        0.42,
+        0.58,
+        0.18,
+        0.84,
+        0.065,
+        Color32::from_rgb(148, 163, 184),
+    );
     // Pin collar
     c.poly(
         &[(0.34, 0.46), (0.54, 0.66), (0.70, 0.50), (0.50, 0.30)],
@@ -362,11 +396,8 @@ fn paint_calendar(c: &IconCtx<'_>, header_color: Color32) {
         StrokeKind::Inside,
     );
     // Colored top header
-    c.painter.rect_filled(
-        c.r(0.12, 0.18, 0.88, 0.39),
-        c.cr(0.10),
-        header_color,
-    );
+    c.painter
+        .rect_filled(c.r(0.12, 0.18, 0.88, 0.39), c.cr(0.10), header_color);
     c.painter.rect_filled(
         c.r(0.12, 0.30, 0.88, 0.40),
         CornerRadius::ZERO,
@@ -377,11 +408,16 @@ fn paint_calendar(c: &IconCtx<'_>, header_color: Color32) {
     c.line(0.67, 0.11, 0.67, 0.24, 0.07, Color32::from_rgb(71, 85, 105));
     // Calendar grid cells
     let cell_col = Color32::from_rgb(148, 163, 184);
-    c.painter.rect_filled(c.r(0.24, 0.50, 0.37, 0.61), c.cr(0.03), cell_col);
-    c.painter.rect_filled(c.r(0.44, 0.50, 0.57, 0.61), c.cr(0.03), cell_col);
-    c.painter.rect_filled(c.r(0.64, 0.50, 0.77, 0.61), c.cr(0.03), header_color);
-    c.painter.rect_filled(c.r(0.24, 0.68, 0.37, 0.79), c.cr(0.03), cell_col);
-    c.painter.rect_filled(c.r(0.44, 0.68, 0.57, 0.79), c.cr(0.03), cell_col);
+    c.painter
+        .rect_filled(c.r(0.24, 0.50, 0.37, 0.61), c.cr(0.03), cell_col);
+    c.painter
+        .rect_filled(c.r(0.44, 0.50, 0.57, 0.61), c.cr(0.03), cell_col);
+    c.painter
+        .rect_filled(c.r(0.64, 0.50, 0.77, 0.61), c.cr(0.03), header_color);
+    c.painter
+        .rect_filled(c.r(0.24, 0.68, 0.37, 0.79), c.cr(0.03), cell_col);
+    c.painter
+        .rect_filled(c.r(0.44, 0.68, 0.57, 0.79), c.cr(0.03), cell_col);
 }
 
 fn paint_meeting(c: &IconCtx<'_>) {
@@ -400,9 +436,12 @@ fn paint_meeting(c: &IconCtx<'_>) {
         StrokeKind::Inside,
     );
     // Three crisp typing dots
-    c.painter.circle_filled(c.p(0.32, 0.45), c.s(0.06), Color32::WHITE);
-    c.painter.circle_filled(c.p(0.50, 0.45), c.s(0.06), Color32::WHITE);
-    c.painter.circle_filled(c.p(0.68, 0.45), c.s(0.06), Color32::WHITE);
+    c.painter
+        .circle_filled(c.p(0.32, 0.45), c.s(0.06), Color32::WHITE);
+    c.painter
+        .circle_filled(c.p(0.50, 0.45), c.s(0.06), Color32::WHITE);
+    c.painter
+        .circle_filled(c.p(0.68, 0.45), c.s(0.06), Color32::WHITE);
 }
 
 fn paint_bug(c: &IconCtx<'_>) {
@@ -442,7 +481,14 @@ fn paint_bug(c: &IconCtx<'_>) {
 
 fn paint_search(c: &IconCtx<'_>) {
     // Handle
-    c.line(0.58, 0.58, 0.84, 0.84, 0.11, Color32::from_rgb(100, 116, 139));
+    c.line(
+        0.58,
+        0.58,
+        0.84,
+        0.84,
+        0.11,
+        Color32::from_rgb(100, 116, 139),
+    );
     // Glass lens
     c.painter.circle(
         c.p(0.41, 0.41),
@@ -479,8 +525,11 @@ fn paint_star(c: &IconCtx<'_>) {
         c.line(prev.0, prev.1, tip.0, tip.1, 0.035, edge);
         c.line(tip.0, tip.1, next.0, next.1, 0.035, edge);
     }
-    c.painter
-        .circle_filled(c.p(0.46, 0.46), c.s(0.065), Color32::from_rgb(254, 240, 138));
+    c.painter.circle_filled(
+        c.p(0.46, 0.46),
+        c.s(0.065),
+        Color32::from_rgb(254, 240, 138),
+    );
 }
 
 fn paint_target(c: &IconCtx<'_>) {
@@ -491,7 +540,14 @@ fn paint_target(c: &IconCtx<'_>) {
     c.painter
         .circle_filled(c.p(0.48, 0.52), c.s(0.14), Color32::from_rgb(239, 68, 68));
     // Dart shaft & feathers
-    c.line(0.48, 0.52, 0.85, 0.15, 0.06, Color32::from_rgb(14, 165, 233));
+    c.line(
+        0.48,
+        0.52,
+        0.85,
+        0.15,
+        0.06,
+        Color32::from_rgb(14, 165, 233),
+    );
     c.poly(
         &[(0.74, 0.14), (0.88, 0.12), (0.86, 0.26), (0.76, 0.24)],
         Color32::from_rgb(250, 204, 21),
@@ -541,12 +597,21 @@ fn paint_tray_arrow(c: &IconCtx<'_>, is_import: bool) {
 
 fn paint_books(c: &IconCtx<'_>) {
     // Three colorful notebooks side by side
-    c.painter
-        .rect_filled(c.r(0.12, 0.16, 0.34, 0.86), c.cr(0.06), Color32::from_rgb(99, 102, 241));
-    c.painter
-        .rect_filled(c.r(0.38, 0.12, 0.60, 0.86), c.cr(0.06), Color32::from_rgb(16, 185, 129));
-    c.painter
-        .rect_filled(c.r(0.64, 0.20, 0.86, 0.86), c.cr(0.06), Color32::from_rgb(245, 158, 11));
+    c.painter.rect_filled(
+        c.r(0.12, 0.16, 0.34, 0.86),
+        c.cr(0.06),
+        Color32::from_rgb(99, 102, 241),
+    );
+    c.painter.rect_filled(
+        c.r(0.38, 0.12, 0.60, 0.86),
+        c.cr(0.06),
+        Color32::from_rgb(16, 185, 129),
+    );
+    c.painter.rect_filled(
+        c.r(0.64, 0.20, 0.86, 0.86),
+        c.cr(0.06),
+        Color32::from_rgb(245, 158, 11),
+    );
     // Crisp spine stripes
     c.line(0.18, 0.28, 0.28, 0.28, 0.045, Color32::WHITE);
     c.line(0.44, 0.24, 0.54, 0.24, 0.045, Color32::WHITE);
@@ -582,12 +647,22 @@ fn paint_refresh(c: &IconCtx<'_>) {
     let w = c.s(0.09);
 
     let top_arc = c.arc_points(0.50, 0.50, 0.30, -155.0, -25.0, 14);
-    c.painter.add(Shape::line(top_arc, PathStroke::new(w, blue)));
-    c.poly(&[(0.74, 0.18), (0.86, 0.38), (0.64, 0.38)], blue, Stroke::NONE);
+    c.painter
+        .add(Shape::line(top_arc, PathStroke::new(w, blue)));
+    c.poly(
+        &[(0.74, 0.18), (0.86, 0.38), (0.64, 0.38)],
+        blue,
+        Stroke::NONE,
+    );
 
     let bot_arc = c.arc_points(0.50, 0.50, 0.30, 25.0, 155.0, 14);
-    c.painter.add(Shape::line(bot_arc, PathStroke::new(w, teal)));
-    c.poly(&[(0.26, 0.82), (0.14, 0.62), (0.36, 0.62)], teal, Stroke::NONE);
+    c.painter
+        .add(Shape::line(bot_arc, PathStroke::new(w, teal)));
+    c.poly(
+        &[(0.26, 0.82), (0.14, 0.62), (0.36, 0.62)],
+        teal,
+        Stroke::NONE,
+    );
 }
 
 fn paint_gear(c: &IconCtx<'_>) {
@@ -612,10 +687,16 @@ fn paint_gear(c: &IconCtx<'_>) {
 
 fn paint_overview_folder(c: &IconCtx<'_>) {
     // Colored index cards peeking out
-    c.painter
-        .rect_filled(c.r(0.20, 0.14, 0.78, 0.45), c.cr(0.06), Color32::from_rgb(99, 102, 241));
-    c.painter
-        .rect_filled(c.r(0.16, 0.24, 0.84, 0.52), c.cr(0.06), Color32::from_rgb(56, 189, 248));
+    c.painter.rect_filled(
+        c.r(0.20, 0.14, 0.78, 0.45),
+        c.cr(0.06),
+        Color32::from_rgb(99, 102, 241),
+    );
+    c.painter.rect_filled(
+        c.r(0.16, 0.24, 0.84, 0.52),
+        c.cr(0.06),
+        Color32::from_rgb(56, 189, 248),
+    );
     // Front folder body
     c.painter.rect(
         c.r(0.12, 0.36, 0.88, 0.86),
@@ -648,10 +729,18 @@ fn paint_sort(c: &IconCtx<'_>, desc: bool) {
 
     if desc {
         c.line(0.72, 0.20, 0.72, 0.74, 0.09, arrow_col);
-        c.poly(&[(0.56, 0.62), (0.88, 0.62), (0.72, 0.84)], arrow_col, Stroke::NONE);
+        c.poly(
+            &[(0.56, 0.62), (0.88, 0.62), (0.72, 0.84)],
+            arrow_col,
+            Stroke::NONE,
+        );
     } else {
         c.line(0.72, 0.26, 0.72, 0.80, 0.09, arrow_col);
-        c.poly(&[(0.56, 0.38), (0.88, 0.38), (0.72, 0.16)], arrow_col, Stroke::NONE);
+        c.poly(
+            &[(0.56, 0.38), (0.88, 0.38), (0.72, 0.16)],
+            arrow_col,
+            Stroke::NONE,
+        );
     }
 }
 
@@ -690,13 +779,24 @@ fn paint_floppy(c: &IconCtx<'_>) {
         Color32::from_rgb(59, 130, 246),
     );
     // Crisp white label area
-    c.painter.rect_filled(
-        c.r(0.24, 0.54, 0.76, 0.82),
-        c.cr(0.05),
-        Color32::WHITE,
+    c.painter
+        .rect_filled(c.r(0.24, 0.54, 0.76, 0.82), c.cr(0.05), Color32::WHITE);
+    c.line(
+        0.32,
+        0.64,
+        0.68,
+        0.64,
+        0.045,
+        Color32::from_rgb(148, 163, 184),
     );
-    c.line(0.32, 0.64, 0.68, 0.64, 0.045, Color32::from_rgb(148, 163, 184));
-    c.line(0.32, 0.74, 0.58, 0.74, 0.045, Color32::from_rgb(148, 163, 184));
+    c.line(
+        0.32,
+        0.74,
+        0.58,
+        0.74,
+        0.045,
+        Color32::from_rgb(148, 163, 184),
+    );
 }
 
 fn paint_pencil(c: &IconCtx<'_>) {
@@ -756,11 +856,30 @@ fn paint_paste(c: &IconCtx<'_>) {
         StrokeKind::Inside,
     );
     // Paper inside
-    c.painter.rect_filled(c.r(0.28, 0.28, 0.72, 0.80), c.cr(0.04), Color32::WHITE);
-    c.line(0.34, 0.44, 0.62, 0.44, 0.05, Color32::from_rgb(148, 163, 184));
-    c.line(0.34, 0.58, 0.58, 0.58, 0.05, Color32::from_rgb(148, 163, 184));
+    c.painter
+        .rect_filled(c.r(0.28, 0.28, 0.72, 0.80), c.cr(0.04), Color32::WHITE);
+    c.line(
+        0.34,
+        0.44,
+        0.62,
+        0.44,
+        0.05,
+        Color32::from_rgb(148, 163, 184),
+    );
+    c.line(
+        0.34,
+        0.58,
+        0.58,
+        0.58,
+        0.05,
+        Color32::from_rgb(148, 163, 184),
+    );
     // Clip on top
-    c.painter.rect_filled(c.r(0.40, 0.10, 0.60, 0.22), c.cr(0.05), Color32::from_rgb(71, 85, 105));
+    c.painter.rect_filled(
+        c.r(0.40, 0.10, 0.60, 0.22),
+        c.cr(0.05),
+        Color32::from_rgb(71, 85, 105),
+    );
     // Down arrow (paste into)
     c.line(0.50, 0.62, 0.50, 0.84, 0.07, Color32::from_rgb(34, 197, 94));
     c.poly(
@@ -773,7 +892,16 @@ fn paint_paste(c: &IconCtx<'_>) {
 fn paint_paperclip(c: &IconCtx<'_>) {
     let col = Color32::from_rgb(100, 116, 139);
     c.polyline(
-        &[(0.30, 0.50), (0.30, 0.26), (0.62, 0.20), (0.70, 0.50), (0.70, 0.74), (0.44, 0.80), (0.36, 0.56), (0.36, 0.34)],
+        &[
+            (0.30, 0.50),
+            (0.30, 0.26),
+            (0.62, 0.20),
+            (0.70, 0.50),
+            (0.70, 0.74),
+            (0.44, 0.80),
+            (0.36, 0.56),
+            (0.36, 0.34),
+        ],
         0.075,
         col,
     );
@@ -793,9 +921,30 @@ fn paint_document(c: &IconCtx<'_>) {
         Color32::from_rgb(148, 163, 184),
         Stroke::NONE,
     );
-    c.line(0.32, 0.46, 0.68, 0.46, 0.05, Color32::from_rgb(148, 163, 184));
-    c.line(0.32, 0.58, 0.68, 0.58, 0.05, Color32::from_rgb(148, 163, 184));
-    c.line(0.32, 0.70, 0.52, 0.70, 0.05, Color32::from_rgb(148, 163, 184));
+    c.line(
+        0.32,
+        0.46,
+        0.68,
+        0.46,
+        0.05,
+        Color32::from_rgb(148, 163, 184),
+    );
+    c.line(
+        0.32,
+        0.58,
+        0.68,
+        0.58,
+        0.05,
+        Color32::from_rgb(148, 163, 184),
+    );
+    c.line(
+        0.32,
+        0.70,
+        0.52,
+        0.70,
+        0.05,
+        Color32::from_rgb(148, 163, 184),
+    );
 }
 
 fn paint_picture(c: &IconCtx<'_>) {
@@ -808,11 +957,22 @@ fn paint_picture(c: &IconCtx<'_>) {
         StrokeKind::Inside,
     );
     // Sky area + sun
-    c.painter.rect_filled(c.r(0.18, 0.24, 0.82, 0.76), c.cr(0.04), Color32::from_rgb(186, 230, 253));
-    c.painter.circle_filled(c.p(0.34, 0.38), c.s(0.07), Color32::from_rgb(251, 191, 36));
+    c.painter.rect_filled(
+        c.r(0.18, 0.24, 0.82, 0.76),
+        c.cr(0.04),
+        Color32::from_rgb(186, 230, 253),
+    );
+    c.painter
+        .circle_filled(c.p(0.34, 0.38), c.s(0.07), Color32::from_rgb(251, 191, 36));
     // Mountains
     c.poly(
-        &[(0.18, 0.76), (0.40, 0.46), (0.56, 0.70), (0.66, 0.58), (0.82, 0.76)],
+        &[
+            (0.18, 0.76),
+            (0.40, 0.46),
+            (0.56, 0.70),
+            (0.66, 0.58),
+            (0.82, 0.76),
+        ],
         Color32::from_rgb(34, 197, 94),
         Stroke::NONE,
     );
@@ -822,7 +982,13 @@ fn paint_open_external(c: &IconCtx<'_>) {
     let col = Color32::from_rgb(59, 130, 246);
     // Box with open top-right corner
     c.polyline(
-        &[(0.62, 0.18), (0.20, 0.18), (0.20, 0.82), (0.82, 0.82), (0.82, 0.40)],
+        &[
+            (0.62, 0.18),
+            (0.20, 0.18),
+            (0.20, 0.82),
+            (0.82, 0.82),
+            (0.82, 0.40),
+        ],
         0.07,
         col,
     );
@@ -895,7 +1061,8 @@ fn paint_database(c: &IconCtx<'_>) {
 fn paint_user(c: &IconCtx<'_>) {
     let col = Color32::from_rgb(99, 102, 241);
     c.painter.circle_filled(c.p(0.50, 0.34), c.s(0.17), col);
-    c.painter.rect_filled(c.r(0.22, 0.56, 0.78, 0.86), c.cr(0.22), col);
+    c.painter
+        .rect_filled(c.r(0.22, 0.56, 0.78, 0.86), c.cr(0.22), col);
 }
 
 /// Fragezeichen-Kreis für die Hilfe.
@@ -929,12 +1096,61 @@ fn paint_book(c: &IconCtx<'_>) {
         stroke,
         StrokeKind::Inside,
     );
-    c.line(0.50, 0.14, 0.50, 0.86, 0.07, Color32::from_rgb(59, 130, 246));
+    c.line(
+        0.50,
+        0.14,
+        0.50,
+        0.86,
+        0.07,
+        Color32::from_rgb(59, 130, 246),
+    );
     // Textzeilen
-    c.line(0.14, 0.34, 0.36, 0.34, 0.045, Color32::from_rgb(148, 163, 184));
-    c.line(0.14, 0.48, 0.36, 0.48, 0.045, Color32::from_rgb(148, 163, 184));
-    c.line(0.14, 0.62, 0.32, 0.62, 0.045, Color32::from_rgb(148, 163, 184));
-    c.line(0.64, 0.34, 0.86, 0.34, 0.045, Color32::from_rgb(148, 163, 184));
-    c.line(0.64, 0.48, 0.86, 0.48, 0.045, Color32::from_rgb(148, 163, 184));
-    c.line(0.64, 0.62, 0.82, 0.62, 0.045, Color32::from_rgb(148, 163, 184));
+    c.line(
+        0.14,
+        0.34,
+        0.36,
+        0.34,
+        0.045,
+        Color32::from_rgb(148, 163, 184),
+    );
+    c.line(
+        0.14,
+        0.48,
+        0.36,
+        0.48,
+        0.045,
+        Color32::from_rgb(148, 163, 184),
+    );
+    c.line(
+        0.14,
+        0.62,
+        0.32,
+        0.62,
+        0.045,
+        Color32::from_rgb(148, 163, 184),
+    );
+    c.line(
+        0.64,
+        0.34,
+        0.86,
+        0.34,
+        0.045,
+        Color32::from_rgb(148, 163, 184),
+    );
+    c.line(
+        0.64,
+        0.48,
+        0.86,
+        0.48,
+        0.045,
+        Color32::from_rgb(148, 163, 184),
+    );
+    c.line(
+        0.64,
+        0.62,
+        0.82,
+        0.62,
+        0.045,
+        Color32::from_rgb(148, 163, 184),
+    );
 }

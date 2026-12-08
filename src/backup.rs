@@ -238,9 +238,8 @@ fn restore_db_entry<R: Read + std::io::Seek>(
 ) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!("Datenbank-Verzeichnis konnte nicht erstellt werden: {e}")
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Datenbank-Verzeichnis konnte nicht erstellt werden: {e}"))?;
         }
     }
     let tmp = target.with_extension("restore.tmp");
@@ -249,8 +248,9 @@ fn restore_db_entry<R: Read + std::io::Seek>(
         let mut src = archive
             .by_name(name)
             .map_err(|e| format!("Datenbank-Eintrag '{name}' fehlt im Archiv: {e}"))?;
-        let mut dst = fs::File::create(&tmp)
-            .map_err(|e| format!("Temporäre Wiederherstellungsdatei konnte nicht erstellt werden: {e}"))?;
+        let mut dst = fs::File::create(&tmp).map_err(|e| {
+            format!("Temporäre Wiederherstellungsdatei konnte nicht erstellt werden: {e}")
+        })?;
         std::io::copy(&mut src, &mut dst)
             .map_err(|e| format!("Datenbank konnte aus dem Archiv extrahiert werden: {e}"))?;
     }
@@ -258,9 +258,7 @@ fn restore_db_entry<R: Read + std::io::Seek>(
         let bak = target.with_extension("pre-restore.bak");
         let _ = fs::remove_file(&bak);
         fs::rename(target, &bak).map_err(|e| {
-            format!(
-                "Bestehende Datenbank konnte nicht als .bak gesichert werden: {e}"
-            )
+            format!("Bestehende Datenbank konnte nicht als .bak gesichert werden: {e}")
         })?;
     }
     fs::rename(&tmp, target)
@@ -321,9 +319,8 @@ pub fn is_backup_due(cfg: &BackupConfig, now: DateTime<Local>) -> bool {
             let Some(target) = weekday_from_number(cfg.backup_weekday) else {
                 return false;
             };
-            let days_since = (now.weekday().num_days_from_monday() + 7
-                - target.num_days_from_monday())
-                % 7;
+            let days_since =
+                (now.weekday().num_days_from_monday() + 7 - target.num_days_from_monday()) % 7;
             (now.date_naive() - chrono::Duration::days(days_since as i64)).and_time(time)
         }
         BackupSchedule::Off => return false,
@@ -395,8 +392,14 @@ mod tests {
 
     #[test]
     fn disabled_or_off_schedule_is_never_due() {
-        assert!(!is_backup_due(&cfg(false, BackupSchedule::Daily, "08:00", 1, None), at(23, 0)));
-        assert!(!is_backup_due(&cfg(true, BackupSchedule::Off, "08:00", 1, None), at(23, 0)));
+        assert!(!is_backup_due(
+            &cfg(false, BackupSchedule::Daily, "08:00", 1, None),
+            at(23, 0)
+        ));
+        assert!(!is_backup_due(
+            &cfg(true, BackupSchedule::Off, "08:00", 1, None),
+            at(23, 0)
+        ));
     }
 
     #[test]
@@ -405,10 +408,22 @@ mod tests {
         assert!(!is_backup_due(&c, at(11, 59)));
         assert!(is_backup_due(&c, at(12, 0)));
         // Bereits heute gesichert → nicht erneut fällig.
-        let done = cfg(true, BackupSchedule::Daily, "12:00", 1, Some("2025-07-16 12:00:00"));
+        let done = cfg(
+            true,
+            BackupSchedule::Daily,
+            "12:00",
+            1,
+            Some("2025-07-16 12:00:00"),
+        );
         assert!(!is_backup_due(&done, at(23, 0)));
         // Gestern gesichert → heute wieder fällig.
-        let yesterday = cfg(true, BackupSchedule::Daily, "12:00", 1, Some("2025-07-15 18:00:00"));
+        let yesterday = cfg(
+            true,
+            BackupSchedule::Daily,
+            "12:00",
+            1,
+            Some("2025-07-15 18:00:00"),
+        );
         assert!(is_backup_due(&yesterday, at(12, 30)));
     }
 
@@ -440,7 +455,13 @@ mod tests {
         );
         assert!(is_backup_due(&friday_older, at(9, 0)));
         // Letzten Montag gesichert → nicht erneut fällig.
-        let done = cfg(true, BackupSchedule::Weekly, "08:00", 1, Some("2025-07-14 08:00:00"));
+        let done = cfg(
+            true,
+            BackupSchedule::Weekly,
+            "08:00",
+            1,
+            Some("2025-07-14 08:00:00"),
+        );
         assert!(!is_backup_due(&done, at(9, 0)));
     }
 
@@ -486,7 +507,10 @@ mod tests {
         // (In der App wird die Verbindung vor der Wiederherstellung getrennt,
         // damit die Datei unter Windows ersetzt werden kann.)
         setup
-            .execute("INSERT INTO notes (content) VALUES ('nach dem Backup');", [])
+            .execute(
+                "INSERT INTO notes (content) VALUES ('nach dem Backup');",
+                [],
+            )
             .unwrap();
         drop(setup);
 
@@ -496,9 +520,15 @@ mod tests {
 
         let conn = Connection::open(&db_path).unwrap();
         let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM notes WHERE content = 'vor dem Backup'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE content = 'vor dem Backup'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        let total: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap();
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+            .unwrap();
         assert_eq!((count, total), (1, 1));
         // Bestehende Datei wurde als .bak gesichert.
         assert!(dir.join("mindgrid.pre-restore.bak").exists());

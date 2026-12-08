@@ -104,20 +104,55 @@ pub struct Attachment {
     pub created_at: String,
 }
 
-
 pub const SYMBOLS: &[SymbolDef] = &[
-    SymbolDef { icon: "📝", label: "Notiz" },
-    SymbolDef { icon: "💡", label: "Idee" },
-    SymbolDef { icon: "✅", label: "Aufgabe" },
-    SymbolDef { icon: "⚠️", label: "Wichtig" },
-    SymbolDef { icon: "🔥", label: "Dringend" },
-    SymbolDef { icon: "📌", label: "Angepinnt" },
-    SymbolDef { icon: "📅", label: "Termin" },
-    SymbolDef { icon: "💬", label: "Meeting" },
-    SymbolDef { icon: "🐛", label: "Bug" },
-    SymbolDef { icon: "🔍", label: "Recherche" },
-    SymbolDef { icon: "⭐", label: "Highlight" },
-    SymbolDef { icon: "🎯", label: "Ziel" },
+    SymbolDef {
+        icon: "📝",
+        label: "Notiz",
+    },
+    SymbolDef {
+        icon: "💡",
+        label: "Idee",
+    },
+    SymbolDef {
+        icon: "✅",
+        label: "Aufgabe",
+    },
+    SymbolDef {
+        icon: "⚠️",
+        label: "Wichtig",
+    },
+    SymbolDef {
+        icon: "🔥",
+        label: "Dringend",
+    },
+    SymbolDef {
+        icon: "📌",
+        label: "Angepinnt",
+    },
+    SymbolDef {
+        icon: "📅",
+        label: "Termin",
+    },
+    SymbolDef {
+        icon: "💬",
+        label: "Meeting",
+    },
+    SymbolDef {
+        icon: "🐛",
+        label: "Bug",
+    },
+    SymbolDef {
+        icon: "🔍",
+        label: "Recherche",
+    },
+    SymbolDef {
+        icon: "⭐",
+        label: "Highlight",
+    },
+    SymbolDef {
+        icon: "🎯",
+        label: "Ziel",
+    },
 ];
 
 /// Gibt den deutschen Monatsnamen zurück.
@@ -157,4 +192,48 @@ pub fn german_weekday_name(weekday: chrono::Weekday) -> &'static str {
 pub struct DaySummary {
     pub date: NaiveDate,
     pub count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbols_are_unique_and_nonempty() {
+        assert_eq!(SYMBOLS.len(), 12);
+        let mut icons: Vec<_> = SYMBOLS.iter().map(|s| s.icon).collect();
+        icons.sort_unstable();
+        icons.dedup();
+        assert_eq!(icons.len(), SYMBOLS.len(), "Symbole müssen eindeutig sein");
+        for s in SYMBOLS {
+            assert!(!s.icon.is_empty());
+            assert!(!s.label.is_empty());
+        }
+    }
+
+    #[test]
+    fn german_names_cover_ranges() {
+        assert_eq!(german_month_name(1), "Januar");
+        assert_eq!(german_month_name(12), "Dezember");
+        assert_eq!(german_month_name(13), "Unbekannt");
+        assert_eq!(german_weekday_name(chrono::Weekday::Mon), "Montag");
+        assert_eq!(german_weekday_name(chrono::Weekday::Sun), "Sonntag");
+    }
+
+    #[test]
+    fn attachment_kind_helpers() {
+        assert_eq!(AttachmentKind::from_str("image"), AttachmentKind::Image);
+        assert_eq!(
+            AttachmentKind::from_str("sonstwas"),
+            AttachmentKind::Document
+        );
+        assert_eq!(
+            AttachmentKind::from_file_name("foto.PNG"),
+            AttachmentKind::Image
+        );
+        assert_eq!(
+            AttachmentKind::from_file_name("doc.pdf"),
+            AttachmentKind::Document
+        );
+    }
 }

@@ -8,6 +8,12 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::models::{german_weekday_name, Note, SYMBOLS};
 
 pub fn export_day_to_markdown(date: NaiveDate, notes: &[Note]) -> String {
+    let refs: Vec<&Note> = notes.iter().collect();
+    write_day_markdown(date, &refs)
+}
+
+/// Kern der Tagesexport-Formatierung, funktioniert mit geliehenen Notizen.
+fn write_day_markdown(date: NaiveDate, notes: &[&Note]) -> String {
     let mut out = String::new();
     let weekday = german_weekday_name(date.weekday());
     out.push_str(&format!("# {} ({})\n\n", date.format("%Y-%m-%d"), weekday));
@@ -30,31 +36,40 @@ pub fn export_day_to_markdown(date: NaiveDate, notes: &[Note]) -> String {
 }
 
 pub fn export_all_to_markdown(notes: &[Note]) -> String {
-    let mut grouped: BTreeMap<NaiveDate, Vec<Note>> = BTreeMap::new();
+    let mut grouped: BTreeMap<NaiveDate, Vec<&Note>> = BTreeMap::new();
     for note in notes {
-        grouped.entry(note.note_date).or_default().push(note.clone());
+        grouped.entry(note.note_date).or_default().push(note);
     }
 
     let mut out = String::from("# MindGrid – Gesamtexport\n\n");
     for (date, day_notes) in grouped {
-        out.push_str(&export_day_to_markdown(date, &day_notes));
+        out.push_str(&write_day_markdown(date, &day_notes));
     }
     out
 }
 
-pub type ImportedNote = (NaiveDate, NaiveTime, String, String);
-
-fn clean_note_body(raw_buf: &str) -> String {
-    let trimmed = raw_buf.trim();
-    if let Some(without_sep) = trimmed.strip_suffix("---") {
-        if without_sep.is_empty() || without_sep.ends_with(['\n', '\r']) {
-            return without_sep.trim().to_string();
-        }
-    }
-    trimmed.to_string()
+/// Eine importierte Notiz: Datum, Uhrzeit, Symbol, Autor und Inhalt.
+pub struct ImportedNote {
+    pub date: NaiveDate,
+    pub time: NaiveTime,
+    pub symbol: String,
+    pub author: String,
+    pub body: String,
 }
 
-/// Parses a Markdown file into `(date, time, symbol, content)` entries.
+fn clean_note_body(raw_buf: &str) -> String {
+    // Der eigene Export hängt an jede Notiz den Trenner `\n\n---\n\n` an;
+    // genau diese Form wird hier wieder entfernt. Ein inhaltlicher Thematic
+    // Break am Notizende (z. B. `Text\n\n---` am Dateiende ohne nachfolgende
+    // Leerzeile, oder `---` direkt hinter Text) hat diese Form nicht und
+    // bleibt dadurch erhalten.
+    if let Some(without_sep) = raw_buf.strip_suffix("\n\n---\n\n") {
+        return without_sep.trim().to_string();
+    }
+    raw_buf.trim().to_string()
+}
+
+/// Parses a Markdown file into [`ImportedNote`] entries.
 /// Supports `# YYYY-MM-DD` date sections and `## HH:MM [symbol]` note sections.
 /// If no `## HH:MM` sections are found, imports the whole file as one note.
 /// Entries are returned chronologically sorted, oldest note first.
@@ -66,23 +81,33 @@ pub fn import_markdown(
     // UTF-8-BOM entfernen, damit die erste Kopfzeile (`# …` / `## …`) auch
     // bei „UTF-8 mit BOM“ erkannt wird; `trim()` entfernt U+FEFF nicht.
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    // Titelzeile des eigenen Gesamtexports ist kein Notizinhalt.
+    let raw = raw.strip_prefix("# MindGrid – Gesamtexport").unwrap_or(raw);
     let mut entries: Vec<ImportedNote> = Vec::new();
     let mut current_date = default_date;
     let mut current_time: Option<NaiveTime> = None;
     let mut current_symbol = String::from("📝");
+    let mut current_author = String::new();
     let mut buffer = String::new();
     let mut saw_date_header = false;
 
     // Schreibt den gepufferten Text als Notiz weg. Ohne Zeitsektion gilt die
     // Default-Zeit, damit Text zwischen Headern nicht verloren geht.
     let flush = |entries: &mut Vec<ImportedNote>,
-                     date: NaiveDate,
-                     time: Option<NaiveTime>,
-                     symbol: &str,
-                     buffer: &str| {
+                 date: NaiveDate,
+                 time: Option<NaiveTime>,
+                 symbol: &str,
+                 author: &str,
+                 buffer: &str| {
         let body = clean_note_body(buffer);
         if !body.is_empty() {
-            entries.push((date, time.unwrap_or(default_time), symbol.to_string(), body));
+            entries.push(ImportedNote {
+                date,
+                time: time.unwrap_or(default_time),
+                symbol: symbol.to_string(),
+                author: author.to_string(),
+                body,
+            });
         }
     };
 
@@ -92,9 +117,17 @@ pub fn import_markdown(
         if let Some(rest) = trimmed.strip_prefix("# ") {
             let date_candidate = rest.split_whitespace().next().unwrap_or("");
             if let Ok(parsed_date) = NaiveDate::parse_from_str(date_candidate, "%Y-%m-%d") {
-                if saw_date_header {
-                    flush(&mut entries, current_date, current_time.take(), &current_symbol, &buffer);
-                }
+                // Auch Text VOR dem ersten Datums-Header wird weggeschrieben
+                // (mit Default-Datum/-Zeit), statt still verworfen zu werden;
+                // bei leeren Puffern ist der flush ein No-op.
+                flush(
+                    &mut entries,
+                    current_date,
+                    current_time.take(),
+                    &current_symbol,
+                    &current_author,
+                    &buffer,
+                );
                 buffer.clear();
                 current_date = parsed_date;
                 saw_date_header = true;
@@ -108,7 +141,14 @@ pub fn import_markdown(
             if let Ok(parsed_time) = NaiveTime::parse_from_str(time_token, "%H:%M:%S")
                 .or_else(|_| NaiveTime::parse_from_str(time_token, "%H:%M"))
             {
-                flush(&mut entries, current_date, current_time.take(), &current_symbol, &buffer);
+                flush(
+                    &mut entries,
+                    current_date,
+                    current_time.take(),
+                    &current_symbol,
+                    &current_author,
+                    &buffer,
+                );
                 buffer.clear();
                 current_time = Some(parsed_time);
 
@@ -117,20 +157,22 @@ pub fn import_markdown(
                 // bleibt als erste Inhaltszeile erhalten, statt still
                 // verworfen zu werden.
                 let mut remainder = rest[time_token.len()..].trim();
-                let mut token = remainder.split_whitespace().next().unwrap_or("");
+                let token = remainder.split_whitespace().next().unwrap_or("");
                 if SYMBOLS.iter().any(|s| s.icon == token) {
                     current_symbol = token.to_string();
                     remainder = remainder[token.len()..].trim();
                 } else {
                     current_symbol = String::from("📝");
                 }
-                // `(autor)` erkennen und verwerfen. Einschränkung: Der Autor
-                // kann nicht in ImportedNote zurückgeschrieben werden, weil
-                // db.rs die 4-Tupel destrukturiert und insert_notes_batch den
-                // Autor separat erhält — Autoren gehen beim Import verloren.
-                token = remainder.split_whitespace().next().unwrap_or("");
-                if token.len() >= 2 && token.starts_with('(') && token.ends_with(')') {
-                    remainder = remainder[token.len()..].trim();
+                // `(autor)` erkennen — auch mehrteilig („Vorname Nachname“) —
+                // und ins author-Feld übernehmen, statt ihn im Text zu lassen
+                // oder still zu verwerfen.
+                current_author = String::new();
+                if remainder.starts_with('(') {
+                    if let Some(close) = remainder.find(')') {
+                        current_author = remainder[1..close].trim().to_string();
+                        remainder = remainder[close + 1..].trim();
+                    }
                 }
                 if !remainder.is_empty() {
                     buffer.push_str(remainder);
@@ -145,13 +187,33 @@ pub fn import_markdown(
     }
 
     if let Some(t) = current_time {
-        flush(&mut entries, current_date, Some(t), &current_symbol, &buffer);
+        flush(
+            &mut entries,
+            current_date,
+            Some(t),
+            &current_symbol,
+            &current_author,
+            &buffer,
+        );
     } else if saw_date_header {
-        flush(&mut entries, current_date, None, &current_symbol, &buffer);
+        flush(
+            &mut entries,
+            current_date,
+            None,
+            &current_symbol,
+            &current_author,
+            &buffer,
+        );
     } else if entries.is_empty() {
-        let body = raw.trim().to_string();
+        let body = raw.trim();
         if !body.is_empty() {
-            entries.push((current_date, default_time, String::from("📝"), body));
+            entries.push(ImportedNote {
+                date: current_date,
+                time: default_time,
+                symbol: String::from("📝"),
+                author: String::new(),
+                body: body.to_string(),
+            });
         }
     }
 
@@ -163,15 +225,15 @@ pub fn import_markdown(
 /// Sorts entries ascending by date and time (oldest note first), keeping the
 /// original order for entries with identical date and time.
 fn sort_chronologically(entries: &mut [ImportedNote]) {
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    entries.sort_by(|a, b| a.date.cmp(&b.date).then(a.time.cmp(&b.time)));
 }
 
 /// Exports all notes grouped by date into a ZIP archive containing one `.md` file per day
 /// (`YYYY/MM/YYYY-MM-DD.md`).
 pub fn export_notes_to_zip_bytes(notes: &[Note]) -> Result<Vec<u8>, String> {
-    let mut grouped: BTreeMap<NaiveDate, Vec<Note>> = BTreeMap::new();
+    let mut grouped: BTreeMap<NaiveDate, Vec<&Note>> = BTreeMap::new();
     for note in notes {
-        grouped.entry(note.note_date).or_default().push(note.clone());
+        grouped.entry(note.note_date).or_default().push(note);
     }
 
     let cursor = Cursor::new(Vec::new());
@@ -185,7 +247,7 @@ pub fn export_notes_to_zip_bytes(notes: &[Note]) -> Result<Vec<u8>, String> {
             date.month(),
             date.format("%Y-%m-%d")
         );
-        let md = export_day_to_markdown(date, &day_notes);
+        let md = write_day_markdown(date, &day_notes);
         zip.start_file(&entry_path, options)
             .map_err(|e| format!("ZIP-Eintrag konnte nicht erstellt werden: {e}"))?;
         zip.write_all(md.as_bytes())
@@ -231,7 +293,7 @@ fn leading_digits(seg: &str) -> Option<(u32, usize)> {
 fn digit_boundary_ok(seg: &str, digits: usize) -> bool {
     seg.as_bytes()
         .get(digits)
-        .map_or(true, |&b| !b.is_ascii_digit())
+        .is_none_or(|&b| !b.is_ascii_digit())
 }
 
 /// `JJJJ-MM-TT` oder `JJJJ_MM_TT` am Anfang eines Segments (z. B. Ordner
@@ -254,8 +316,11 @@ pub(crate) fn full_date_prefix(seg: &str) -> Option<NaiveDate> {
     {
         return None;
     }
-    let date = NaiveDate::parse_from_str(&format!("{}-{}-{}", &seg[0..4], &seg[5..7], &seg[8..10]), "%Y-%m-%d")
-        .ok()?;
+    let date = NaiveDate::parse_from_str(
+        &format!("{}-{}-{}", &seg[0..4], &seg[5..7], &seg[8..10]),
+        "%Y-%m-%d",
+    )
+    .ok()?;
     ((MIN_PATH_YEAR..=MAX_PATH_YEAR).contains(&date.year())).then_some(date)
 }
 
@@ -307,18 +372,41 @@ fn month_from_segment(seg: &str) -> Option<u32> {
 
 fn month_from_name(name: &str) -> Option<u32> {
     const NAMES: &[(&str, u32)] = &[
-        ("januar", 1), ("january", 1), ("jan", 1),
-        ("februar", 2), ("february", 2), ("feb", 2),
-        ("märz", 3), ("maerz", 3), ("mär", 3), ("march", 3), ("mar", 3),
-        ("april", 4), ("apr", 4),
-        ("mai", 5), ("may", 5),
-        ("juni", 6), ("june", 6), ("jun", 6),
-        ("juli", 7), ("july", 7), ("jul", 7),
-        ("august", 8), ("aug", 8),
-        ("september", 9), ("sep", 9),
-        ("oktober", 10), ("october", 10), ("okt", 10), ("oct", 10),
-        ("november", 11), ("nov", 11),
-        ("dezember", 12), ("december", 12), ("dez", 12), ("dec", 12),
+        ("januar", 1),
+        ("january", 1),
+        ("jan", 1),
+        ("februar", 2),
+        ("february", 2),
+        ("feb", 2),
+        ("märz", 3),
+        ("maerz", 3),
+        ("mär", 3),
+        ("march", 3),
+        ("mar", 3),
+        ("april", 4),
+        ("apr", 4),
+        ("mai", 5),
+        ("may", 5),
+        ("juni", 6),
+        ("june", 6),
+        ("jun", 6),
+        ("juli", 7),
+        ("july", 7),
+        ("jul", 7),
+        ("august", 8),
+        ("aug", 8),
+        ("september", 9),
+        ("sep", 9),
+        ("oktober", 10),
+        ("october", 10),
+        ("okt", 10),
+        ("oct", 10),
+        ("november", 11),
+        ("nov", 11),
+        ("dezember", 12),
+        ("december", 12),
+        ("dez", 12),
+        ("dec", 12),
     ];
     NAMES.iter().find(|(n, _)| *n == name).map(|(_, m)| *m)
 }
@@ -346,10 +434,7 @@ fn day_from_segment(seg: &str) -> Option<u32> {
 /// Fehlt der Tag, wird der 1. des Monats angenommen; ein bloßer Jahresordner
 /// liefert kein Datum (zu ungenau für die chronologische Sortierung).
 fn extract_date_from_folder_path(name: &str) -> Option<NaiveDate> {
-    let segments: Vec<&str> = name
-        .split(['/', '\\'])
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = name.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
     let mut i = 0usize;
     while i < segments.len() {
         let seg = segments[i].trim();
@@ -357,18 +442,13 @@ fn extract_date_from_folder_path(name: &str) -> Option<NaiveDate> {
             return Some(date);
         }
         if let Some((y, m)) = year_month_from_segment(seg) {
-            let day = segments
-                .get(i + 1)
-                .and_then(|s| day_from_segment(s.trim()));
+            let day = segments.get(i + 1).and_then(|s| day_from_segment(s.trim()));
             return NaiveDate::from_ymd_opt(y, m, day.unwrap_or(1));
         }
-        if year_from_segment(seg).is_some() {
+        if let Some(y) = year_from_segment(seg) {
             if let Some(next) = segments.get(i + 1) {
                 if let Some(m) = month_from_segment(next.trim()) {
-                    let y = year_from_segment(seg).unwrap_or(MIN_PATH_YEAR);
-                    let day = segments
-                        .get(i + 2)
-                        .and_then(|s| day_from_segment(s.trim()));
+                    let day = segments.get(i + 2).and_then(|s| day_from_segment(s.trim()));
                     return NaiveDate::from_ymd_opt(y, m, day.unwrap_or(1));
                 }
             }
@@ -398,12 +478,11 @@ fn decode_import_bytes(bytes: &[u8]) -> String {
 /// undefinierten Positionen als U+FFFD), alle anderen Bytes als Latin-1.
 fn cp1252_to_char(b: u8) -> char {
     const HIGH: [char; 32] = [
-        '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}',
-        '\u{2020}', '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}',
-        '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}', '\u{FFFD}', '\u{2018}',
-        '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
-        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}',
-        '\u{017E}', '\u{0178}',
+        '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}',
+        '\u{017D}', '\u{FFFD}', '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
     ];
     if (0x80..=0x9F).contains(&b) {
         HIGH[(b - 0x80) as usize]
@@ -420,8 +499,8 @@ pub fn import_markdown_zip<R: Read + Seek>(
     default_date: NaiveDate,
     default_time: NaiveTime,
 ) -> Result<(Vec<ImportedNote>, usize), String> {
-    let mut archive =
-        ZipArchive::new(reader).map_err(|e| format!("ZIP-Archiv konnte nicht geöffnet werden: {e}"))?;
+    let mut archive = ZipArchive::new(reader)
+        .map_err(|e| format!("ZIP-Archiv konnte nicht geöffnet werden: {e}"))?;
 
     let mut all_entries = Vec::new();
     let mut file_count = 0usize;
@@ -518,12 +597,12 @@ mod tests {
         let md = export_day_to_markdown(d, &notes);
         let parsed = import_markdown(&md, d, t1);
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].0, d);
-        assert_eq!(parsed[0].1, t1);
-        assert_eq!(parsed[0].2, "💡");
-        assert_eq!(parsed[0].3, "Projektidee aufgeschrieben");
-        assert_eq!(parsed[1].2, "✅");
-        assert_eq!(parsed[1].3, "Meeting abgeschlossen");
+        assert_eq!(parsed[0].date, d);
+        assert_eq!(parsed[0].time, t1);
+        assert_eq!(parsed[0].symbol, "💡");
+        assert_eq!(parsed[0].body, "Projektidee aufgeschrieben");
+        assert_eq!(parsed[1].symbol, "✅");
+        assert_eq!(parsed[1].body, "Meeting abgeschlossen");
     }
 
     #[test]
@@ -533,10 +612,10 @@ mod tests {
         let raw = "# Meine Notiz\n\nEinfacher Text ohne Zeitstempel.";
         let parsed = import_markdown(raw, d, t);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].0, d);
-        assert_eq!(parsed[0].1, t);
-        assert_eq!(parsed[0].2, "📝");
-        assert!(parsed[0].3.contains("Einfacher Text"));
+        assert_eq!(parsed[0].date, d);
+        assert_eq!(parsed[0].time, t);
+        assert_eq!(parsed[0].symbol, "📝");
+        assert!(parsed[0].body.contains("Einfacher Text"));
     }
 
     #[test]
@@ -546,8 +625,11 @@ mod tests {
         let raw = "\u{feff}# 2026-08-15\n\nText nach BOM.";
         let parsed = import_markdown(raw, d, t);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].0, d, "BOM darf die Datums-Kopfzeile nicht blockieren");
-        assert_eq!(parsed[0].3, "Text nach BOM.");
+        assert_eq!(
+            parsed[0].date, d,
+            "BOM darf die Datums-Kopfzeile nicht blockieren"
+        );
+        assert_eq!(parsed[0].body, "Text nach BOM.");
     }
 
     #[test]
@@ -572,14 +654,18 @@ mod tests {
         let raw = "## 09:00 Meeting Notizen\n\nHaupttext.";
         let parsed = import_markdown(raw, d, t);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].1, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
-        assert!(parsed[0].3.contains("Meeting Notizen"), "{}", parsed[0].3);
-        assert!(parsed[0].3.contains("Haupttext."), "{}", parsed[0].3);
+        assert_eq!(parsed[0].time, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        assert!(
+            parsed[0].body.contains("Meeting Notizen"),
+            "{}",
+            parsed[0].body
+        );
+        assert!(parsed[0].body.contains("Haupttext."), "{}", parsed[0].body);
         // Autor in Klammern wird erkannt und aus dem Inhalt entfernt.
         let raw_author = "## 10:00 💡 (alice)\n\nIdee.";
         let parsed_author = import_markdown(raw_author, d, t);
-        assert_eq!(parsed_author[0].2, "💡");
-        assert_eq!(parsed_author[0].3, "Idee.");
+        assert_eq!(parsed_author[0].symbol, "💡");
+        assert_eq!(parsed_author[0].body, "Idee.");
     }
 
     #[test]
@@ -606,7 +692,7 @@ mod tests {
         // alle Inhaltsteile müssen im Import wieder auftauchen.
         let combined = imported
             .iter()
-            .map(|e| e.3.as_str())
+            .map(|e| e.body.as_str())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(combined.contains("Standup"), "{}", combined);
@@ -651,8 +737,14 @@ mod tests {
 
         assert_eq!(file_count, 2);
         assert_eq!(imported.len(), 2);
-        assert_eq!(imported[0], (d1, t1, "📌".into(), "Erster Tag".into()));
-        assert_eq!(imported[1], (d2, t2, "🔥".into(), "Zweiter Tag".into()));
+        assert_eq!(imported[0].date, d1);
+        assert_eq!(imported[0].time, t1);
+        assert_eq!(imported[0].symbol, "📌");
+        assert_eq!(imported[0].body, "Erster Tag");
+        assert_eq!(imported[1].date, d2);
+        assert_eq!(imported[1].time, t2);
+        assert_eq!(imported[1].symbol, "🔥");
+        assert_eq!(imported[1].body, "Zweiter Tag");
     }
 
     #[test]
@@ -680,14 +772,23 @@ Text 1.
 ";
         let parsed = import_markdown(raw, fallback_date, t);
         assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0].0, NaiveDate::from_ymd_opt(2026, 11, 25).unwrap());
-        assert_eq!(parsed[0].1, NaiveTime::from_hms_opt(22, 30, 0).unwrap());
+        assert_eq!(
+            parsed[0].date,
+            NaiveDate::from_ymd_opt(2026, 11, 25).unwrap()
+        );
+        assert_eq!(parsed[0].time, NaiveTime::from_hms_opt(22, 30, 0).unwrap());
         // Der Rest der Headerzeile ("Späte Notiz") bleibt als Inhaltszeile
         // erhalten und geht nicht mehr verloren.
-        assert!(parsed[0].3.contains("Text 3."), "{}", parsed[0].3);
-        assert!(parsed[0].3.contains("Späte Notiz"), "{}", parsed[0].3);
-        assert_eq!(parsed[1].0, NaiveDate::from_ymd_opt(2026, 11, 26).unwrap());
-        assert_eq!(parsed[2].0, NaiveDate::from_ymd_opt(2026, 11, 27).unwrap());
+        assert!(parsed[0].body.contains("Text 3."), "{}", parsed[0].body);
+        assert!(parsed[0].body.contains("Späte Notiz"), "{}", parsed[0].body);
+        assert_eq!(
+            parsed[1].date,
+            NaiveDate::from_ymd_opt(2026, 11, 26).unwrap()
+        );
+        assert_eq!(
+            parsed[2].date,
+            NaiveDate::from_ymd_opt(2026, 11, 27).unwrap()
+        );
 
         let raw_same_day = "\
 ## 15:45 Nachmittag
@@ -700,8 +801,14 @@ Erster Text.
 ";
         let parsed_same_day = import_markdown(raw_same_day, fallback_date, t);
         assert_eq!(parsed_same_day.len(), 2);
-        assert_eq!(parsed_same_day[0].1, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
-        assert_eq!(parsed_same_day[1].1, NaiveTime::from_hms_opt(15, 45, 0).unwrap());
+        assert_eq!(
+            parsed_same_day[0].time,
+            NaiveTime::from_hms_opt(9, 0, 0).unwrap()
+        );
+        assert_eq!(
+            parsed_same_day[1].time,
+            NaiveTime::from_hms_opt(15, 45, 0).unwrap()
+        );
     }
 
     #[test]
@@ -723,10 +830,16 @@ Erster Text.
             import_markdown_zip(Cursor::new(bytes), fallback_date, default_time).unwrap();
 
         assert_eq!(imported.len(), 2);
-        assert_eq!(imported[0].0, NaiveDate::from_ymd_opt(2026, 3, 1).unwrap());
-        assert_eq!(imported[0].3, "Erster Tag");
-        assert_eq!(imported[1].0, NaiveDate::from_ymd_opt(2026, 3, 2).unwrap());
-        assert_eq!(imported[1].3, "Zweiter Tag");
+        assert_eq!(
+            imported[0].date,
+            NaiveDate::from_ymd_opt(2026, 3, 1).unwrap()
+        );
+        assert_eq!(imported[0].body, "Erster Tag");
+        assert_eq!(
+            imported[1].date,
+            NaiveDate::from_ymd_opt(2026, 3, 2).unwrap()
+        );
+        assert_eq!(imported[1].body, "Zweiter Tag");
     }
 
     #[test]
@@ -754,10 +867,10 @@ Erster Text.
         assert_eq!(file_count, 1);
         assert_eq!(imported.len(), 1);
         assert_eq!(
-            imported[0].0,
+            imported[0].date,
             NaiveDate::from_ymd_opt(2026, 5, 14).unwrap()
         );
-        assert_eq!(imported[0].3, "Notiz ohne Ueberschrift");
+        assert_eq!(imported[0].body, "Notiz ohne Ueberschrift");
     }
 
     #[test]
@@ -795,17 +908,17 @@ Erster Text.
         let imported = import_markdown(&exported, d1, t1);
 
         assert_eq!(imported.len(), 2);
-        assert_eq!(imported[0].0, d1);
-        assert_eq!(imported[0].1, t1);
-        assert_eq!(imported[0].2, "📝");
+        assert_eq!(imported[0].date, d1);
+        assert_eq!(imported[0].time, t1);
+        assert_eq!(imported[0].symbol, "📝");
         assert_eq!(
-            imported[0].3,
+            imported[0].body,
             "Einleitung\n\n## Details\n\nPunkt 1\n\n---\n\nPunkt 2"
         );
-        assert_eq!(imported[1].0, d2);
-        assert_eq!(imported[1].1, t2);
-        assert_eq!(imported[1].2, "🎯");
-        assert_eq!(imported[1].3, "Zweite Notiz");
+        assert_eq!(imported[1].date, d2);
+        assert_eq!(imported[1].time, t2);
+        assert_eq!(imported[1].symbol, "🎯");
+        assert_eq!(imported[1].body, "Zweite Notiz");
     }
 
     #[test]
@@ -816,9 +929,12 @@ Erster Text.
         let parsed = import_markdown(raw, fallback_date, default_time);
 
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].0, NaiveDate::from_ymd_opt(2026, 8, 15).unwrap());
-        assert_eq!(parsed[0].1, default_time);
-        assert_eq!(parsed[0].3, "Tageszusammenfassung ohne Uhrzeit.");
+        assert_eq!(
+            parsed[0].date,
+            NaiveDate::from_ymd_opt(2026, 8, 15).unwrap()
+        );
+        assert_eq!(parsed[0].time, default_time);
+        assert_eq!(parsed[0].body, "Tageszusammenfassung ohne Uhrzeit.");
     }
 
     #[test]
@@ -830,12 +946,18 @@ Erster Text.
 
         // Vorher ging "Notiz ohne Uhrzeit an Tag 1." still verloren.
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].0, NaiveDate::from_ymd_opt(2026, 8, 15).unwrap());
-        assert_eq!(parsed[0].1, default_time);
-        assert_eq!(parsed[0].3, "Notiz ohne Uhrzeit an Tag 1.");
-        assert_eq!(parsed[1].0, NaiveDate::from_ymd_opt(2026, 8, 16).unwrap());
-        assert_eq!(parsed[1].1, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
-        assert_eq!(parsed[1].3, "Mit Uhrzeit.");
+        assert_eq!(
+            parsed[0].date,
+            NaiveDate::from_ymd_opt(2026, 8, 15).unwrap()
+        );
+        assert_eq!(parsed[0].time, default_time);
+        assert_eq!(parsed[0].body, "Notiz ohne Uhrzeit an Tag 1.");
+        assert_eq!(
+            parsed[1].date,
+            NaiveDate::from_ymd_opt(2026, 8, 16).unwrap()
+        );
+        assert_eq!(parsed[1].time, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        assert_eq!(parsed[1].body, "Mit Uhrzeit.");
     }
 
     #[test]
@@ -846,10 +968,10 @@ Erster Text.
         let parsed = import_markdown(raw, fallback_date, default_time);
 
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].3, "Erste Notiz.");
-        assert_eq!(parsed[0].1, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
-        assert_eq!(parsed[1].3, "Tageseinstieg.");
-        assert_eq!(parsed[1].1, default_time);
+        assert_eq!(parsed[0].body, "Erste Notiz.");
+        assert_eq!(parsed[0].time, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        assert_eq!(parsed[1].body, "Tageseinstieg.");
+        assert_eq!(parsed[1].time, default_time);
     }
 
     #[test]
@@ -912,10 +1034,12 @@ Erster Text.
         let mut zip = ZipWriter::new(cursor);
         let opts = SimpleFileOptions::default();
 
-        zip.start_file("2024/03/15-Projekt Notizen.md", opts).unwrap();
+        zip.start_file("2024/03/15-Projekt Notizen.md", opts)
+            .unwrap();
         zip.write_all(b"Inhalt mit Ordnerdatum").unwrap();
         zip.start_file("2024/06/Tagebuch.md", opts).unwrap();
-        zip.write_all(b"# 2024-06-20\n\nKopfzeile gewinnt ueber Ordner").unwrap();
+        zip.write_all(b"# 2024-06-20\n\nKopfzeile gewinnt ueber Ordner")
+            .unwrap();
         zip.start_file("Sonstiges/ohne-datum.md", opts).unwrap();
         zip.write_all(b"Ohne jede Datumsstruktur").unwrap();
 
@@ -927,18 +1051,127 @@ Erster Text.
         assert_eq!(imported.len(), 3);
         // chronologisch sortiert nach Jahr/Monat/Tag
         assert_eq!(
-            imported[0].0,
+            imported[0].date,
             NaiveDate::from_ymd_opt(2024, 3, 15).unwrap()
         );
-        assert_eq!(imported[0].3, "Inhalt mit Ordnerdatum");
+        assert_eq!(imported[0].body, "Inhalt mit Ordnerdatum");
         assert_eq!(
-            imported[1].0,
+            imported[1].date,
             NaiveDate::from_ymd_opt(2024, 6, 20).unwrap()
         );
         assert_eq!(
-            imported[2].0,
-            fallback_date,
+            imported[2].date, fallback_date,
             "ohne Datumsstruktur gilt das ausgewählte Datum"
         );
+    }
+
+    #[test]
+    fn test_text_before_first_date_header_is_kept() {
+        let fallback_date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let default_time = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
+        let raw = "\
+Einleitung vor allem.
+
+# 2026-08-15
+
+## 09:00
+Tagesnotiz.
+";
+        let parsed = import_markdown(raw, fallback_date, default_time);
+
+        assert_eq!(parsed.len(), 2);
+        // Der Text vor dem ersten Datums-Header wird wie der Fallback-Fall
+        // (gar kein Datums-Header) zugeordnet: Default-Datum und -Zeit.
+        assert_eq!(parsed[0].date, fallback_date);
+        assert_eq!(parsed[0].time, default_time);
+        assert_eq!(parsed[0].symbol, "📝");
+        assert_eq!(parsed[0].body, "Einleitung vor allem.");
+        assert_eq!(
+            parsed[1].date,
+            NaiveDate::from_ymd_opt(2026, 8, 15).unwrap()
+        );
+        assert_eq!(parsed[1].body, "Tagesnotiz.");
+    }
+
+    #[test]
+    fn test_import_preserves_trailing_thematic_break() {
+        let d = NaiveDate::from_ymd_opt(2026, 8, 15).unwrap();
+        let t = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
+
+        // Inhaltliches `---` am Notizende (ohne nachfolgende Leerzeile) bleibt.
+        let parsed = import_markdown("## 09:00 Notiz\n\nText\n\n---", d, t);
+        assert_eq!(parsed[0].body, "Notiz\n\nText\n\n---");
+
+        // Auch ohne Leerzeile vor dem Strich.
+        let parsed = import_markdown("## 09:00 Notiz\n\nText\n---", d, t);
+        assert_eq!(parsed[0].body, "Notiz\n\nText\n---");
+    }
+
+    #[test]
+    fn test_roundtrip_keeps_content_trailing_thematic_break() {
+        let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let t = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+        let note = Note {
+            id: 1,
+            note_date: d,
+            note_time: t,
+            symbol: "📝".into(),
+            content: "Abschluss\n\n---".into(),
+            author: String::new(),
+            code_language: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // Der Export hängt den Format-Trenner hinter den inhaltlichen Strich;
+        // beim Import wird genau ein Trenner entfernt, der Inhalt bleibt.
+        let exported = export_day_to_markdown(d, &[note]);
+        let imported = import_markdown(&exported, d, t);
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].body, "Abschluss\n\n---");
+
+        // Der eigene Format-Trenner wird weiterhin erkannt und entfernt.
+        let note_plain = Note {
+            id: 2,
+            note_date: d,
+            note_time: t,
+            symbol: "📝".into(),
+            content: "Ohne Strich".into(),
+            author: String::new(),
+            code_language: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let exported = export_day_to_markdown(d, &[note_plain]);
+        let imported = import_markdown(&exported, d, t);
+        assert_eq!(imported[0].body, "Ohne Strich");
+    }
+
+    #[test]
+    fn test_import_author_detection() {
+        let d = NaiveDate::from_ymd_opt(2026, 8, 15).unwrap();
+        let t = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
+
+        // Mehrteiliger Autor in Klammern wird erkannt und ins author-Feld
+        // übernommen, statt im Notiztext zu bleiben.
+        let parsed = import_markdown("## 09:00 💡 (Ada Lovelace)\n\nIdee notiert.", d, t);
+        assert_eq!(parsed[0].symbol, "💡");
+        assert_eq!(parsed[0].author, "Ada Lovelace");
+        assert_eq!(parsed[0].body, "Idee notiert.");
+
+        // Einzeiliger Autor verhält sich wie bisher (erkannt, aus dem Text).
+        let parsed_single = import_markdown("## 11:00 ✅ (alice)\n\nErledigt.", d, t);
+        assert_eq!(parsed_single[0].author, "alice");
+        assert_eq!(parsed_single[0].body, "Erledigt.");
+
+        // Autor zusammen mit restlichem Headertext.
+        let parsed_mixed = import_markdown("## 12:00 (Bob Marley) Meeting\n\nProtokoll.", d, t);
+        assert_eq!(parsed_mixed[0].author, "Bob Marley");
+        assert_eq!(parsed_mixed[0].body, "Meeting\n\nProtokoll.");
+
+        // Ohne Autor bleibt das Feld leer.
+        let parsed_none = import_markdown("## 13:00 📌\n\nOhne Autor.", d, t);
+        assert_eq!(parsed_none[0].author, "");
+        assert_eq!(parsed_none[0].body, "Ohne Autor.");
     }
 }

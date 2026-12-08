@@ -2,14 +2,14 @@
 
 mod backup;
 mod code_editor;
-#[cfg(test)]
-
-mod repro_tests;
 mod config;
 mod db;
+mod html;
 mod icons;
 mod markdown;
 mod models;
+#[cfg(test)]
+mod repro_tests;
 mod siyuan;
 mod theme;
 mod ui;
@@ -62,10 +62,7 @@ fn configure_windows_fonts(ctx: &egui::Context) {
         ("Courier New", r"C:\Windows\Fonts\cour.ttf"),
         ("Consolas", r"C:\Windows\Fonts\consola.ttf"),
     ];
-    let fallbacks: Vec<String> = ["segoe_emoji", "segoe_symbol"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let fallbacks: Vec<String> = vec!["segoe_emoji".to_string(), "segoe_symbol".to_string()];
     for (family_name, path) in named_fonts {
         let Ok(bytes) = fs::read(path) else {
             continue;
@@ -78,6 +75,11 @@ fn configure_windows_fonts(ctx: &egui::Context) {
         let mut chain = vec![data_name, "segoe_ui".into()];
         chain.extend(fallbacks.iter().cloned());
         chain.retain(|n| fonts.font_data.contains_key(n));
+        // Leere Familien niemals registrieren (egui panikiert sonst), wenn
+        // keine der Windows-Schriften lesbar war.
+        if chain.is_empty() {
+            continue;
+        }
         fonts.families.insert(family, chain);
     }
 
@@ -93,11 +95,14 @@ fn configure_windows_fonts(ctx: &egui::Context) {
         .into_iter()
         .filter(|n| fonts.font_data.contains_key(n))
         .collect();
-    for name in ["Arial", "Calibri", "Segoe UI"] {
-        fonts
-            .families
-            .entry(egui::FontFamily::Name(name.into()))
-            .or_insert(base_chain.clone());
+    // Leere Fallback-Kette nicht registrieren (sonst Panik in egui).
+    if !base_chain.is_empty() {
+        for name in ["Arial", "Calibri", "Segoe UI"] {
+            fonts
+                .families
+                .entry(egui::FontFamily::Name(name.into()))
+                .or_insert(base_chain.clone());
+        }
     }
 
     ctx.set_fonts(fonts);

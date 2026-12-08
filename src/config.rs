@@ -1,23 +1,20 @@
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::theme::{AccentId, ThemeId};
 
 /// Sortierrichtung der chronologischen Übersicht (Jahr → Monat → Tag).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverviewSort {
+    #[default]
     #[serde(rename = "newest_first")]
     NewestFirst,
     #[serde(rename = "oldest_first")]
     OldestFirst,
-}
-
-impl Default for OverviewSort {
-    fn default() -> Self {
-        Self::NewestFirst
-    }
 }
 
 impl OverviewSort {
@@ -30,8 +27,9 @@ impl OverviewSort {
 }
 
 /// Sortierung der Suchtreffer im Übersichtsfenster.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchSort {
+    #[default]
     #[serde(rename = "date_desc")]
     DateDesc,
     #[serde(rename = "date_asc")]
@@ -42,12 +40,6 @@ pub enum SearchSort {
     Symbol,
     #[serde(rename = "author_az")]
     AuthorAZ,
-}
-
-impl Default for SearchSort {
-    fn default() -> Self {
-        Self::DateDesc
-    }
 }
 
 impl SearchSort {
@@ -99,20 +91,15 @@ fn default_backup_keep() -> u32 {
 }
 
 /// Zeitplan für automatische Backups.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackupSchedule {
+    #[default]
     #[serde(rename = "off")]
     Off,
     #[serde(rename = "daily")]
     Daily,
     #[serde(rename = "weekly")]
     Weekly,
-}
-
-impl Default for BackupSchedule {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 impl BackupSchedule {
@@ -222,13 +209,13 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             db_path: default_db_path(),
-            theme: ThemeId::Dark,
-            accent: AccentId::Indigo,
+            theme: default_theme(),
+            accent: default_accent(),
             sort_newest_first: false,
             overview_sort: OverviewSort::default(),
             search_sort: SearchSort::default(),
-            auto_sync_secs: 5,
-            show_author: true,
+            auto_sync_secs: default_auto_sync_secs(),
+            show_author: default_show_author(),
             show_calendar: false,
             show_wiki: false,
             backup: BackupConfig::default(),
@@ -236,7 +223,8 @@ impl Default for AppConfig {
     }
 }
 
-pub fn app_data_dir() -> PathBuf {
+/// Löst das Datenverzeichnis einmalig auf (Legacy-Check nur beim ersten Aufruf).
+fn resolve_app_data_dir() -> PathBuf {
     if let Some(proj_dirs) = ProjectDirs::from("org", "MindGrid", "MindGrid") {
         let new_dir = proj_dirs.data_dir().to_path_buf();
         // Bestehende Installationen (vor der Umbenennung in MindGrid, ehemals
@@ -251,9 +239,17 @@ pub fn app_data_dir() -> PathBuf {
             }
         }
         new_dir
+    } else if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        // Fallback, wenn `directories` keinen Pfad liefern kann.
+        PathBuf::from(local_app_data).join("MindGrid")
     } else {
-        PathBuf::from(".")
+        panic!("MindGrid: Datenverzeichnis konnte nicht ermittelt werden (weder 'directories' noch LOCALAPPDATA verfügbar).");
     }
+}
+
+pub fn app_data_dir() -> PathBuf {
+    static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
+    RESOLVED.get_or_init(resolve_app_data_dir).clone()
 }
 
 pub fn default_db_path() -> PathBuf {
@@ -270,12 +266,37 @@ pub fn config_file_path() -> PathBuf {
     app_data_dir().join("config.json")
 }
 
+/// Benennt eine korrupte config.json um (config.json.bak mit Zeitstempel),
+/// damit sie nicht beim nächsten Speichern überschrieben wird.
+fn quarantine_corrupt_config(path: &Path) {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let bak_path = path.with_extension(format!("json.bak.{stamp}"));
+    if let Err(e) = fs::rename(path, &bak_path) {
+        eprintln!(
+            "WARNUNG: beschädigte Konfig {} konnte nicht gesichert werden: {e}",
+            path.display()
+        );
+    } else {
+        eprintln!(
+            "WARNUNG: beschädigte Konfig gesichert unter {}",
+            bak_path.display()
+        );
+    }
+}
+
 impl AppConfig {
     pub fn load() -> Self {
         let path = config_file_path();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
-                return cfg;
+            match serde_json::from_str::<AppConfig>(&raw) {
+                Ok(cfg) => return cfg,
+                Err(e) => {
+                    eprintln!(
+                        "WARNUNG: Konfig {} ist beschädigt oder unparsebar ({e}); Standardwerte werden geladen.",
+                        path.display()
+                    );
+                    quarantine_corrupt_config(&path);
+                }
             }
         }
         Self::default()
@@ -292,12 +313,83 @@ impl AppConfig {
         // Atomar schreiben (Temp-Datei + Rename), damit ein Absturz während des
         // Schreibens keine korrupte/leere config.json hinterlässt.
         let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, json)
+        let mut tmp_file = fs::File::create(&tmp_path)
             .map_err(|e| format!("Konfig konnte nicht gespeichert werden: {e}"))?;
+        tmp_file
+            .write_all(json.as_bytes())
+            .map_err(|e| format!("Konfig konnte nicht gespeichert werden: {e}"))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("Konfig konnte nicht gespeichert werden: {e}"))?;
+        drop(tmp_file);
         if let Err(e) = fs::rename(&tmp_path, &path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("Konfig konnte nicht gespeichert werden: {e}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_come_from_default_fns() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.theme, default_theme());
+        assert_eq!(cfg.accent, default_accent());
+        assert_eq!(cfg.auto_sync_secs, default_auto_sync_secs());
+        assert_eq!(cfg.show_author, default_show_author());
+        assert!(!cfg.sort_newest_first);
+        assert!(!cfg.show_calendar);
+        assert!(!cfg.show_wiki);
+    }
+
+    #[test]
+    fn enums_default_variants() {
+        assert_eq!(OverviewSort::default(), OverviewSort::NewestFirst);
+        assert_eq!(SearchSort::default(), SearchSort::DateDesc);
+        assert_eq!(BackupSchedule::default(), BackupSchedule::Off);
+    }
+
+    #[test]
+    fn serde_roundtrip_preserves_backup_config() {
+        let cfg = AppConfig::default();
+        let json = serde_json::to_string(&cfg).expect("Serialisierung fehlgeschlagen");
+        let back: AppConfig = serde_json::from_str(&json).expect("Deserialisierung fehlgeschlagen");
+        assert_eq!(back.backup.keep_count, cfg.backup.keep_count);
+        assert_eq!(back.backup.schedule, cfg.backup.schedule);
+        assert_eq!(back.backup.include_db, cfg.backup.include_db);
+        assert_eq!(back.backup.include_settings, cfg.backup.include_settings);
+    }
+
+    #[test]
+    fn corrupt_config_is_quarantined() {
+        let dir = std::env::temp_dir().join(format!("mindgrid_cfg_test_{}", line!()));
+        fs::create_dir_all(&dir).expect("Temp-Verzeichnis fehlgeschlagen");
+        let path = dir.join("config.json");
+        fs::write(&path, "{ \"defekt\": ").expect("Schreiben fehlgeschlagen");
+
+        quarantine_corrupt_config(&path);
+
+        assert!(!path.exists(), "defekte Datei sollte umbenannt sein");
+        let baks: Vec<_> = fs::read_dir(&dir)
+            .expect("Lesen fehlgeschlagen")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.bak")
+            })
+            .collect();
+        assert_eq!(baks.len(), 1, "genau eine Backup-Kopie erwartet");
+        assert!(baks[0]
+            .file_name()
+            .to_string_lossy()
+            .starts_with("config.json.bak.2"));
+
+        // Aufräumen
+        let _ = fs::remove_dir_all(&dir);
     }
 }

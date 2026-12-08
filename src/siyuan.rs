@@ -9,9 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveTime};
 use zip::ZipArchive;
+
+use crate::html::{attr_value, children_of, class_contains, node_name, parse_html, HtmlNode};
 
 /// Ein aus einem SiYuan-Export übernommenes Dokument.
 pub struct SiyuanImportedDoc {
@@ -26,296 +29,6 @@ pub struct SiyuanImportedDoc {
 pub struct SiyuanAttachment {
     pub file_name: String,
     pub data: Vec<u8>,
-}
-
-// ---------------------------------------------------------------------------
-// Minimaler HTML-Parser (Baum aus Elementen und Textknoten)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-enum HtmlNode {
-    Element {
-        name: String,
-        attrs: Vec<(String, String)>,
-        children: Vec<HtmlNode>,
-    },
-    Text(String),
-}
-
-const VOID_ELEMENTS: &[&str] = &["br", "img", "hr", "wbr", "input", "meta", "link", "col"];
-
-fn node_name(node: &HtmlNode) -> Option<&str> {
-    match node {
-        HtmlNode::Element { name, .. } => Some(name),
-        HtmlNode::Text(_) => None,
-    }
-}
-
-fn children_of(node: &HtmlNode) -> &[HtmlNode] {
-    match node {
-        HtmlNode::Element { children, .. } => children,
-        HtmlNode::Text(_) => &[],
-    }
-}
-
-fn attr_value<'a>(node: &'a HtmlNode, key: &str) -> Option<&'a str> {
-    match node {
-        HtmlNode::Element { attrs, .. } => attrs
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str()),
-        HtmlNode::Text(_) => None,
-    }
-}
-
-fn class_contains(node: &HtmlNode, needle: &str) -> bool {
-    attr_value(node, "class")
-        .map(|c| c.split_whitespace().any(|w| w == needle))
-        .unwrap_or(false)
-}
-
-/// Parst HTML in einen Wald von Knoten. Nicht geschlossene Tags werden am
-/// Ende automatisch geschlossen, falsch verschachtelte End-Tags toleriert.
-fn parse_html(input: &str) -> Vec<HtmlNode> {
-    let chars: Vec<char> = input.chars().collect();
-    let mut root: Vec<HtmlNode> = Vec::new();
-    let mut stack: Vec<(String, Vec<(String, String)>, Vec<HtmlNode>)> = Vec::new();
-    let mut text = String::new();
-    let mut pos = 0usize;
-
-    let push_node = |stack: &mut Vec<(String, Vec<(String, String)>, Vec<HtmlNode>)>,
-                     root: &mut Vec<HtmlNode>,
-                     node: HtmlNode| {
-        if let Some((_, _, children)) = stack.last_mut() {
-            children.push(node);
-        } else {
-            root.push(node);
-        }
-    };
-
-    while pos < chars.len() {
-        if chars[pos] == '<' {
-            // Passendes '>' finden (Quotes in Attributen respektieren)
-            let mut end = None;
-            let mut j = pos + 1;
-            let mut quote: Option<char> = None;
-            while j < chars.len() {
-                let c = chars[j];
-                if let Some(q) = quote {
-                    if c == q {
-                        quote = None;
-                    }
-                } else if c == '"' || c == '\'' {
-                    quote = Some(c);
-                } else if c == '>' {
-                    end = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            let Some(end) = end else {
-                text.push('<');
-                pos += 1;
-                continue;
-            };
-            let tag: String = chars[pos + 1..end].iter().collect();
-
-            if tag.starts_with('!') || tag.starts_with('?') {
-                // Kommentar / DOCTYPE überspringen
-                pos = end + 1;
-                continue;
-            }
-
-            if !text.is_empty() {
-                let decoded = decode_entities(&text);
-                push_node(&mut stack, &mut root, HtmlNode::Text(decoded));
-                text.clear();
-            }
-
-            if let Some(rest) = tag.strip_prefix('/') {
-                let name = rest.trim().to_ascii_lowercase();
-                if let Some(idx) = stack.iter().rposition(|(n, _, _)| *n == name) {
-                    // Falsch verschachtelte offene Elemente ebenfalls schließen
-                    while stack.len() > idx + 1 {
-                        let (n, a, ch) = stack.pop().unwrap();
-                        let el = HtmlNode::Element {
-                            name: n,
-                            attrs: a,
-                            children: ch,
-                        };
-                        push_node(&mut stack, &mut root, el);
-                    }
-                    let (n, a, ch) = stack.pop().unwrap();
-                    let el = HtmlNode::Element {
-                        name: n,
-                        attrs: a,
-                        children: ch,
-                    };
-                    push_node(&mut stack, &mut root, el);
-                }
-                pos = end + 1;
-            } else {
-                let self_closing = tag.trim_end().ends_with('/');
-                let trimmed = tag.trim_end().trim_end_matches('/').trim();
-                let (name, attrs) = parse_tag_attrs(trimmed);
-                if VOID_ELEMENTS.contains(&name.as_str()) || self_closing {
-                    let el = HtmlNode::Element {
-                        name,
-                        attrs,
-                        children: Vec::new(),
-                    };
-                    push_node(&mut stack, &mut root, el);
-                } else {
-                    stack.push((name, attrs, Vec::new()));
-                }
-                pos = end + 1;
-            }
-        } else {
-            text.push(chars[pos]);
-            pos += 1;
-        }
-    }
-
-    if !text.is_empty() {
-        let decoded = decode_entities(&text);
-        push_node(&mut stack, &mut root, HtmlNode::Text(decoded));
-    }
-    while let Some((n, a, ch)) = stack.pop() {
-        let el = HtmlNode::Element {
-            name: n,
-            attrs: a,
-            children: ch,
-        };
-        if let Some((_, _, children)) = stack.last_mut() {
-            children.push(el);
-        } else {
-            root.push(el);
-        }
-    }
-    root
-}
-
-/// Zerlegt `name key="value" ...` in Name und Attributliste.
-fn parse_tag_attrs(tag: &str) -> (String, Vec<(String, String)>) {
-    let name_end = tag.find(|c: char| c.is_whitespace()).unwrap_or(tag.len());
-    let name = tag[..name_end].to_ascii_lowercase();
-    let rest: Vec<char> = tag[name_end..].chars().collect();
-    let mut attrs = Vec::new();
-    let mut i = 0usize;
-
-    while i < rest.len() {
-        while i < rest.len() && rest[i].is_whitespace() {
-            i += 1;
-        }
-        let start = i;
-        while i < rest.len() && !rest[i].is_whitespace() && rest[i] != '=' {
-            i += 1;
-        }
-        if start == i {
-            i += 1;
-            continue;
-        }
-        let key: String = rest[start..i].iter().collect::<String>().to_ascii_lowercase();
-        while i < rest.len() && rest[i].is_whitespace() {
-            i += 1;
-        }
-        if i < rest.len() && rest[i] == '=' {
-            i += 1;
-            while i < rest.len() && rest[i].is_whitespace() {
-                i += 1;
-            }
-            let value = if i < rest.len() && (rest[i] == '"' || rest[i] == '\'') {
-                let quote = rest[i];
-                i += 1;
-                let s = i;
-                while i < rest.len() && rest[i] != quote {
-                    i += 1;
-                }
-                let v: String = rest[s..i.min(rest.len())].iter().collect();
-                if i < rest.len() {
-                    i += 1;
-                }
-                v
-            } else {
-                let s = i;
-                while i < rest.len() && !rest[i].is_whitespace() {
-                    i += 1;
-                }
-                rest[s..i].iter().collect()
-            };
-            attrs.push((key, decode_entities(&value)));
-        } else {
-            attrs.push((key, String::new()));
-        }
-    }
-    (name, attrs)
-}
-
-fn strip_invisible(s: &str) -> String {
-    s.chars()
-        .filter(|c| {
-            // C0-Kontrollzeichen verwerfen (z. B. &#0;); \n und \t bleiben.
-            !matches!(c, '\u{200b}' | '\u{feff}' | '\u{200e}' | '\u{200f}')
-                && (!c.is_control() || matches!(c, '\n' | '\t'))
-        })
-        .collect()
-}
-
-fn decode_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return strip_invisible(s);
-    }
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '&' {
-            let mut j = i + 1;
-            while j < chars.len() && j - i < 12 && chars[j] != ';' && chars[j] != '&' {
-                j += 1;
-            }
-            if j < chars.len() && chars[j] == ';' {
-                let entity: String = chars[i + 1..j].iter().collect::<String>().to_ascii_lowercase();
-                let replacement = match entity.as_str() {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "nbsp" => Some(' '),
-                    _ => None,
-                };
-                if let Some(c) = replacement {
-                    out.push(c);
-                    i = j + 1;
-                    continue;
-                }
-                if let Some(hex) = entity.strip_prefix("#x") {
-                    if let Ok(v) = u32::from_str_radix(hex, 16) {
-                        if let Some(c) = char::from_u32(v) {
-                            out.push(c);
-                            i = j + 1;
-                            continue;
-                        }
-                    }
-                } else if let Some(dec) = entity.strip_prefix('#') {
-                    if let Ok(v) = dec.parse::<u32>() {
-                        if let Some(c) = char::from_u32(v) {
-                            out.push(c);
-                            i = j + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-            out.push('&');
-            i += 1;
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    strip_invisible(&out)
 }
 
 // ---------------------------------------------------------------------------
@@ -355,10 +68,7 @@ fn image_markdown(node: &HtmlNode, ctx: &mut ConvertCtx) -> Option<String> {
     Some(format!("![{label}]({})", src.replace('\\', "/")))
 }
 
-fn find_first<'a>(
-    nodes: &'a [HtmlNode],
-    pred: &dyn Fn(&HtmlNode) -> bool,
-) -> Option<&'a HtmlNode> {
+fn find_first<'a>(nodes: &'a [HtmlNode], pred: &dyn Fn(&HtmlNode) -> bool) -> Option<&'a HtmlNode> {
     for n in nodes {
         if pred(n) {
             return Some(n);
@@ -398,27 +108,29 @@ fn inline_md(nodes: &[HtmlNode], ctx: &mut ConvertCtx) -> String {
     for n in nodes {
         match n {
             HtmlNode::Text(t) => out.push_str(&t.replace(['\n', '\r'], " ")),
-            HtmlNode::Element { name, attrs: _, children } => {
-                match name.as_str() {
-                    "br" => out.push('\n'),
-                    "img" => {
-                        if let Some(md) = image_markdown(n, ctx) {
-                            out.push_str(&md);
-                        }
-                    }
-                    "svg" | "use" | "style" | "script" => {}
-                    "a" => {
-                        let href = attr_value(n, "href").unwrap_or("");
-                        let inner = inline_md(children, ctx);
-                        out.push_str(&link_md(href, inner, ctx));
-                    }
-                    _ => {
-                        let data_type = attr_value(n, "data-type").unwrap_or("");
-                        let inner = inline_md(children, ctx);
-                        out.push_str(&wrap_inline(data_type, n, inner, ctx));
+            HtmlNode::Element {
+                name,
+                attrs: _,
+                children,
+            } => match name.as_str() {
+                "br" => out.push('\n'),
+                "img" => {
+                    if let Some(md) = image_markdown(n, ctx) {
+                        out.push_str(&md);
                     }
                 }
-            }
+                "svg" | "use" | "style" | "script" => {}
+                "a" => {
+                    let href = attr_value(n, "href").unwrap_or("");
+                    let inner = inline_md(children, ctx);
+                    out.push_str(&link_md(href, inner, ctx));
+                }
+                _ => {
+                    let data_type = attr_value(n, "data-type").unwrap_or("");
+                    let inner = inline_md(children, ctx);
+                    out.push_str(&wrap_inline(data_type, n, inner, ctx));
+                }
+            },
         }
     }
     out
@@ -614,36 +326,34 @@ fn block_md(node: &HtmlNode, ctx: &mut ConvertCtx, out: &mut String) {
         "NodeIFrame" | "NodeWidget" | "NodeVideo" | "NodeAudio" => {
             // Eingebettete Fremdinhalte werden nicht übernommen.
         }
-        _ => {
-            match name.as_str() {
-                "table" => out.push_str(&table_md(node, ctx)),
-                "img" => {
-                    if let Some(md) = image_markdown(node, ctx) {
-                        out.push_str(&md);
-                        out.push_str("\n\n");
-                    }
+        _ => match name.as_str() {
+            "table" => out.push_str(&table_md(node, ctx)),
+            "img" => {
+                if let Some(md) = image_markdown(node, ctx) {
+                    out.push_str(&md);
+                    out.push_str("\n\n");
                 }
-                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    let level: usize = name[1..].parse().unwrap_or(1);
-                    let txt = inline_md(children, ctx).trim().to_string();
-                    if !txt.is_empty() {
-                        out.push_str(&"#".repeat(level));
-                        out.push(' ');
-                        out.push_str(&txt);
-                        out.push_str("\n\n");
-                    }
-                }
-                "hr" => out.push_str("---\n\n"),
-                "p" => {
-                    let txt = inline_md(children, ctx).trim().to_string();
-                    if !txt.is_empty() {
-                        out.push_str(&txt);
-                        out.push_str("\n\n");
-                    }
-                }
-                _ => blocks_md(children, ctx, out),
             }
-        }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level: usize = name[1..].parse().unwrap_or(1);
+                let txt = inline_md(children, ctx).trim().to_string();
+                if !txt.is_empty() {
+                    out.push_str(&"#".repeat(level));
+                    out.push(' ');
+                    out.push_str(&txt);
+                    out.push_str("\n\n");
+                }
+            }
+            "hr" => out.push_str("---\n\n"),
+            "p" => {
+                let txt = inline_md(children, ctx).trim().to_string();
+                if !txt.is_empty() {
+                    out.push_str(&txt);
+                    out.push_str("\n\n");
+                }
+            }
+            _ => blocks_md(children, ctx, out),
+        },
     }
 }
 
@@ -739,10 +449,7 @@ fn code_content(node: &HtmlNode) -> String {
                 }
                 for (idx, child) in children.iter().enumerate() {
                     collect(child, out, false);
-                    if top_level
-                        && idx + 1 < children.len()
-                        && node_name(child) == Some("div")
-                    {
+                    if top_level && idx + 1 < children.len() && node_name(child) == Some("div") {
                         out.push('\n');
                     }
                 }
@@ -869,8 +576,13 @@ fn date_time_from_zip_path(entry_name: &str) -> Option<(NaiveDate, Option<NaiveT
 
 fn first_heading_text(parsed: &[HtmlNode]) -> Option<String> {
     let heading = find_first(parsed, &|n| {
-        attr_value(n, "data-type").unwrap_or("").starts_with("NodeHeading")
-            || matches!(node_name(n), Some("h1") | Some("h2") | Some("h3"))
+        attr_value(n, "data-type")
+            .unwrap_or("")
+            .starts_with("NodeHeading")
+            || node_name(n)
+                .and_then(|name| name.strip_prefix('h'))
+                .and_then(|rest| rest.parse::<usize>().ok())
+                .is_some_and(|level| (1..=6).contains(&level))
     })?;
     let text = plain_text(children_of(heading)).trim().to_string();
     if text.is_empty() {
@@ -902,13 +614,13 @@ fn asset_basename(path: &str) -> &str {
 fn resolve_asset_data<'a>(
     asset: &str,
     doc_root: &str,
-    by_path: &'a BTreeMap<String, Vec<u8>>,
-    by_base: &'a BTreeMap<String, Vec<u8>>,
+    by_path: &'a BTreeMap<String, Arc<Vec<u8>>>,
+    by_base: &'a BTreeMap<String, Arc<Vec<u8>>>,
 ) -> Option<&'a [u8]> {
     let path = asset.replace('\\', "/");
     let path = path.trim_start_matches("./");
     if let Some(data) = by_path.get(path) {
-        return Some(data);
+        return Some(data.as_slice());
     }
     if !doc_root.is_empty() {
         if let Some(data) = by_path.get(&format!("{doc_root}/{path}")) {
@@ -994,8 +706,7 @@ pub fn import_siyuan_zip<R: Read + Seek>(
             .unwrap_or("");
         let (date, time) = parse_siyuan_timestamp(created)
             .or_else(|| {
-                date_time_from_zip_path(&entry_name)
-                    .map(|(d, t)| (d, t.unwrap_or(fallback_time)))
+                date_time_from_zip_path(&entry_name).map(|(d, t)| (d, t.unwrap_or(fallback_time)))
             })
             .unwrap_or((fallback_date, fallback_time));
 
@@ -1031,11 +742,8 @@ pub fn import_siyuan_zip<R: Read + Seek>(
         });
     }
 
-    if skipped > 0 {
-        eprintln!(
-            "SiYuan-Import: {skipped} Eintrag/Einträge übersprungen (defektes JSON oder leerer Inhalt)."
-        );
-    }
+    // Übersprungene Dokumente sind über den Rückgabewert `skipped` sichtbar;
+    // keine zusätzliche Ausgabe auf stderr.
 
     if docs.is_empty() {
         return Ok((Vec::new(), skipped));
@@ -1045,8 +753,10 @@ pub fn import_siyuan_zip<R: Read + Seek>(
     // vollen relativen Pfad (exakt bzw. mit dem Wurzelordner des Dokuments,
     // dann Suffix-Match), sonst Fallback auf den Basename — so bekommen
     // Namenskollisionen in verschiedenen Ordnern nicht still das falsche Bild.
-    let mut asset_by_path: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut asset_by_base: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    // Die Bilddaten liegen als Arc in beiden Maps, statt dreifach kopiert
+    // zu werden (Map-Eintraege teilen sich einen Puffer).
+    let mut asset_by_path: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
+    let mut asset_by_base: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
@@ -1066,7 +776,8 @@ pub fn import_siyuan_zip<R: Read + Seek>(
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)
             .map_err(|e| format!("Anhang '{entry_name}' konnte nicht gelesen werden: {e}"))?;
-        asset_by_path.insert(normalized.clone(), buf.clone());
+        let buf = Arc::new(buf);
+        asset_by_path.insert(normalized.clone(), Arc::clone(&buf));
         asset_by_base.entry(base).or_insert(buf);
     }
 
@@ -1079,11 +790,7 @@ pub fn import_siyuan_zip<R: Read + Seek>(
             }
         }
         let segments: Vec<&str> = doc.entry_name.split(['/', '\\']).collect();
-        let doc_root = if segments.len() > 1 {
-            segments[0]
-        } else {
-            ""
-        };
+        let doc_root = if segments.len() > 1 { segments[0] } else { "" };
         let mut attachments = Vec::new();
         let mut seen = BTreeSet::new();
         for asset in &doc.assets {
@@ -1107,7 +814,7 @@ pub fn import_siyuan_zip<R: Read + Seek>(
         });
     }
 
-    result.sort_by(|a, b| (a.date, a.time).cmp(&(b.date, b.time)));
+    result.sort_by_key(|n| (n.date, n.time));
     Ok((result, skipped))
 }
 
@@ -1128,7 +835,13 @@ mod tests {
 
     #[test]
     fn test_paragraph_heading_inline() {
-        let html = r#"<div data-node-id="1" data-type="NodeParagraph" class="p"><div contenteditable="true" spellcheck="false">Hallo <span data-type="strong">Welt</span> und <span data-type="code">Code</span> und <span data-type="em">kursive</span> Sache</div><div class="protyle-attr" contenteditable="false">​</div></div><div data-node-id="2" data-type="NodeHeading" data-subtype="h2" class="h2"><div contenteditable="true" spellcheck="false">Überschrift</div><div class="protyle-attr">​</div></div>"#;
+        let html = concat!(
+            r#"<div data-node-id="1" data-type="NodeParagraph" class="p"><div contenteditable="true" spellcheck="false">Hallo <span data-type="strong">Welt</span> und <span data-type="code">Code</span> und <span data-type="em">kursive</span> Sache</div><div class="protyle-attr" contenteditable="false">"#,
+            "\u{200b}",
+            r#"</div></div><div data-node-id="2" data-type="NodeHeading" data-subtype="h2" class="h2"><div contenteditable="true" spellcheck="false">Überschrift</div><div class="protyle-attr">"#,
+            "\u{200b}",
+            r#"</div></div>"#,
+        );
         let (md, assets) = convert(html);
         assert!(md.contains("Hallo **Welt** und `Code` und *kursive* Sache"));
         assert!(md.contains("## Überschrift"));
@@ -1148,9 +861,13 @@ mod tests {
 
     #[test]
     fn test_code_block_with_language() {
-        let html = r#"<div data-node-id="3" data-type="NodeCodeBlock" class="code-block"><div class="protyle-action code-block__action"><span class="protyle-action__language">rust</span><span class="fn__flex-1"></span></div><div class="hljs"><div><span class="language-rust">fn main() {
+        let html = concat!(
+            r#"<div data-node-id="3" data-type="NodeCodeBlock" class="code-block"><div class="protyle-action code-block__action"><span class="protyle-action__language">rust</span><span class="fn__flex-1"></span></div><div class="hljs"><div><span class="language-rust">fn main() {
     println!("Hi");
-}</span></div></div><div class="protyle-attr">​</div></div>"#;
+}</span></div></div><div class="protyle-attr">"#,
+            "\u{200b}",
+            r#"</div></div>"#
+        );
         let (md, _) = convert(html);
         assert!(md.contains("```rust"));
         assert!(md.contains("fn main() {"));
@@ -1280,7 +997,11 @@ mod tests {
 
     #[test]
     fn test_entities_and_zero_width() {
-        let html = r#"<div data-type="NodeParagraph" class="p"><div contenteditable="true">&lt;a&gt; &amp; &quot;b&quot; &#65;&nbsp;X​</div></div>"#;
+        let html = concat!(
+            r#"<div data-type="NodeParagraph" class="p"><div contenteditable="true">&lt;a&gt; &amp; &quot;b&quot; &#65;&nbsp;X"#,
+            "\u{200b}",
+            r#"</div></div>"#,
+        );
         let (md, _) = convert(html);
         assert!(md.contains("<a> & \"b\" A X"));
     }
@@ -1289,8 +1010,7 @@ mod tests {
         let mut buf = Cursor::new(Vec::new());
         {
             let mut zip = ZipWriter::new(&mut buf);
-            let opts = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Deflated);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
             let doc1 = r#"{"ID":"20240102103000-abc","Created":"20240102103000","Updated":"20240102103000","Type":"NodeDocument","Content":"<div data-type=\"NodeParagraph\" class=\"p\"><div contenteditable=\"true\">Erstes Dokument mit <span data-type=\"strong\">Bet</span>onung</div></div>"}"#;
             zip.start_file("Notizbuch/20240102103000-abc/20240102103000-abc.sy", opts)
@@ -1312,12 +1032,35 @@ mod tests {
     }
 
     #[test]
+    fn test_first_heading_text_accepts_h4_to_h6() {
+        // Dokumente, die mit h4-h6 beginnen, liefern ebenfalls einen Titel,
+        // damit kein Doppeltitel erzeugt wird.
+        for (tag, subtype) in [("h4", "h4"), ("h5", "h5"), ("h6", "h6")] {
+            let html = format!(
+                r#"<div data-type="NodeHeading" data-subtype="{subtype}" class="{subtype}"><div contenteditable="true">Tiefe Überschrift</div></div>"#
+            );
+            let parsed = parse_html(&html);
+            assert_eq!(
+                first_heading_text(&parsed).as_deref(),
+                Some("Tiefe Überschrift"),
+                "data-subtype {subtype} wird nicht erkannt"
+            );
+            let parsed_tag = parse_html(&format!("<{tag}>Via Tag</{tag}>"));
+            assert_eq!(
+                first_heading_text(&parsed_tag).as_deref(),
+                Some("Via Tag"),
+                "Tag {tag} wird nicht erkannt"
+            );
+        }
+    }
+
+    #[test]
     fn test_zip_import_end_to_end() {
         let bytes = make_siyuan_zip();
         let fallback = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
         let fallback_time = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
-        let (docs, _) = import_siyuan_zip(Cursor::new(&bytes), fallback, fallback_time)
-            .expect("import");
+        let (docs, _) =
+            import_siyuan_zip(Cursor::new(&bytes), fallback, fallback_time).expect("import");
 
         assert_eq!(docs.len(), 2);
         // chronologisch sortiert
@@ -1466,9 +1209,6 @@ mod tests {
         )
         .expect("import");
         assert_eq!(docs2.len(), 1);
-        assert_eq!(docs2[0]
-            .content
-            .matches("# Schon drin")
-            .count(), 1);
+        assert_eq!(docs2[0].content.matches("# Schon drin").count(), 1);
     }
 }
