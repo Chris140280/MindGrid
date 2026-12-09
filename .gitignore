@@ -4,6 +4,13 @@
 /dist
 *.exe
 
+# Nutzerdaten (Datenbank/Backups), falls die App mit relativen Pfaden getestet wird
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+backups/
+
 # IDE / Editor
 .vs/
 .vscode/

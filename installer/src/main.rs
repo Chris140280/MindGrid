@@ -11,6 +11,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const APP_EXE: &[u8] = include_bytes!("../../target/release/mindgrid.exe");
 const LICENSE_TXT: &[u8] = include_bytes!("../../LICENSE");
 const README_MD: &[u8] = include_bytes!("../../README.md");
+const THIRD_PARTY_LICENSES_MD: &[u8] = include_bytes!("../../THIRD_PARTY_LICENSES.md");
 
 const APP_VERSION: &str = "1.1.3";
 const UNINSTALL_REG_KEY: &str =
@@ -94,6 +95,10 @@ impl SetupApp {
 
         let _ = fs::write(target_dir.join("LICENSE.txt"), LICENSE_TXT);
         let _ = fs::write(target_dir.join("README.md"), README_MD);
+        let _ = fs::write(
+            target_dir.join("THIRD_PARTY_LICENSES.md"),
+            THIRD_PARTY_LICENSES_MD,
+        );
 
         let uninstall_exe = target_dir.join("uninstall.exe");
         if let Ok(current_exe) = std::env::current_exe() {
