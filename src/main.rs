@@ -4,13 +4,11 @@ mod backup;
 mod code_editor;
 mod config;
 mod db;
-mod html;
 mod icons;
 mod markdown;
 mod models;
 #[cfg(test)]
 mod repro_tests;
-mod siyuan;
 mod theme;
 mod ui;
 mod update;

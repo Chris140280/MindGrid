@@ -1779,103 +1779,6 @@ impl MindGridApp {
         }
     }
 
-    fn handle_import_siyuan_zip(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("SiYuan-Export (.sy.zip)", &["zip"])
-            .pick_file()
-        {
-            let file = match fs::File::open(&path) {
-                Ok(f) => f,
-                Err(e) => {
-                    self.set_status(format!("Datei konnte nicht geöffnet werden: {e}"), true);
-                    return;
-                }
-            };
-            let now_time = Local::now().time();
-            // ZIP als Stream (Read+Seek) verarbeiten statt das komplette
-            // Archiv in den RAM zu lesen.
-            let (docs, skipped) =
-                match crate::siyuan::import_siyuan_zip(file, self.selected_date, now_time) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        self.set_status(e, true);
-                        return;
-                    }
-                };
-            if docs.is_empty() {
-                self.set_status(
-                    "Keine SiYuan-Dokumente (.sy-Dateien) im Archiv gefunden.",
-                    true,
-                );
-                return;
-            }
-
-            let author = self.current_author.clone();
-            let Some(db) = self.db.as_mut() else {
-                self.set_status("Keine Datenbankverbindung aktiv.", true);
-                return;
-            };
-            let mut notes_ok = 0usize;
-            let mut attachments_ok = 0usize;
-            let mut failures: Vec<String> = Vec::new();
-            // Dokumente ohne Anhänge über den Batch-Insert einspielen (der
-            // Batch liefert keine Notiz-IDs); mit Anhängen einzeln, damit die
-            // Anhänge der Notiz-ID zugeordnet werden können.
-            let mut plain_entries: Vec<ImportedNote> = Vec::new();
-            let mut with_attachments: Vec<crate::siyuan::SiyuanImportedDoc> = Vec::new();
-            for doc in docs {
-                if doc.attachments.is_empty() {
-                    plain_entries.push(ImportedNote {
-                        date: doc.date,
-                        time: doc.time,
-                        symbol: "📝".to_string(),
-                        author: author.clone(),
-                        body: doc.content,
-                    });
-                } else {
-                    with_attachments.push(doc);
-                }
-            }
-            if !plain_entries.is_empty() {
-                match db.insert_notes_batch(&plain_entries, &author) {
-                    Ok(n) => notes_ok += n,
-                    Err(e) => failures.push(e),
-                }
-            }
-            for doc in &with_attachments {
-                match db.insert_note(doc.date, doc.time, "📝", &doc.content, &author, "") {
-                    Ok(note_id) => {
-                        notes_ok += 1;
-                        for att in &doc.attachments {
-                            let kind = AttachmentKind::from_file_name(&att.file_name);
-                            match db.add_attachment(note_id, &att.file_name, kind, &att.data) {
-                                Ok(_) => attachments_ok += 1,
-                                Err(e) => failures.push(e),
-                            }
-                        }
-                    }
-                    Err(e) => failures.push(e),
-                }
-            }
-            self.refresh_all();
-            let mut msg = format!(
-                "{notes_ok} SiYuan-Notiz(en) aus {} importiert, {attachments_ok} Anhang/Anhänge übernommen.",
-                path.display()
-            );
-            if skipped > 0 {
-                msg.push_str(&format!(
-                    " {skipped} Eintrag/Einträge übersprungen (defektes JSON oder leerer Inhalt)."
-                ));
-            }
-            if failures.is_empty() {
-                let is_warning = skipped > 0;
-                self.set_status(msg, is_warning);
-            } else {
-                self.set_status(format!("{msg} Fehler: {}", failures.join("; ")), true);
-            }
-        }
-    }
-
     fn check_periodic_sync(&mut self, ctx: &egui::Context) {
         if let Some((_, _, when)) = &self.status_message {
             let elapsed = when.elapsed();
@@ -2214,14 +2117,6 @@ impl MindGridApp {
                         .clicked()
                     {
                         self.handle_import_md_or_zip();
-                    }
-                    if icon_button(ui, p, UiIcon::Database, 18.0, "SiYuan .sy.zip", false)
-                        .on_hover_text(
-                            "SiYuan-Export (.sy.zip) importieren: Dokumente werden als Markdown-Notizen übernommen, Bilder als Anhänge",
-                        )
-                        .clicked()
-                    {
-                        self.handle_import_siyuan_zip();
                     }
                     if icon_button(ui, p, UiIcon::ExportDay, 18.0, "Tag .md", false).clicked() {
                         self.handle_export_day();
@@ -6123,8 +6018,8 @@ impl MindGridApp {
             ),
             (
                 "Import und Export",
-                "Import: Markdown-/Textdateien (.md, .txt) und ZIP-Archive mit .md-Dateien, \
-                 außerdem SiYuan-Exporte (.sy.zip) inklusive Bilder. Export: einzelner Tag \
+                "Import: Markdown-/Textdateien (.md, .txt) und ZIP-Archive mit .md-Dateien. \
+                 Export: einzelner Tag \
                  (Tag .md), alle Notizen (Alle .md) oder alle Notizen als ZIP-Archiv \
                  (Alle .zip).",
             ),
