@@ -2065,76 +2065,6 @@ impl MindGridApp {
                         self.refresh_wiki();
                     }
 
-                    ui.separator();
-                    ui.label(RichText::new("Design:").size(13.0).color(p.text_muted));
-                    let mut theme_changed = false;
-                    egui::ComboBox::from_id_salt("theme_combo")
-                        .selected_text(self.config.theme.label())
-                        .show_ui(ui, |ui| {
-                            for &t in ThemeId::ALL {
-                                if ui
-                                    .selectable_value(&mut self.config.theme, t, t.label())
-                                    .changed()
-                                {
-                                    theme_changed = true;
-                                }
-                            }
-                        });
-
-                    for &acc in AccentId::ALL {
-                        let selected = self.config.accent == acc;
-                        let diameter = if selected { 18.0 } else { 14.5 };
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                        if resp.hovered() && !selected {
-                            ui.painter().circle_stroke(
-                                rect.center(),
-                                diameter * 0.5 + 2.5,
-                                Stroke::new(1.5_f32, p.border),
-                            );
-                        }
-                        ui.painter()
-                            .circle_filled(rect.center(), diameter * 0.5, acc.color());
-                        if selected {
-                            ui.painter().circle_stroke(
-                                rect.center(),
-                                diameter * 0.5 + 2.5,
-                                Stroke::new(1.8_f32, p.text_primary),
-                            );
-                        }
-                        if resp.on_hover_text(acc.label()).clicked() {
-                            self.config.accent = acc;
-                            theme_changed = true;
-                        }
-                    }
-                    if theme_changed {
-                        self.save_config_with_status();
-                    }
-
-                    ui.separator();
-                    if icon_button(ui, p, UiIcon::Import, 18.0, "Import .md/.zip", false)
-                        .on_hover_text(
-                            "Markdown-Dateien (.md, .txt) oder ZIP-Archive mit .md-Dateien importieren",
-                        )
-                        .clicked()
-                    {
-                        self.handle_import_md_or_zip();
-                    }
-                    if icon_button(ui, p, UiIcon::ExportDay, 18.0, "Tag .md", false).clicked() {
-                        self.handle_export_day();
-                    }
-                    if icon_button(ui, p, UiIcon::ExportAll, 18.0, "Alle .md", false).clicked() {
-                        self.handle_export_all();
-                    }
-                    if icon_button(ui, p, UiIcon::ExportZip, 18.0, "Alle .zip", false)
-                        .on_hover_text(
-                            "Alle Notizen als einzelne .md-Dateien in einem ZIP-Archiv exportieren",
-                        )
-                        .clicked()
-                    {
-                        self.handle_export_zip();
-                    }
-
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(ui, p, UiIcon::Help, 18.0, "Hilfe", false)
                             .on_hover_text("Hilfethemen, Changelog und Lizenz")
@@ -5853,6 +5783,76 @@ impl MindGridApp {
                 });
 
                     }
+                    SettingsTab::ImportExport => {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Import")
+                                .size(15.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        if icon_button(
+                            ui,
+                            p,
+                            UiIcon::Import,
+                            17.0,
+                            "Markdown importieren...",
+                            false,
+                        )
+                        .on_hover_text(
+                            "Markdown-Dateien (.md, .txt) oder ZIP-Archive mit .md-Dateien importieren",
+                        )
+                        .clicked()
+                        {
+                            self.handle_import_md_or_zip();
+                        }
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Export")
+                                .size(15.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if icon_button(ui, p, UiIcon::ExportDay, 17.0, "Tag .md", false)
+                                .on_hover_text(
+                                    "Notizen des ausgewählten Tages als Markdown-Datei exportieren",
+                                )
+                                .clicked()
+                            {
+                                self.handle_export_day();
+                            }
+                            if icon_button(ui, p, UiIcon::ExportAll, 17.0, "Alle .md", false)
+                                .on_hover_text(
+                                    "Alle Notizen als einzelne Markdown-Dateien exportieren",
+                                )
+                                .clicked()
+                            {
+                                self.handle_export_all();
+                            }
+                            if icon_button(ui, p, UiIcon::ExportZip, 17.0, "Alle .zip", false)
+                                .on_hover_text(
+                                    "Alle Notizen als einzelne .md-Dateien in einem ZIP-Archiv exportieren",
+                                )
+                                .clicked()
+                            {
+                                self.handle_export_zip();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "\u{201e}Tag .md\u{201c} exportiert die Notizen des ausgewählten Tages, \u{201e}Alle\u{201c} exportiert sämtliche Notizen.",
+                            )
+                            .size(12.0)
+                            .color(p.text_muted),
+                        );
+                    }
                     SettingsTab::Design => {
                         ui.add_space(4.0);
                         let mut design_changed = false;
@@ -6066,6 +6066,7 @@ enum SettingsTab {
     Database,
     Sync,
     Backup,
+    ImportExport,
     Design,
     Updates,
 }
@@ -6075,6 +6076,7 @@ impl SettingsTab {
         (SettingsTab::Database, "Datenbank"),
         (SettingsTab::Sync, "Sync"),
         (SettingsTab::Backup, "Backup"),
+        (SettingsTab::ImportExport, "Import/Export"),
         (SettingsTab::Design, "Design"),
         (SettingsTab::Updates, "Updates"),
     ];
@@ -6252,6 +6254,13 @@ impl MindGridApp {
         ui.add_space(6.0);
 
         for (version, entries) in [
+            (
+                "1.1.5",
+                &[
+                    "Geändert: Import und Export sind jetzt im Reiter \\u{201e}Import/Export\\u{201c} des Einstellungs-Fensters statt in der Kopfzeile.",
+                    "Aufgeräumt: Die obere Leiste zeigt nur noch Heute, Ansicht-Umschalter sowie Hilfe und Einstellungen — die Design-Auswahl gibt es im Reiter \\u{201e}Design\\u{201c}.",
+                ][..],
+            ),
             (
                 "1.1.4",
                 &[
