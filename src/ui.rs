@@ -6255,6 +6255,13 @@ impl MindGridApp {
 
         for (version, entries) in [
             (
+                "1.1.7",
+                &[
+                    "Neu: Der Installer legt den Abhängigkeits-Lizenzbericht (THIRD_PARTY_LICENSES.md) neben LICENSE.txt und README.md im Programmordner ab.",
+                    "Geändert: Copyright-Jahr in der Lizenz korrigiert; .gitignore schützt künftig vor versehentlich committeten Nutzerdaten.",
+                ][..],
+            ),
+            (
                 "1.1.6",
                 &[
                     "Neu: UI- und Notiz-Symbole stammen jetzt aus dem Open-Source-Icon-Set Lucide (ISC-Lizenz) — als eingebetteter Icon-Font bleiben sie bei jeder Auflösung und Skalierung scharf.",
