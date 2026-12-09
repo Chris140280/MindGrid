@@ -12,7 +12,7 @@ const APP_EXE: &[u8] = include_bytes!("../../target/release/mindgrid.exe");
 const LICENSE_TXT: &[u8] = include_bytes!("../../LICENSE");
 const README_MD: &[u8] = include_bytes!("../../README.md");
 
-const APP_VERSION: &str = "1.1.2";
+const APP_VERSION: &str = "1.1.3";
 const UNINSTALL_REG_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\MindGrid";
 const LEGACY_UNINSTALL_REG_KEY: &str =

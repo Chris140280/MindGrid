@@ -1,6 +1,6 @@
 [package]
 name = "mindgrid-setup"
-version = "1.1.2"
+version = "1.1.3"
 edition = "2021"
 authors = ["CHFDev (Christian Franke)"]
 description = "Windows 11 x64 Setup-Assistent für MindGrid"

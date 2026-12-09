@@ -6074,6 +6074,14 @@ impl MindGridApp {
 
         for (version, entries) in [
             (
+                "1.1.3",
+                &[
+                    "Neu: Einfügen-Button im Notiz-Editor-Fenster (Text aus der Zwischenablage, Bilder werden als Anhang übernommen).",
+                    "Neu: Update-Prüfung — sucht manuell über \\u{201e}Jetzt prüfen\\u{201c} oder wahlweise beim Start nach neuen Releases auf GitHub und verlinkt die Release-Seite.",
+                    "Entfernt: Import von SiYuan-Exporten (.sy.zip) — der Markdown-Import (.md/.txt/.zip) bleibt unverändert.",
+                ][..],
+            ),
+            (
                 "1.1.2",
                 &[
                     "Fix: Hilfe-Modal ist wieder scrollbar (egui-Fix #901, Text wurde unten abgeschnitten).",
