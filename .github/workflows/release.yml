@@ -60,7 +60,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/mindgrid.exe dist/
-          Copy-Item installer/target/release/mindgrid-setup.exe dist/
+          Copy-Item target/release/mindgrid-setup.exe dist/
           Get-ChildItem dist
 
       - name: GitHub Release erstellen
