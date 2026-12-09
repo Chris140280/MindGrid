@@ -6255,6 +6255,13 @@ impl MindGridApp {
 
         for (version, entries) in [
             (
+                "1.1.6",
+                &[
+                    "Neu: UI- und Notiz-Symbole stammen jetzt aus dem Open-Source-Icon-Set Lucide (ISC-Lizenz) — als eingebetteter Icon-Font bleiben sie bei jeder Auflösung und Skalierung scharf.",
+                    "Geändert: Symbole sind jetzt einfarbig im Lucide-Stil; die bisherigen Icon-Farben (blau, rot, bernstein, grün, indigo) bleiben als Grundfarben erhalten.",
+                ][..],
+            ),
+            (
                 "1.1.5",
                 &[
                     "Geändert: Import und Export sind jetzt im Reiter \\u{201e}Import/Export\\u{201c} des Einstellungs-Fensters statt in der Kopfzeile.",

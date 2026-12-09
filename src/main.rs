@@ -104,6 +104,9 @@ fn configure_windows_fonts(ctx: &egui::Context) {
         }
     }
 
+    // Icon-Font (Lucide-Subset) für die UI-Symbole registrieren.
+    icons::add_icon_font(&mut fonts);
+
     ctx.set_fonts(fonts);
 }
 

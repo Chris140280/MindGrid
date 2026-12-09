@@ -1,6 +1,6 @@
 # Third-Party-Lizenzen (Abhängigkeits-Lizenzbericht)
 
-Erstellt mit `cargo-license 0.7.0` (`cargo license --avoid-build-deps --avoid-dev-deps`) für MindGrid v1.1.5 — App und Installer, alle direkten und transitiven Abhängigkeiten.
+Erstellt mit `cargo-license 0.7.0` (`cargo license --avoid-build-deps --avoid-dev-deps`) für MindGrid v1.1.6 — App und Installer, alle direkten und transitiven Abhängigkeiten.
 
 **401 Crates** insgesamt. Die Verteilung ist unten nach Lizenz gruppiert; es gibt keine starken Copyleft-Lizenzen (GPL/AGPL). Drei Details zur Einordnung: `r-efi` bietet optional LGPL-2.1 an, steht aber alternativ unter MIT/Apache-2.0 (gewählt wird hier die MIT-Option); `option-ext` und `webpki-roots` stehen unter MPL-2.0 (dateiweises Copyleft, uneingeschränkte Nutzung und Weitergabe erlaubt); `epaint_default_fonts` bündelt Schriften unter OFL-1.1 und Ubuntu-font-1.0.
 
@@ -538,6 +538,7 @@ Erstellt mit `cargo-license 0.7.0` (`cargo license --avoid-build-deps --avoid-de
 
 ## Hinweise
 
+- UI- und Notiz-Symbole stammen aus dem Open-Source-Set **Lucide** (https://lucide.dev, ISC-Lizenz, © Lucide Contributors); eingebettet als reduzierter Icon-Font `assets/lucide-subset.ttf` (44 Glyphen).
 - Crates ohne `license`-Metadaten tragen ihre Lizenz in einer eigenen Datei; die jeweils verlinkte Lizenzdatei im Crate-Archiv ist maßgeblich.
 - Die SQLite-Engine (über `rusqlite`/`libsqlite3-sys` gebündelt) ist Public Domain.
 - Eigenen Code (App, Installer, Assets, CI) deckt die Datei `LICENSE` (MIT) ab.

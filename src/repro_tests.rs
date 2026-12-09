@@ -156,6 +156,11 @@ fn old_pattern_loses_button_click() {
 #[test]
 fn editor_window_shrinks_and_stays_shrunk() {
     let ctx = egui::Context::default();
+    // UI-Symbole nutzen die Lucide-Icon-Familie; ohne Registrierung paniziert
+    // epaint beim ersten Icon-Text ("not bound to any fonts").
+    let mut fonts = egui::FontDefinitions::default();
+    crate::icons::add_icon_font(&mut fonts);
+    ctx.set_fonts(fonts);
     let mut last_rect = egui::Rect::NOTHING;
     let mut initial_height = f32::NAN;
 
