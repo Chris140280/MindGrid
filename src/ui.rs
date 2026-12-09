@@ -5891,6 +5891,14 @@ impl MindGridApp {
 
         for (version, entries) in [
             (
+                "1.1.2",
+                &[
+                    "Fix: Hilfe-Modal ist wieder scrollbar (egui-Fix #901, Text wurde unten abgeschnitten).",
+                    "Fix: mehrere Datenverlust-Befunde beseitigt (Paste-Bild beim Bearbeiten, Markdown-Preamble, Thematic Break, leere Uhrzeit, Attachment-Refs, Wiki-Löschen).",
+                    "Fix: Datenbank verbessert (title_lower-Migration, Batch-Anhang-Query, einheitliche updated_at-Formate, Umlaut-Suche) und Parser erweitert (HTML-Entitäten, h1–h6, Blockzustände über Zeilengrenzen).",
+                ][..],
+            ),
+            (
                 "1.1.1",
                 &[
                     "Neu: Hilfe-Dialog mit Hilfethemen, Changelog und Lizenzinformationen (über den \u{201e}?\u{201c}-Button oben rechts).",
