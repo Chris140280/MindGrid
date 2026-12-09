@@ -90,6 +90,30 @@ fn default_backup_keep() -> u32 {
     10
 }
 
+/// Wann das Programm nach neuen Releases auf GitHub suchen soll.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateCheckMode {
+    /// Nie automatisch; nur manuell über „Jetzt prüfen“ in den Einstellungen.
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    /// Beim Programmstart im Hintergrund prüfen.
+    #[serde(rename = "startup")]
+    Startup,
+}
+
+impl UpdateCheckMode {
+    pub const ALL: &'static [UpdateCheckMode] =
+        &[UpdateCheckMode::Off, UpdateCheckMode::Startup];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            UpdateCheckMode::Off => "Aus",
+            UpdateCheckMode::Startup => "Beim Start",
+        }
+    }
+}
+
 /// Zeitplan für automatische Backups.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BackupSchedule {
@@ -203,6 +227,9 @@ pub struct AppConfig {
     pub show_wiki: bool,
     #[serde(default)]
     pub backup: BackupConfig,
+    /// Automatische Suche nach neuen Programm-Releases auf GitHub.
+    #[serde(default)]
+    pub update_check: UpdateCheckMode,
 }
 
 impl Default for AppConfig {
@@ -219,6 +246,7 @@ impl Default for AppConfig {
             show_calendar: false,
             show_wiki: false,
             backup: BackupConfig::default(),
+            update_check: UpdateCheckMode::default(),
         }
     }
 }

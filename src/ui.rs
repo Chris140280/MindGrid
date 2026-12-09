@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use crate::backup::{self, BackupSelection};
 use crate::code_editor::{self, CodeColors};
-use crate::config::{config_file_path, AppConfig, BackupSchedule, OverviewSort, SearchSort};
+use crate::config::{
+    config_file_path, AppConfig, BackupSchedule, OverviewSort, SearchSort, UpdateCheckMode,
+};
 use crate::db::NoteDb;
 use crate::icons::{paint_symbol_icon, paint_ui_icon, UiIcon};
 use crate::markdown::{
@@ -23,6 +25,7 @@ use crate::models::{
     AttachmentKind, DaySummary, Note, SYMBOLS,
 };
 use crate::theme::{apply_theme, AccentId, ThemeId, ThemePalette};
+use crate::update::{self, ReleaseInfo, UpdateError};
 
 pub struct MindGridApp {
     config: AppConfig,
@@ -134,6 +137,13 @@ pub struct MindGridApp {
     show_editor_window: bool,
     editor_window_target: Option<EditorWindowTarget>,
     editor_window_maximized: bool,
+
+    // Update-Prüfung (GitHub-Releases)
+    update_checking: bool,
+    update_receiver:
+        Option<std::sync::mpsc::Receiver<Result<ReleaseInfo, UpdateError>>>,
+    update_result: Option<Result<ReleaseInfo, UpdateError>>,
+    show_update_dialog: bool,
 }
 
 /// Ziel des frei vergrößerbaren Notiz-Editor-Fensters.
@@ -279,15 +289,98 @@ impl MindGridApp {
             show_editor_window: false,
             editor_window_target: None,
             editor_window_maximized: false,
+            update_checking: false,
+            update_receiver: None,
+            update_result: None,
+            show_update_dialog: false,
         };
 
         let db_path = app.config.db_path.clone();
         app.connect_db(&db_path);
+        if app.config.update_check == UpdateCheckMode::Startup {
+            app.start_update_check();
+        }
         app
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_message = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    /// Startet die Release-Prüfung auf GitHub in einem Hintergrund-Thread.
+    /// Ein bereits laufender Check wird nicht erneut gestartet.
+    fn start_update_check(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.update_checking = true;
+        self.update_receiver = Some(receiver);
+        std::thread::spawn(move || {
+            let result = update::fetch_latest_release();
+            // Ein fehlgeschlagener Send bedeutet, dass die App inzwischen
+            // geschlossen wurde — dann interessiert das Ergebnis nicht mehr.
+            let _ = sender.send(result);
+        });
+    }
+
+    /// Nimmt das Ergebnis eines laufenden Update-Checks ab, falls fertig.
+    /// Solange der Check läuft, sorgt ein repaint-timer dafür, dass das
+    /// Ergebnis auch bei sonst inaktiver Oberfläche bald erscheint.
+    fn poll_update_check(&mut self, ctx: &egui::Context) {
+        if !self.update_checking {
+            return;
+        }
+        let result = match self.update_receiver.as_ref() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                    None
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(UpdateError::Http(
+                        "Update-Prüfung wurde unerwartet abgebrochen.".into(),
+                    )))
+                }
+            },
+            None => None,
+        };
+        if let Some(result) = result {
+            self.update_checking = false;
+            self.update_receiver = None;
+            match &result {
+                Ok(release) => {
+                    if update::is_newer(&release.version, update::CURRENT_VERSION) {
+                        self.show_update_dialog = true;
+                        self.set_status(
+                            format!(
+                                "Update verfügbar: Version {} (aktuell: {})",
+                                release.version,
+                                update::CURRENT_VERSION
+                            ),
+                            false,
+                        );
+                    } else {
+                        self.set_status(
+                            format!(
+                                "MindGrid {} ist aktuell (neuestes Release: {}).",
+                                update::CURRENT_VERSION, release.version
+                            ),
+                            false,
+                        );
+                    }
+                }
+                Err(UpdateError::Http(msg)) => {
+                    self.set_status(
+                        format!("Update-Prüfung fehlgeschlagen: {msg}"),
+                        true,
+                    );
+                }
+                Err(UpdateError::NoRelease) => {}
+            }
+            self.update_result = Some(result);
+        }
     }
 
     /// Speichert die Konfiguration und zeigt Fehler als Statusmeldung,
@@ -5229,6 +5322,19 @@ impl MindGridApp {
                     {
                         done.set(true);
                     }
+                    ui.add_space(10.0);
+                    let paste_target = match target {
+                        EditorWindowTarget::Composer => PasteTarget::Composer,
+                        EditorWindowTarget::EditNote(_) => PasteTarget::Edit,
+                    };
+                    if icon_button(ui, p, UiIcon::Paste, 17.0, "Einfügen", false)
+                        .on_hover_text(
+                            "Text aus der Zwischenablage einfügen (ein Bild wird als Anhang hinzugefügt)",
+                        )
+                        .clicked()
+                    {
+                        self.paste_clipboard_text(paste_target);
+                    }
                 });
             });
             egui::CentralPanel::default().show_inside(ui, |ui| {
@@ -5421,6 +5527,141 @@ impl MindGridApp {
                     });
                 });
             });
+    }
+
+    /// Dialog mit dem Ergebnis der Release-Prüfung: zeigt bei einem neueren
+    /// Release Version und Link, sonst eine kurze Bestätigung oder einen Fehler.
+    fn render_update_dialog(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.show_update_dialog {
+            return;
+        }
+        let Some(result) = self.update_result.clone() else {
+            self.show_update_dialog = false;
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(
+            RichText::new("Programm-Update")
+                .size(15.0)
+                .strong()
+                .color(p.text_primary),
+        )
+        .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
+        .default_width(430.0)
+        .show(ctx, |ui| {
+            match result {
+                Ok(release) => {
+                    let is_newer = update::is_newer(
+                        &release.version,
+                        update::CURRENT_VERSION,
+                    );
+                    ui.horizontal(|ui| {
+                        Frame::new()
+                            .fill(if is_newer { p.accent_soft } else { p.success_soft })
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                draw_ui_icon(
+                                    ui,
+                                    24.0,
+                                    if is_newer { UiIcon::Refresh } else { UiIcon::Check },
+                                    None,
+                                );
+                            });
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(if is_newer {
+                                    format!("Update verfügbar: {}", release.name)
+                                } else {
+                                    "MindGrid ist aktuell.".to_string()
+                                })
+                                .size(14.0)
+                                .strong()
+                                .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(if is_newer {
+                                    format!(
+                                        "Installierte Version: {}\nNeue Version: {}",
+                                        update::CURRENT_VERSION, release.version
+                                    )
+                                } else {
+                                    format!(
+                                        "Installierte Version {} entspricht dem neuesten Release ({}).",
+                                        update::CURRENT_VERSION, release.version
+                                    )
+                                })
+                                .size(12.0)
+                                .color(p.text_muted),
+                            );
+                        });
+                    });
+                    if is_newer {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Das Update wird nicht automatisch installiert. Lade die neue mindgrid-setup.exe von der Release-Seite herunter und schließe vor der Installation MindGrid.",
+                            )
+                            .size(12.0)
+                            .color(p.text_muted),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if primary_icon_button(
+                                ui,
+                                p,
+                                UiIcon::OpenExternal,
+                                17.0,
+                                "Release-Seite öffnen",
+                            )
+                            .clicked()
+                            {
+                                if let Err(e) = open::that_detached(&release.url) {
+                                    self.set_status(
+                                        format!("Browser konnte nicht geöffnet werden: {e}"),
+                                        true,
+                                    );
+                                }
+                                self.show_update_dialog = false;
+                            }
+                        });
+                    }
+                }
+                Err(err) => {
+                    ui.label(
+                        RichText::new(err.to_string())
+                            .size(13.0)
+                            .color(p.danger),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Installierte Version: {}",
+                            update::CURRENT_VERSION
+                        ))
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new("Schließen").corner_radius(CornerRadius::same(9)))
+                    .clicked()
+                {
+                    self.show_update_dialog = false;
+                }
+                if icon_button(ui, p, UiIcon::Refresh, 16.0, "Erneut prüfen", false).clicked() {
+                    self.show_update_dialog = false;
+                    self.start_update_check();
+                }
+            });
+        });
+        if !open {
+            self.show_update_dialog = false;
+        }
     }
 
     fn render_settings_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
@@ -5642,6 +5883,52 @@ impl MindGridApp {
                     }
                 });
 
+                ui.add_space(12.0);
+                ui.separator();
+                ui.label(
+                    RichText::new("Programm-Updates")
+                        .size(15.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Nach neuen Releases suchen:");
+                    egui::ComboBox::from_id_salt("update_check_combo")
+                        .selected_text(self.config.update_check.label())
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for mode in UpdateCheckMode::ALL {
+                                ui.selectable_value(
+                                    &mut self.config.update_check,
+                                    *mode,
+                                    mode.label(),
+                                );
+                            }
+                        });
+                    if icon_button(ui, p, UiIcon::Refresh, 16.0, "Jetzt prüfen", false)
+                        .on_hover_text("Jetzt auf GitHub nach einem neuen Release suchen")
+                        .clicked()
+                    {
+                        self.start_update_check();
+                    }
+                    if self.update_checking {
+                        ui.label(
+                            RichText::new("Prüfe...")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Installierte Version: {} — die Prüfung fragt das neueste stabile Release auf GitHub ab.",
+                        update::CURRENT_VERSION
+                    ))
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
+
                 if let Some(err) = &self.settings_error {
                     ui.add_space(8.0);
                     render_pill(ui, err, 12.0, p.danger, p.danger_soft, None);
@@ -5650,9 +5937,10 @@ impl MindGridApp {
                 ui.add_space(12.0);
                 ui.separator();
                 ui.label(
-                    RichText::new(
-                        "MindGrid v1.0.2 • Ersteller: CHFDev (Christian Franke) • MIT-Lizenz",
-                    )
+                    RichText::new(format!(
+                        "MindGrid v{} • Ersteller: CHFDev (Christian Franke) • MIT-Lizenz",
+                        update::CURRENT_VERSION
+                    ))
                     .size(11.5)
                     .color(p.text_muted),
                 );
@@ -6048,6 +6336,7 @@ impl eframe::App for MindGridApp {
         self.check_periodic_sync(ctx);
         self.check_scheduled_backup();
         self.poll_image_decodes(ctx);
+        self.poll_update_check(ctx);
         let p = apply_theme(ctx, self.config.theme, self.config.accent);
 
         self.render_top_bar(ctx, &p);
@@ -6068,6 +6357,7 @@ impl eframe::App for MindGridApp {
         self.render_wiki_delete_modal(ctx, &p);
         self.render_appointment_editor(ctx, &p);
         self.render_note_editor_window(ctx, &p);
+        self.render_update_dialog(ctx, &p);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -13,6 +13,7 @@ mod repro_tests;
 mod siyuan;
 mod theme;
 mod ui;
+mod update;
 
 use eframe::egui;
 use std::fs;
