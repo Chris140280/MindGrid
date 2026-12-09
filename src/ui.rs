@@ -65,6 +65,7 @@ pub struct MindGridApp {
 
     // Settings modal
     show_settings: bool,
+    settings_tab: SettingsTab,
     settings_db_path_input: String,
     settings_backup_dir_input: String,
     settings_error: Option<String>,
@@ -248,6 +249,7 @@ impl MindGridApp {
             expanded_years,
             expanded_months,
             show_settings: false,
+            settings_tab: SettingsTab::Database,
             show_help: false,
             help_tab: HelpTab::Topics,
             settings_db_path_input,
@@ -2140,7 +2142,7 @@ impl MindGridApp {
                         {
                             self.show_help = true;
                         }
-                        if icon_button(ui, p, UiIcon::Settings, 18.0, "Datenbank & Sync", false)
+                        if icon_button(ui, p, UiIcon::Settings, 18.0, "Einstellungen", false)
                             .clicked()
                         {
                             self.settings_db_path_input =
@@ -5566,79 +5568,151 @@ impl MindGridApp {
         let mut open = self.show_settings;
         let mut close_requested = false;
 
-        egui::Window::new("Datenbank & Multi-Client-Einstellungen")
+        egui::Window::new("Einstellungen")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(560.0)
+            .default_width(600.0)
             .show(ctx, |ui| {
+                // Reiterleiste
                 ui.horizontal(|ui| {
-                    Frame::new()
-                        .fill(p.accent_soft)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            draw_ui_icon(ui, 26.0, UiIcon::Database, None);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                    for &(tab, label) in SettingsTab::ALL {
+                        let selected = self.settings_tab == tab;
+                        if ui
+                            .selectable_label(selected, RichText::new(label).size(14.0))
+                            .clicked()
+                        {
+                            self.settings_tab = tab;
+                            self.settings_error = None;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                match self.settings_tab {
+                    SettingsTab::Database => {
+                        ui.horizontal(|ui| {
+                            Frame::new()
+                                .fill(p.accent_soft)
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    draw_ui_icon(ui, 26.0, UiIcon::Database, None);
+                                });
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "Open-Source SQLite-Datenbank (Lokal oder Netzlaufwerk)",
+                                    )
+                                    .size(15.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Für mehrere Clients: Netzlaufwerk-Pfad wählen (z. B. Z:\\MindGrid\\mindgrid.db). Nutzt den netzwerksicheren SQLite-Journal-Modus (DELETE) mit 5s Lock-Timeout.",
+                                    )
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                                );
+                            });
                         });
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Open-Source SQLite-Datenbank (Lokal oder Netzlaufwerk)")
-                                .size(15.0)
-                                .strong()
-                                .color(p.text_primary),
+                        ui.add_space(10.0);
+
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_db_path_input)
+                                    .desired_width(325.0),
+                            );
+                            if icon_button(ui, p, UiIcon::FolderOpen, 17.5, "Öffnen...", false)
+                                .on_hover_text("Vorhandene Datenbank-Datei auswählen")
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("SQLite Datenbank", &["db", "sqlite", "sqlite3"])
+                                    .pick_file()
+                                {
+                                    self.settings_db_path_input =
+                                        path.to_string_lossy().to_string();
+                                    self.settings_error = None;
+                                }
+                            }
+                            if icon_button(ui, p, UiIcon::PlusNew, 17.0, "Neu...", false)
+                                .on_hover_text("Neuen Datenbank-Speicherort festlegen")
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("SQLite Datenbank", &["db", "sqlite", "sqlite3"])
+                                    .set_file_name("mindgrid.db")
+                                    .save_file()
+                                {
+                                    self.settings_db_path_input = path.to_string_lossy().to_string();
+                                    self.settings_error = None;
+                                }
+                            }
+                        });
+
+                        ui.add_space(14.0);
+                        if primary_icon_button(ui, p, UiIcon::Save, 18.0, "Speichern & Verbinden")
+                            .clicked()
+                        {
+                            let trimmed_path = self.settings_db_path_input.trim();
+                            if trimmed_path.is_empty() {
+                                self.settings_error =
+                                    Some("Bitte einen gültigen Datenbankpfad angeben.".into());
+                            } else {
+                                let new_path = PathBuf::from(trimmed_path);
+                                match NoteDb::open(&new_path) {
+                                    Ok(db) => {
+                                        self.db = Some(db);
+                                        self.db_error = None;
+                                        self.settings_error = None;
+                                        self.config.db_path = new_path.clone();
+                                        self.config.backup.backup_dir =
+                                            PathBuf::from(self.settings_backup_dir_input.trim());
+                                        self.save_config_with_status();
+                                        self.refresh_all();
+                                        self.set_status(
+                                            format!("Verbunden: {}", new_path.display()),
+                                            false,
+                                        );
+                                        close_requested = true;
+                                    }
+                                    Err(e) => {
+                                        self.settings_error = Some(e.clone());
+                                        self.set_status(e, true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SettingsTab::Sync => {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Auto-Sync Intervall (Sekunden, 0 = Aus):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.auto_sync_secs)
+                                    .range(0..=120),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.config.show_author,
+                            "Benutzer/PC-Name bei Notizen anzeigen",
                         );
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Für mehrere Clients: Netzlaufwerk-Pfad wählen (z. B. Z:\\MindGrid\\mindgrid.db). Nutzt den netzwerksicheren SQLite-Journal-Modus (DELETE) mit 5s Lock-Timeout.",
+                                "Änderungen werden im eingestellten Intervall automatisch aus der Datenbank nachgeladen — praktisch, wenn mehrere Clients auf dieselbe Datei zugreifen.",
                             )
                             .size(12.0)
                             .color(p.text_muted),
                         );
-                    });
-                });
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_db_path_input)
-                            .desired_width(325.0),
-                    );
-                    if icon_button(ui, p, UiIcon::FolderOpen, 17.5, "Öffnen...", false)
-                        .on_hover_text("Vorhandene Datenbank-Datei auswählen")
-                        .clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("SQLite Datenbank", &["db", "sqlite", "sqlite3"])
-                            .pick_file()
-                        {
-                            self.settings_db_path_input = path.to_string_lossy().to_string();
-                            self.settings_error = None;
-                        }
                     }
-                    if icon_button(ui, p, UiIcon::PlusNew, 17.0, "Neu...", false)
-                        .on_hover_text("Neuen Datenbank-Speicherort festlegen")
-                        .clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("SQLite Datenbank", &["db", "sqlite", "sqlite3"])
-                            .set_file_name("mindgrid.db")
-                            .save_file()
-                        {
-                            self.settings_db_path_input = path.to_string_lossy().to_string();
-                            self.settings_error = None;
-                        }
-                    }
-                });
-
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label("Auto-Sync Intervall (Sekunden, 0 = Aus):");
-                    ui.add(egui::DragValue::new(&mut self.config.auto_sync_secs).range(0..=120));
-                });
-                ui.checkbox(
-                    &mut self.config.show_author,
-                    "Benutzer/PC-Name bei Notizen anzeigen",
-                );
+                    SettingsTab::Backup => {
 
                 ui.add_space(12.0);
                 ui.separator();
@@ -5778,51 +5852,168 @@ impl MindGridApp {
                     }
                 });
 
-                ui.add_space(12.0);
-                ui.separator();
-                ui.label(
-                    RichText::new("Programm-Updates")
-                        .size(15.0)
-                        .strong()
-                        .color(p.text_primary),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("Nach neuen Releases suchen:");
-                    egui::ComboBox::from_id_salt("update_check_combo")
-                        .selected_text(self.config.update_check.label())
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            for mode in UpdateCheckMode::ALL {
-                                ui.selectable_value(
-                                    &mut self.config.update_check,
-                                    *mode,
-                                    mode.label(),
+                    }
+                    SettingsTab::Design => {
+                        ui.add_space(4.0);
+                        let mut design_changed = false;
+                        ui.horizontal(|ui| {
+                            ui.label("Farbschema:");
+                            egui::ComboBox::from_id_salt("settings_theme_combo")
+                                .selected_text(self.config.theme.label())
+                                .width(170.0)
+                                .show_ui(ui, |ui| {
+                                    for &t in ThemeId::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.config.theme,
+                                                t,
+                                                t.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            design_changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        ui.add_space(10.0);
+                        ui.label("Akzentfarbe:");
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            for &acc in AccentId::ALL {
+                                let selected = self.config.accent == acc;
+                                let diameter = if selected { 18.0 } else { 14.5 };
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                if resp.hovered() && !selected {
+                                    ui.painter().circle_stroke(
+                                        rect.center(),
+                                        diameter * 0.5 + 2.5,
+                                        Stroke::new(1.5_f32, p.border),
+                                    );
+                                }
+                                ui.painter()
+                                    .circle_filled(rect.center(), diameter * 0.5, acc.color());
+                                if selected {
+                                    ui.painter().circle_stroke(
+                                        rect.center(),
+                                        diameter * 0.5 + 2.5,
+                                        Stroke::new(1.8_f32, p.text_primary),
+                                    );
+                                }
+                                if resp.on_hover_text(acc.label()).clicked() {
+                                    self.config.accent = acc;
+                                    design_changed = true;
+                                }
+                            }
+                        });
+                        if design_changed {
+                            self.save_config_with_status();
+                        }
+                    }
+                    SettingsTab::Updates => {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Nach neuen Releases suchen:");
+                            egui::ComboBox::from_id_salt("update_check_combo")
+                                .selected_text(self.config.update_check.label())
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for mode in UpdateCheckMode::ALL {
+                                        ui.selectable_value(
+                                            &mut self.config.update_check,
+                                            *mode,
+                                            mode.label(),
+                                        );
+                                    }
+                                });
+                            if icon_button(ui, p, UiIcon::Refresh, 16.0, "Jetzt prüfen", false)
+                                .on_hover_text("Jetzt auf GitHub nach einem neuen Release suchen")
+                                .clicked()
+                            {
+                                self.start_update_check();
+                            }
+                            if self.update_checking {
+                                ui.label(
+                                    RichText::new("Prüfe...")
+                                        .size(12.0)
+                                        .color(p.text_muted),
                                 );
                             }
                         });
-                    if icon_button(ui, p, UiIcon::Refresh, 16.0, "Jetzt prüfen", false)
-                        .on_hover_text("Jetzt auf GitHub nach einem neuen Release suchen")
-                        .clicked()
-                    {
-                        self.start_update_check();
-                    }
-                    if self.update_checking {
+                        ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Prüfe...")
-                                .size(12.0)
-                                .color(p.text_muted),
+                            RichText::new(format!(
+                                "Installierte Version: {}",
+                                update::CURRENT_VERSION
+                            ))
+                            .size(12.0)
+                            .color(p.text_muted),
                         );
+                        ui.add_space(6.0);
+                        match self.update_result.clone() {
+                            Some(Ok(release)) => {
+                                if update::is_newer(&release.version, update::CURRENT_VERSION) {
+                                    render_pill(
+                                        ui,
+                                        &format!(
+                                            "Update verfügbar: {} ({})",
+                                            release.name, release.version
+                                        ),
+                                        12.0,
+                                        p.accent,
+                                        p.accent_soft,
+                                        None,
+                                    );
+                                    ui.add_space(6.0);
+                                    if icon_button(
+                                        ui,
+                                        p,
+                                        UiIcon::OpenExternal,
+                                        16.0,
+                                        "Release-Seite öffnen",
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Err(e) = open::that_detached(&release.url) {
+                                            self.set_status(
+                                                format!(
+                                                    "Release-Seite konnte nicht geöffnet werden: {e}"
+                                                ),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    render_pill(
+                                        ui,
+                                        &format!(
+                                            "MindGrid ist aktuell (neuestes Release: v{})",
+                                            release.version
+                                        ),
+                                        12.0,
+                                        p.success,
+                                        p.success_soft,
+                                        None,
+                                    );
+                                }
+                            }
+                            Some(Err(err)) => {
+                                render_pill(ui, &err.to_string(), 12.0, p.danger, p.danger_soft, None);
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new(
+                                        "Noch nicht geprüft — die Prüfung fragt das neueste stabile Release auf GitHub ab.",
+                                    )
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                                );
+                            }
+                        }
                     }
-                });
-                ui.label(
-                    RichText::new(format!(
-                        "Installierte Version: {} — die Prüfung fragt das neueste stabile Release auf GitHub ab.",
-                        update::CURRENT_VERSION
-                    ))
-                    .size(12.0)
-                    .color(p.text_muted),
-                );
+                }
 
                 if let Some(err) = &self.settings_error {
                     ui.add_space(8.0);
@@ -5842,38 +6033,6 @@ impl MindGridApp {
 
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if primary_icon_button(ui, p, UiIcon::Save, 18.0, "Speichern & Verbinden")
-                        .clicked()
-                    {
-                        let trimmed_path = self.settings_db_path_input.trim();
-                        if trimmed_path.is_empty() {
-                            self.settings_error =
-                                Some("Bitte einen gültigen Datenbankpfad angeben.".into());
-                        } else {
-                            let new_path = PathBuf::from(trimmed_path);
-                            match NoteDb::open(&new_path) {
-                                Ok(db) => {
-                                    self.db = Some(db);
-                                    self.db_error = None;
-                                    self.settings_error = None;
-                                    self.config.db_path = new_path.clone();
-                                    self.config.backup.backup_dir =
-                                        PathBuf::from(self.settings_backup_dir_input.trim());
-                                    self.save_config_with_status();
-                                    self.refresh_all();
-                                    self.set_status(
-                                        format!("Verbunden: {}", new_path.display()),
-                                        false,
-                                    );
-                                    close_requested = true;
-                                }
-                                Err(e) => {
-                                    self.settings_error = Some(e.clone());
-                                    self.set_status(e, true);
-                                }
-                            }
-                        }
-                    }
                     if ui
                         .add(
                             egui::Button::new("Schließen")
@@ -5899,6 +6058,26 @@ impl MindGridApp {
             self.settings_error = None;
         }
     }
+}
+
+/// Reiter des Einstellungs-Modals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Database,
+    Sync,
+    Backup,
+    Design,
+    Updates,
+}
+
+impl SettingsTab {
+    const ALL: &'static [(SettingsTab, &'static str)] = &[
+        (SettingsTab::Database, "Datenbank"),
+        (SettingsTab::Sync, "Sync"),
+        (SettingsTab::Backup, "Backup"),
+        (SettingsTab::Design, "Design"),
+        (SettingsTab::Updates, "Updates"),
+    ];
 }
 
 /// Reiter des Hilfe-Modals.
@@ -6073,6 +6252,14 @@ impl MindGridApp {
         ui.add_space(6.0);
 
         for (version, entries) in [
+            (
+                "1.1.4",
+                &[
+                    "Neu: zentrales Einstellungs-Fenster mit Reitern (Datenbank, Sync, Backup, Design, Updates) — ersetzt das bisherige \\u{201e}Datenbank & Sync\\u{201c}-Modal.",
+                    "Neu: Update-Ergebnis wird im Reiter \\u{201e}Updates\\u{201c} angezeigt, inkl. \\u{201e}Release-Seite öffnen\\u{201c}-Button bei verfügbarem Update.",
+                    "Design-Auswahl zusätzlich im Reiter \\u{201e}Design\\u{201c} (Schnellauswahl bleibt in der Kopfzeile).",
+                ][..],
+            ),
             (
                 "1.1.3",
                 &[
