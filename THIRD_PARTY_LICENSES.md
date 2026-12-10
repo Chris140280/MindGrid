@@ -1,6 +1,6 @@
 # Third-Party-Lizenzen (Abhängigkeits-Lizenzbericht)
 
-Erstellt mit `cargo-license 0.7.0` (`cargo license --avoid-build-deps --avoid-dev-deps`) für MindGrid v1.1.7 — App und Installer, alle direkten und transitiven Abhängigkeiten.
+Erstellt mit `cargo-license 0.7.0` (`cargo license --avoid-build-deps --avoid-dev-deps`) für MindGrid v1.1.8 — App und Installer, alle direkten und transitiven Abhängigkeiten.
 
 **401 Crates** insgesamt. Die Verteilung ist unten nach Lizenz gruppiert; es gibt keine starken Copyleft-Lizenzen (GPL/AGPL). Drei Details zur Einordnung: `r-efi` bietet optional LGPL-2.1 an, steht aber alternativ unter MIT/Apache-2.0 (gewählt wird hier die MIT-Option); `option-ext` und `webpki-roots` stehen unter MPL-2.0 (dateiweises Copyleft, uneingeschränkte Nutzung und Weitergabe erlaubt); `epaint_default_fonts` bündelt Schriften unter OFL-1.1 und Ubuntu-font-1.0.
 

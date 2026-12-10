@@ -24,7 +24,10 @@ use crate::models::{
     german_month_name, german_weekday_name, Appointment, Article, ArticleSummary, Attachment,
     AttachmentKind, DaySummary, Note, SYMBOLS,
 };
-use crate::theme::{apply_theme, AccentId, ThemeId, ThemePalette};
+use crate::theme::{
+    apply_theme, AccentId, ThemeId, ThemePalette, BTN_MIN_SIZE, FONT_PANEL_HEADING,
+    FONT_TREE_ROW, FONT_TREE_ROW_SUB, RADIUS_BTN, RADIUS_BTN_SMALL,
+};
 use crate::update::{self, ReleaseInfo, UpdateError};
 
 pub struct MindGridApp {
@@ -100,6 +103,30 @@ pub struct MindGridApp {
     // Bild-Dekodierungen, die gerade im Hintergrund-Thread laufen
     background_decodes: Vec<BackgroundDecodeJob>,
 
+    // Suche: Debounce — Eingaben sammeln und nur die Suchtreffer (nicht
+    // refresh_all) nach einer kurzen Pause aktualisieren
+    search_refresh_pending: bool,
+    search_last_input: Instant,
+    // Inline-Validierung des Datumssprungs
+    date_jump_invalid: bool,
+    // Inline-Validierung der Zeit-/Datumsfelder in Composer und Notiz-Editor
+    composer_invalid_time: bool,
+    edit_invalid_time: bool,
+    edit_invalid_date: bool,
+
+    // Ausstehende Einzel-Löschungen mit Bestätigungs-Modal
+    pending_note_delete: Option<PendingNoteDelete>,
+    pending_appointment_delete: Option<PendingAppointmentDelete>,
+    pending_attachment_delete: Option<PendingAttachmentDelete>,
+
+    // Ungespeicherte Änderungen: Abbrechen erfordert Bestätigung
+    note_edit_dirty: bool,
+    wiki_dirty: bool,
+    pending_discard_edit: Option<DiscardEditTarget>,
+
+    // „Mehr anzeigen“-Zustand für eingebettete Previews (pro Notiz/Termin)
+    expanded_previews: HashMap<i64, bool>,
+
     // Wissensdatenbank (Wiki)
     wiki_articles: Vec<ArticleSummary>,
     wiki_query: String,
@@ -152,6 +179,37 @@ pub struct MindGridApp {
 enum EditorWindowTarget {
     Composer,
     EditNote(i64),
+}
+
+/// Zur Bestätigung vorgemerkte Einzel-Notiz-Löschung.
+#[derive(Debug, Clone)]
+struct PendingNoteDelete {
+    id: i64,
+    date_label: String,
+    preview: String,
+}
+
+/// Zur Bestätigung vorgemerkte Termin-Löschung.
+#[derive(Debug, Clone)]
+struct PendingAppointmentDelete {
+    id: i64,
+    label: String,
+}
+
+/// Zur Bestätigung vorgemerkte Anhang-Löschung (Notiz oder Wiki-Artikel).
+#[derive(Debug, Clone)]
+struct PendingAttachmentDelete {
+    attachment_id: i64,
+    file_name: String,
+    // true = Wiki-Artikel-Anhang, sonst Notiz-Anhang
+    is_wiki: bool,
+}
+
+/// Editor, dessen Verwerfen bestätigt werden muss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscardEditTarget {
+    NoteEdit,
+    WikiEdit,
 }
 
 /// Formular-Zustand des Termin-Editors.
@@ -265,6 +323,19 @@ impl MindGridApp {
             failed_image_attachments: HashSet::new(),
             pending_attachments: Vec::new(),
             background_decodes: Vec::new(),
+            search_refresh_pending: false,
+            search_last_input: Instant::now(),
+            date_jump_invalid: false,
+            composer_invalid_time: false,
+            edit_invalid_time: false,
+            edit_invalid_date: false,
+            pending_note_delete: None,
+            pending_appointment_delete: None,
+            pending_attachment_delete: None,
+            note_edit_dirty: false,
+            wiki_dirty: false,
+            pending_discard_edit: None,
+            expanded_previews: HashMap::new(),
             wiki_articles: Vec::new(),
             wiki_query: String::new(),
             wiki_current_id: None,
@@ -501,6 +572,34 @@ impl MindGridApp {
         self.refresh_all();
     }
 
+    /// Aktualisiert nur die Suchtreffer (Suchtext/Symbolfilter haben sich
+    /// geändert) — im Gegensatz zu `refresh_all` ohne Datumszähler, Batch-
+    /// Query und ohne das Verwerfen aller Bild-Texturen.
+    fn refresh_search_results(&mut self) {
+        if let Some(db) = self.db.as_ref() {
+            if !self.search_query.trim().is_empty() || self.symbol_filter.is_some() {
+                match db.search_notes(&self.search_query, self.symbol_filter.as_deref()) {
+                    Ok((mut hits, has_more)) => {
+                        sort_search_results(&mut hits, self.config.search_sort);
+                        self.search_results = hits;
+                        if has_more {
+                            self.set_status(
+                                "Mehr als 200 Treffer — es werden nur die neuesten 200 angezeigt.",
+                                false,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.search_results.clear();
+                        self.set_status(e, true);
+                    }
+                }
+            } else {
+                self.search_results.clear();
+            }
+        }
+    }
+
     /// Lädt die Termine des ausgewählten Tages und des angezeigten Kalendermonats.
     fn refresh_appointments(&mut self) {
         let mut errors: Vec<String> = Vec::new();
@@ -555,10 +654,12 @@ impl MindGridApp {
         let time = match Self::parse_time_input(&self.new_time_str) {
             Ok(t) => t,
             Err(e) => {
+                self.composer_invalid_time = true;
                 self.set_status(e, true);
                 return;
             }
         };
+        self.composer_invalid_time = false;
         let symbol = self.new_symbol.clone();
         let author = self.current_author.clone();
         let date = self.selected_date;
@@ -625,6 +726,82 @@ impl MindGridApp {
         }
     }
 
+    /// Ist die Preview mit dem Schlüssel (kind, id) aufgeklappt?
+    fn preview_is_expanded(&self, kind: &str, id: i64) -> bool {
+        self.expanded_previews
+            .get(&preview_toggle_key(kind, id))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// „Mehr anzeigen“/„Weniger anzeigen“-Button unterhalb einer Preview.
+    fn render_preview_toggle(&mut self, ui: &mut egui::Ui, p: &ThemePalette, kind: &str, id: i64) {
+        let key = preview_toggle_key(kind, id);
+        let expanded = self.preview_is_expanded(kind, id);
+        ui.add_space(4.0);
+        let resp = ui.add(
+            egui::Button::new(
+                RichText::new(if expanded {
+                    "Weniger anzeigen"
+                } else {
+                    "Mehr anzeigen"
+                })
+                .size(11.0)
+                .color(p.accent_text),
+            )
+            .fill(Color32::TRANSPARENT)
+            .corner_radius(CornerRadius::same(RADIUS_BTN_SMALL))
+            .min_size(BTN_MIN_SIZE),
+        );
+        if resp.clicked() {
+            let entry = self.expanded_previews.entry(key).or_insert(false);
+            *entry = !*entry;
+        }
+    }
+
+    /// Todo-Checkboxen in der Markdown-Preview umschalten und die Notiz
+    /// direkt speichern (optimistische Sperre wie im Editor).
+    fn toggle_note_todos(&mut self, note: &Note, line_indices: &[usize]) {
+        if line_indices.is_empty() {
+            return;
+        }
+        let mut lines: Vec<String> = note.content.lines().map(|l| l.to_string()).collect();
+        for &idx in line_indices {
+            if let Some(line) = lines.get_mut(idx) {
+                if let Some(pos) = line.find("[ ]") {
+                    line.replace_range(pos..pos + 3, "[x]");
+                } else if let Some(pos) = line.find("[x]").or_else(|| line.find("[X]")) {
+                    line.replace_range(pos..pos + 3, "[ ]");
+                }
+            }
+        }
+        let new_content = lines.join("\n");
+        if new_content == note.content {
+            return;
+        }
+        let expected = Some(note.updated_at.as_str()).filter(|s| !s.is_empty());
+        if let Some(db) = self.db.as_mut() {
+            match db.update_note(
+                note.id,
+                note.note_date,
+                note.note_time,
+                &note.symbol,
+                &new_content,
+                &note.code_language,
+                expected,
+            ) {
+                Ok(_) => {
+                    self.refresh_all();
+                    self.set_status("Aufgabe aktualisiert.", false);
+                }
+                Err(e) => {
+                    self.refresh_all();
+                    self.set_status(e, true);
+                }
+            }
+        }
+    }
+
     fn save_edited_note(&mut self, id: i64) {
         // Schutz gegen auseinandergelaufene Zustände: Das Editor-Fenster darf
         // nur unter der Notiz speichern, die gerade wirklich bearbeitet wird.
@@ -639,6 +816,7 @@ impl MindGridApp {
         let time = match Self::parse_time_input(&self.edit_time_str) {
             Ok(t) => t,
             Err(e) => {
+                self.edit_invalid_time = true;
                 self.set_status(e, true);
                 return;
             }
@@ -647,10 +825,13 @@ impl MindGridApp {
         let date = match Self::parse_date_input(&self.edit_date_str) {
             Ok(d) => d,
             Err(e) => {
+                self.edit_invalid_date = true;
                 self.set_status(e, true);
                 return;
             }
         };
+        self.edit_invalid_time = false;
+        self.edit_invalid_date = false;
         let symbol = self.edit_symbol.clone();
         let code_language = self.edit_code_language.clone();
         let expected = Some(self.edit_updated_at.as_str()).filter(|s| !s.is_empty());
@@ -659,6 +840,7 @@ impl MindGridApp {
             match db.update_note(id, date, time, &symbol, &content, &code_language, expected) {
                 Ok(_) => {
                     self.editing_id = None;
+                    self.note_edit_dirty = false;
                     if date != self.selected_date {
                         self.select_date(date);
                         self.set_status(
@@ -940,6 +1122,7 @@ impl MindGridApp {
     fn wiki_start_new(&mut self, title: Option<String>) {
         self.wiki_current_id = None;
         self.wiki_current = None;
+        self.wiki_dirty = false;
         self.wiki_backlinks.clear();
         self.wiki_attachments.clear();
         self.wiki_show_symbol_popup = false;
@@ -957,6 +1140,7 @@ impl MindGridApp {
             return;
         };
         self.wiki_editing = true;
+        self.wiki_dirty = false;
         self.wiki_edit_title = article.title.clone();
         self.wiki_edit_category = article.category.clone();
         self.wiki_edit_content = article.content.clone();
@@ -1008,6 +1192,7 @@ impl MindGridApp {
                 let refs = extract_attachment_ids(&content);
                 let _ = db.delete_unreferenced_article_attachments(id, &refs);
                 self.wiki_editing = false;
+                self.wiki_dirty = false;
                 self.wiki_pending_new_title = None;
                 self.wiki_current_id = Some(id);
                 self.refresh_all();
@@ -1071,6 +1256,9 @@ impl MindGridApp {
     /// Befüllt den Bearbeitungs-Zustand mit den Daten einer bestehenden Notiz.
     fn begin_note_edit(&mut self, note: &Note) {
         self.editing_id = Some(note.id);
+        self.note_edit_dirty = false;
+        self.edit_invalid_time = false;
+        self.edit_invalid_date = false;
         self.edit_date_str = note.note_date.format("%Y-%m-%d").to_string();
         self.edit_time_str = note.note_time.format("%H:%M").to_string();
         self.edit_symbol = note.symbol.clone();
@@ -1536,7 +1724,7 @@ impl MindGridApp {
                     confirm = true;
                 }
                 if ui
-                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(9)))
+                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(RADIUS_BTN)))
                     .clicked()
                 {
                     cancel = true;
@@ -1548,6 +1736,261 @@ impl MindGridApp {
             self.delete_all_notes_for_date(date);
         } else if cancel || modal_resp.should_close() {
             self.pending_day_delete = None;
+        }
+    }
+
+    /// Globale Tastaturkürzel: Strg+F (Suche fokussieren), F5 (Aktualisieren).
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        // Nicht eingreifen, solange ein Bestätigungs- oder Einstellungsdialog offen ist.
+        let modal_open = self.pending_day_delete.is_some()
+            || self.pending_wiki_delete.is_some()
+            || self.pending_note_delete.is_some()
+            || self.pending_appointment_delete.is_some()
+            || self.pending_attachment_delete.is_some()
+            || self.pending_discard_edit.is_some()
+            || self.show_settings
+            || self.show_help
+            || self.backup_restore_path.is_some()
+            || self.show_update_dialog;
+        if modal_open {
+            return;
+        }
+
+        let (ctrl_f, f5, esc) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::F5),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if esc && self.editing_id.is_some() {
+            // Esc bricht den Inline-Editor ab (mit Bestätigung bei Änderungen).
+            self.request_discard_note_edit();
+        } else if esc && self.wiki_editing {
+            self.request_discard_wiki_edit();
+        }
+        if ctrl_f {
+            let id = if self.config.show_wiki {
+                egui::Id::new("wiki_search_input")
+            } else {
+                egui::Id::new("left_search_input")
+            };
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        if f5 {
+            if self.db.is_none() {
+                let db_path = self.config.db_path.clone();
+                self.connect_db(&db_path);
+            } else {
+                self.refresh_all();
+                self.set_status("Datenbank aktualisiert.", false);
+            }
+        }
+    }
+
+    /// Debounce für die Suche: Erst ~300 ms nach der letzten Eingabe werden
+    /// nur die Suchtreffer aktualisiert (statt bei jedem Tastendruck ein
+    /// vollständiges `refresh_all` mit Texture-Verwerfen).
+    fn run_search_debounce(&mut self, ctx: &egui::Context) {
+        if !self.search_refresh_pending {
+            return;
+        }
+        if self.search_last_input.elapsed() >= std::time::Duration::from_millis(300) {
+            self.search_refresh_pending = false;
+            self.refresh_search_results();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Bestätigungs-Modals für Einzel-Notizen, Termine und Anhänge
+    /// (dekonsistent gelöschte Objekte waren vorher ohne Rückfrage weg).
+    fn render_delete_confirm_modals(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        // --- Einzelne Notiz ---
+        if let Some(pending) = self.pending_note_delete.clone() {
+            let mut confirm = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(egui::Id::new("note_delete_confirm")).show(ctx, |ui| {
+                ui.set_width(390.0);
+                confirm_modal_header(ui, p, "Notiz löschen", &pending.date_label);
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Diese Notiz wirklich endgültig löschen? Dies kann nicht rückgängig gemacht werden.")
+                        .color(p.text_primary),
+                );
+                if !pending.preview.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("„{}“", pending.preview))
+                            .size(12.5)
+                            .color(p.text_muted),
+                    );
+                }
+                ui.add_space(16.0);
+                confirm_modal_buttons(ui, p, &mut confirm, &mut cancel);
+            });
+            if confirm {
+                let id = pending.id;
+                self.pending_note_delete = None;
+                self.delete_note(id);
+            } else if cancel || modal.should_close() {
+                self.pending_note_delete = None;
+            }
+            return;
+        }
+
+        // --- Termin ---
+        if let Some(pending) = self.pending_appointment_delete.clone() {
+            let mut confirm = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(egui::Id::new("appointment_delete_confirm"))
+                .show(ctx, |ui| {
+                    ui.set_width(390.0);
+                    confirm_modal_header(ui, p, "Termin löschen", &pending.label);
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(
+                            "Dieser Termin wirklich endgültig löschen? Dies kann nicht rückgängig gemacht werden.",
+                        )
+                        .color(p.text_primary),
+                    );
+                    ui.add_space(16.0);
+                    confirm_modal_buttons(ui, p, &mut confirm, &mut cancel);
+                });
+            if confirm {
+                let id = pending.id;
+                self.pending_appointment_delete = None;
+                self.delete_appointment(id);
+            } else if cancel || modal.should_close() {
+                self.pending_appointment_delete = None;
+            }
+            return;
+        }
+
+        // --- Anhang (Notiz oder Wiki-Artikel) ---
+        if let Some(pending) = self.pending_attachment_delete.clone() {
+            let mut confirm = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(egui::Id::new("attachment_delete_confirm"))
+                .show(ctx, |ui| {
+                    ui.set_width(390.0);
+                    confirm_modal_header(ui, p, "Anhang löschen", &pending.file_name);
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(
+                            "Dieser Anhang wirklich endgültig löschen? Dies kann nicht rückgängig gemacht werden.",
+                        )
+                        .color(p.text_primary),
+                    );
+                    ui.add_space(16.0);
+                    confirm_modal_buttons(ui, p, &mut confirm, &mut cancel);
+                });
+            if confirm {
+                let id = pending.attachment_id;
+                let is_wiki = pending.is_wiki;
+                self.pending_attachment_delete = None;
+                if is_wiki {
+                    self.delete_article_attachment(id);
+                } else {
+                    self.delete_attachment(id);
+                }
+            } else if cancel || modal.should_close() {
+                self.pending_attachment_delete = None;
+            }
+        }
+    }
+
+    /// Abbrechen im Notiz-Inline-Editor: Bei ungespeicherten Änderungen
+    /// erst nachfragen, sonst direkt verwerfen.
+    fn request_discard_note_edit(&mut self) {
+        if self.note_edit_dirty {
+            self.pending_discard_edit = Some(DiscardEditTarget::NoteEdit);
+        } else {
+            self.editing_id = None;
+        }
+    }
+
+    /// Abbrechen im Wiki-Editor: Bei ungespeicherten Änderungen erst
+    /// nachfragen, sonst direkt verwerfen.
+    fn request_discard_wiki_edit(&mut self) {
+        if self.wiki_dirty {
+            self.pending_discard_edit = Some(DiscardEditTarget::WikiEdit);
+        } else {
+            self.wiki_cancel_edit();
+        }
+    }
+
+    /// „Änderungen verwerfen?“-Dialog beim Abbrechen eines Editors mit
+    /// ungespeicherten Änderungen.
+    fn render_discard_edit_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let Some(target) = self.pending_discard_edit else {
+            return;
+        };
+        let mut discard = false;
+        let mut save = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("discard_edit_confirm")).show(ctx, |ui| {
+            ui.set_width(390.0);
+            confirm_modal_header(ui, p, "Änderungen verwerfen?", "Ungespeicherte Änderungen");
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(
+                    "Der Editor enthält ungespeicherte Änderungen. Was möchtest du tun?",
+                )
+                .color(p.text_primary),
+            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Speichern").strong())
+                            .fill(p.accent)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                    )
+                    .clicked()
+                {
+                    save = true;
+                }
+                if danger_icon_button(ui, p, UiIcon::Delete, 16.0, "Verwerfen").clicked() {
+                    discard = true;
+                }
+                if ui
+                    .add(egui::Button::new("Weiter bearbeiten").corner_radius(CornerRadius::same(RADIUS_BTN)))
+                    .clicked()
+                {
+                    cancel = true;
+                }
+            });
+        });
+        if save {
+            self.pending_discard_edit = None;
+            match target {
+                DiscardEditTarget::NoteEdit => {
+                    if let Some(id) = self.editing_id {
+                        self.save_edited_note(id);
+                    }
+                }
+                DiscardEditTarget::WikiEdit => {
+                    if self.wiki_editing {
+                        self.wiki_save();
+                    }
+                }
+            }
+        } else if discard {
+            self.pending_discard_edit = None;
+            match target {
+                DiscardEditTarget::NoteEdit => {
+                    self.editing_id = None;
+                    self.note_edit_dirty = false;
+                }
+                DiscardEditTarget::WikiEdit => {
+                    self.wiki_cancel_edit();
+                    self.wiki_dirty = false;
+                }
+            }
+        } else if cancel || modal.should_close() {
+            self.pending_discard_edit = None;
         }
     }
 
@@ -1607,7 +2050,7 @@ impl MindGridApp {
                     confirm = true;
                 }
                 if ui
-                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(9)))
+                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(RADIUS_BTN)))
                     .clicked()
                 {
                     cancel = true;
@@ -1929,49 +2372,74 @@ impl MindGridApp {
         let Some(zip_path) = self.backup_restore_path.clone() else {
             return;
         };
-        let mut open = true;
-        egui::Window::new("Backup wiederherstellen")
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .default_width(480.0)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Achtung: Die aktuelle Datenbank und die Einstellungen werden überschrieben!",
-                    )
-                    .strong()
-                    .color(p.danger),
-                );
-                ui.label(
-                    RichText::new(format!("Archiv: {}", zip_path.display()))
-                        .size(12.0)
-                        .color(p.text_muted),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    "Vor der Wiederherstellung wird automatisch ein Sicherheits-Backup \
-                     des aktuellen Zustands erstellt.",
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if primary_icon_button(ui, p, UiIcon::Refresh, 17.0, "Jetzt wiederherstellen")
-                        .clicked()
-                    {
-                        self.perform_restore(&zip_path);
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new("Abbrechen")
-                                .corner_radius(CornerRadius::same(9)),
-                        )
-                        .clicked()
-                    {
-                        self.backup_restore_path = None;
-                    }
+        let mut restore = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("backup_restore_confirm")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.horizontal(|ui| {
+                Frame::new()
+                    .fill(p.danger_soft)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        draw_ui_icon(ui, 24.0, UiIcon::Database, Some(p.danger));
+                    });
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Backup wiederherstellen")
+                            .strong()
+                            .size(17.0)
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!("Archiv: {}", zip_path.display()))
+                            .size(12.5)
+                            .color(p.text_muted),
+                    );
                 });
             });
-        if !open {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(
+                    "Achtung: Die aktuelle Datenbank und die Einstellungen werden überschrieben!",
+                )
+                .strong()
+                .color(p.danger),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                "Vor der Wiederherstellung wird automatisch ein Sicherheits-Backup \
+                 des aktuellen Zustands erstellt.",
+            );
+            ui.add_space(16.0);
+            // Abbrechen zuerst, die destruktive Aktion als Danger-Button rechts.
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Abbrechen").strong())
+                            .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                    )
+                    .clicked()
+                {
+                    cancel = true;
+                }
+                if danger_icon_button(
+                    ui,
+                    p,
+                    UiIcon::Refresh,
+                    17.0,
+                    "Jetzt wiederherstellen",
+                )
+                .clicked()
+                {
+                    restore = true;
+                }
+            });
+        });
+        if restore {
+            self.backup_restore_path = None;
+            self.perform_restore(&zip_path);
+        } else if cancel || modal.should_close() {
             self.backup_restore_path = None;
         }
     }
@@ -1987,6 +2455,11 @@ impl MindGridApp {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+                    // Bei schmalen Fenstern nur Icons zeigen, damit die
+                    // rechtsbündige Gruppe nicht in eine zweite Zeile bricht.
+                    let narrow = ui.available_width() + 8.0 * 6.0 < 560.0;
+                    let view_label = |name: &'static str| if narrow { "" } else { name };
 
                     // Brand pill
                     Frame::new()
@@ -2005,7 +2478,10 @@ impl MindGridApp {
                     ui.add_space(4.0);
                     ui.separator();
 
-                    if icon_button(ui, p, UiIcon::Today, 18.0, "Heute", false).clicked() {
+                    if icon_button(ui, p, UiIcon::Today, 18.0, view_label("Heute"), false)
+                        .on_hover_text("Zum heutigen Datum springen")
+                        .clicked()
+                    {
                         self.select_date(Local::now().date_naive());
                     }
 
@@ -2016,7 +2492,7 @@ impl MindGridApp {
                         p,
                         UiIcon::SidebarOverview,
                         18.0,
-                        "Notizen",
+                        view_label("Notizen"),
                         !self.config.show_calendar,
                     )
                     .on_hover_text("Klassische Notiz-Ansicht mit Tagesliste")
@@ -2030,9 +2506,9 @@ impl MindGridApp {
                     if icon_button(
                         ui,
                         p,
-                        UiIcon::Today,
+                        UiIcon::CalendarDays,
                         18.0,
-                        "Kalender",
+                        view_label("Kalender"),
                         self.config.show_calendar,
                     )
                     .on_hover_text("Monatskalender mit Terminen und Notizen")
@@ -2066,22 +2542,38 @@ impl MindGridApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, p, UiIcon::Help, 18.0, "Hilfe", false)
+                        if icon_button(ui, p, UiIcon::Help, 18.0, view_label("Hilfe"), false)
                             .on_hover_text("Hilfethemen, Changelog und Lizenz")
                             .clicked()
                         {
                             self.show_help = true;
                         }
-                        if icon_button(ui, p, UiIcon::Settings, 18.0, "Einstellungen", false)
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            p,
+                            UiIcon::Settings,
+                            18.0,
+                            view_label("Einstellungen"),
+                            false,
+                        )
+                        .on_hover_text("Einstellungen öffnen")
+                        .clicked()
                         {
                             self.settings_db_path_input =
                                 self.config.db_path.to_string_lossy().to_string();
                             self.settings_error = None;
                             self.show_settings = true;
                         }
-                        if icon_button(ui, p, UiIcon::Refresh, 18.0, "Aktualisieren", false)
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            p,
+                            UiIcon::Refresh,
+                            18.0,
+                            view_label("Aktualisieren"),
+                            false,
+                        )
+                        .on_hover_text("Daten neu laden (F5)")
+                        .clicked()
                         {
                             if self.db.is_none() {
                                 let db_path = self.config.db_path.clone();
@@ -2113,7 +2605,7 @@ impl MindGridApp {
                     draw_ui_icon(ui, 20.0, UiIcon::SidebarOverview, None);
                     ui.label(
                         RichText::new("Übersicht & Suche")
-                            .size(16.0)
+                            .size(FONT_PANEL_HEADING)
                             .strong()
                             .color(p.text_primary),
                     );
@@ -2137,8 +2629,9 @@ impl MindGridApp {
                             };
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.search_query)
+                                    .id(egui::Id::new("left_search_input"))
                                     .frame(false)
-                                    .hint_text("Notizen durchsuchen...")
+                                    .hint_text("Notizen durchsuchen (Strg+F)...")
                                     .desired_width(ui.available_width() - clear_reserve),
                             );
                             if resp.changed() {
@@ -2181,7 +2674,7 @@ impl MindGridApp {
                         } else {
                             Stroke::new(1.0_f32, p.border)
                         };
-                        let pill_text = if all_active { p.accent } else { p.text_muted };
+                        let pill_text = if all_active { p.accent_text } else { p.text_muted };
                         let btn = egui::Button::new(
                             RichText::new("Alle").size(12.0).strong().color(pill_text),
                         )
@@ -2224,7 +2717,11 @@ impl MindGridApp {
                 });
 
                 if search_changed {
-                    self.refresh_all();
+                    // Debounce: Eingaben sammeln, dann nur die Suchtreffer
+                    // aktualisieren (nicht refresh_all mit Texture-Verwerfen).
+                    self.search_refresh_pending = true;
+                    self.search_last_input = Instant::now();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(300));
                 }
 
                 ui.add_space(10.0);
@@ -2235,10 +2732,25 @@ impl MindGridApp {
                     !self.search_query.trim().is_empty() || self.symbol_filter.is_some();
 
                 if filtering {
+                    let active_filter_desc = {
+                        let mut parts: Vec<String> = Vec::new();
+                        if let Some(sym) = self.symbol_filter.as_deref() {
+                            parts.push(sym.to_string());
+                        }
+                        let q = self.search_query.trim();
+                        if !q.is_empty() {
+                            parts.push(format!("„{q}“"));
+                        }
+                        if parts.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — Filter: {}", parts.join(", "))
+                        }
+                    };
                     let hit_heading = if self.search_results.len() >= 200 {
-                        "Treffer (200+, Limit erreicht)".to_string()
+                        format!("Treffer (200+, Limit erreicht){active_filter_desc}")
                     } else {
-                        format!("Treffer ({})", self.search_results.len())
+                        format!("Treffer ({}){active_filter_desc}", self.search_results.len())
                     };
                     ui.horizontal(|ui| {
                         ui.label(
@@ -2278,25 +2790,37 @@ impl MindGridApp {
                     });
                     ui.add_space(6.0);
                     let mut jump_to: Option<NaiveDate> = None;
-                    let mut search_note_delete: Option<i64> = None;
+                    let mut search_note_delete: Option<PendingNoteDelete> = None;
                     egui::ScrollArea::vertical()
                         .id_salt("search_results_scroll")
                         .show(ui, |ui| {
                             if self.search_results.is_empty() {
-                                ui.label(
-                                    RichText::new("Keine passenden Notizen gefunden.")
-                                        .color(p.text_muted),
-                                );
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Keine passenden Notizen gefunden.")
+                                            .color(p.text_muted),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Filter zurücksetzen").size(12.5),
+                                            )
+                                            .corner_radius(CornerRadius::same(8)),
+                                        )
+                                        .on_hover_text("Suchtext und Symbolfilter zurücksetzen")
+                                        .clicked()
+                                    {
+                                        self.search_query.clear();
+                                        self.symbol_filter = None;
+                                        self.refresh_search_results();
+                                    }
+                                });
                             }
                             for note in &self.search_results {
-                                let preview: String = note
-                                    .content
-                                    .lines()
-                                    .next()
-                                    .unwrap_or("")
-                                    .chars()
-                                    .take(44)
-                                    .collect();
+                                let preview_line =
+                                    note.content.lines().next().unwrap_or("").trim();
+                                let term = self.search_query.trim();
+                                let preview = build_search_snippet(preview_line, term, 44);
                                 let is_sel = note.note_date == self.selected_date;
                                 let bg = if is_sel { p.accent_soft } else { p.bg_card };
                                 let border = if is_sel { p.accent } else { p.border_subtle };
@@ -2320,21 +2844,29 @@ impl MindGridApp {
                                                     .size(12.5)
                                                     .strong()
                                                     .color(if is_sel {
-                                                        p.accent
+                                                        p.accent_text
                                                     } else {
                                                         p.text_primary
                                                     }),
                                                 );
-                                                ui.label(
-                                                    RichText::new(preview)
-                                                        .size(12.5)
-                                                        .color(p.text_muted),
+                                                render_snippet_with_highlight(
+                                                    ui,
+                                                    &preview,
+                                                    self.search_query.trim(),
+                                                    p,
                                                 );
                                             });
                                         });
                                     })
                                     .response
                                     .interact(Sense::click());
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        format!("Notiz {}: {}", note.note_date, preview),
+                                    )
+                                });
                                 if resp.clicked() {
                                     jump_to = Some(note.note_date);
                                 }
@@ -2355,7 +2887,15 @@ impl MindGridApp {
                                     )
                                     .clicked()
                                     {
-                                        search_note_delete = Some(note.id);
+                                        search_note_delete = Some(PendingNoteDelete {
+                                            id: note.id,
+                                            date_label: format!(
+                                                "{} • {}",
+                                                note.note_date.format("%d.%m.%Y"),
+                                                note.note_time.format("%H:%M")
+                                            ),
+                                            preview: preview.clone(),
+                                        });
                                         ui.close_menu();
                                     }
                                 });
@@ -2365,8 +2905,8 @@ impl MindGridApp {
                     if let Some(d) = jump_to {
                         self.select_date(d);
                     }
-                    if let Some(note_id) = search_note_delete {
-                        self.delete_note(note_id);
+                    if let Some(pending) = search_note_delete {
+                        self.pending_note_delete = Some(pending);
                     }
                 } else {
                     // Date jump bar
@@ -2388,19 +2928,43 @@ impl MindGridApp {
                             }
                         }
                         let jump_w = (ui.available_width() - 40.0).max(95.0);
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.date_jump_input)
-                                .desired_width(jump_w)
-                                .hint_text("JJJJ-MM-TT"),
-                        );
+                        // Rote Umrandung bei ungültiger Eingabe (Inline-Feedback
+                        // statt nur einer Statusleiste weit unten).
+                        let invalid_now = self.date_jump_invalid;
+                        let resp = if invalid_now {
+                            let prev_stroke = ui.visuals_mut().widgets.inactive.bg_stroke;
+                            ui.visuals_mut().widgets.inactive.bg_stroke =
+                                Stroke::new(1.3_f32, p.danger);
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.date_jump_input)
+                                    .id(egui::Id::new("date_jump_input"))
+                                    .desired_width(jump_w)
+                                    .hint_text("JJJJ-MM-TT"),
+                            );
+                            ui.visuals_mut().widgets.inactive.bg_stroke = prev_stroke;
+                            r
+                        } else {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.date_jump_input)
+                                    .id(egui::Id::new("date_jump_input"))
+                                    .desired_width(jump_w)
+                                    .hint_text("JJJJ-MM-TT"),
+                            )
+                        };
+                        if resp.changed() {
+                            self.date_jump_invalid = false;
+                        }
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             match NaiveDate::parse_from_str(self.date_jump_input.trim(), "%Y-%m-%d")
                             {
                                 Ok(d) => self.select_date(d),
-                                Err(_) => self.set_status(
-                                    "Ungültiges Datum (Format JJJJ-MM-TT, z. B. 2026-12-02).",
-                                    true,
-                                ),
+                                Err(_) => {
+                                    self.date_jump_invalid = true;
+                                    self.set_status(
+                                        "Ungültiges Datum (Format JJJJ-MM-TT, z. B. 2026-12-02).",
+                                        true,
+                                    );
+                                }
                             }
                         }
                         if icon_only_button(
@@ -2460,6 +3024,22 @@ impl MindGridApp {
                                 };
                                 self.save_config_with_status();
                             }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Heute").size(12.0).strong(),
+                                    )
+                                    .fill(p.accent_soft)
+                                    .stroke(Stroke::new(1.0_f32, p.accent_border))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(Vec2::new(48.0, 24.0)),
+                                )
+                                .on_hover_text("Zum heutigen Datum springen")
+                                .clicked()
+                            {
+                                let today = Local::now().date_naive();
+                                self.select_date(today);
+                            }
                         });
                     });
                     ui.add_space(6.0);
@@ -2518,7 +3098,7 @@ impl MindGridApp {
                                     year_total,
                                     None,
                                     false,
-                                    14.5,
+                                    FONT_TREE_ROW,
                                     true,
                                     30.0,
                                 )
@@ -2553,7 +3133,7 @@ impl MindGridApp {
                                                 month_total,
                                                 None,
                                                 false,
-                                                13.5,
+                                                FONT_TREE_ROW_SUB,
                                                 false,
                                                 28.0,
                                             )
@@ -2593,7 +3173,8 @@ impl MindGridApp {
                                                         };
                                                         let day_response = sidebar_tree_row(
                                                             ui, p, &label, day.count, badge,
-                                                            is_sel, 13.5, is_sel, 29.0,
+                                                            is_sel, FONT_TREE_ROW_SUB, is_sel,
+                                                            29.0,
                                                         );
                                                         if day_response.clicked() {
                                                             clicked_date = Some(day.date);
@@ -2704,10 +3285,17 @@ impl MindGridApp {
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             draw_ui_icon(ui, 18.0, UiIcon::Clock, None);
-                            ui.add(
+                            if add_invalidable_text_edit(
+                                ui,
+                                p,
+                                self.composer_invalid_time,
                                 egui::TextEdit::singleline(&mut self.new_time_str)
                                     .desired_width(62.0),
-                            );
+                            )
+                            .changed()
+                            {
+                                self.composer_invalid_time = false;
+                            }
                             if ui
                                 .add(
                                     egui::Button::new(RichText::new("Jetzt").size(13.0))
@@ -2742,7 +3330,7 @@ impl MindGridApp {
                                             RichText::new(symbol_label(&self.new_symbol))
                                                 .size(13.0)
                                                 .strong()
-                                                .color(p.accent),
+                                                .color(p.accent_text),
                                         );
                                     });
                                 });
@@ -2779,7 +3367,7 @@ impl MindGridApp {
                                 ui.label(
                                     RichText::new("Code-Editor aktiv (Syntax-Hervorhebung)")
                                         .size(12.0)
-                                        .color(p.accent),
+                                        .color(p.accent_text),
                                 );
                             }
                         });
@@ -2940,7 +3528,7 @@ impl MindGridApp {
 
                 // Notes List
                 let notes_snapshot = self.day_notes.clone();
-                let mut action_delete: Option<i64> = None;
+                let mut action_delete: Option<PendingNoteDelete> = None;
                 let mut action_save_edit: Option<i64> = None;
                 let mut action_copy: Option<String> = None;
                 let mut action_attach: Option<i64> = None;
@@ -3063,7 +3651,7 @@ impl MindGridApp {
                                                                 )
                                                                 .size(12.5)
                                                                 .strong()
-                                                                .color(p.accent),
+                                                                .color(p.accent_text),
                                                             );
                                                         });
                                                     });
@@ -3110,7 +3698,22 @@ impl MindGridApp {
                                                 )
                                                 .clicked()
                                                 {
-                                                    action_delete = Some(note.id);
+                                                    action_delete = Some(PendingNoteDelete {
+                                                        id: note.id,
+                                                        date_label: format!(
+                                                            "{} • {}",
+                                                            note.note_date.format("%d.%m.%Y"),
+                                                            note.note_time.format("%H:%M")
+                                                        ),
+                                                        preview: note
+                                                            .content
+                                                            .lines()
+                                                            .next()
+                                                            .unwrap_or("")
+                                                            .chars()
+                                                            .take(60)
+                                                            .collect(),
+                                                    });
                                                 }
                                                 if icon_only_button(
                                                     ui,
@@ -3130,11 +3733,11 @@ impl MindGridApp {
                                                     if ui
                                                         .add(
                                                             egui::Button::new("Abbrechen")
-                                                                .corner_radius(CornerRadius::same(9)),
+                                                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
                                                         )
                                                         .clicked()
                                                     {
-                                                        self.editing_id = None;
+                                                        self.request_discard_note_edit();
                                                     }
                                                 } else if icon_button(
                                                     ui,
@@ -3177,10 +3780,17 @@ impl MindGridApp {
                                                     .size(13.0)
                                                     .color(p.text_muted),
                                             );
-                                            ui.add(
+                                            if add_invalidable_text_edit(
+                                                ui,
+                                                p,
+                                                self.edit_invalid_time,
                                                 egui::TextEdit::singleline(&mut self.edit_time_str)
                                                     .desired_width(62.0),
-                                            );
+                                            )
+                                            .changed()
+                                            {
+                                                self.edit_invalid_time = false;
+                                            }
                                             if icon_only_button(
                                                 ui,
                                                 p,
@@ -3251,6 +3861,9 @@ impl MindGridApp {
                                                         .desired_rows(4)
                                                         .desired_width(f32::INFINITY),
                                                     );
+                                                    if edit_resp.changed() {
+                                                        self.note_edit_dirty = true;
+                                                    }
                                                     if edit_resp.has_focus()
                                                         && ui.input(|i| {
                                                             i.modifiers.ctrl
@@ -3277,6 +3890,9 @@ impl MindGridApp {
                                                 10,
                                                 "Code bearbeiten... (Strg+Enter zum Speichern)",
                                             );
+                                            if code_resp.changed() {
+                                                self.note_edit_dirty = true;
+                                            }
                                             if code_resp.has_focus()
                                                 && ui.input(|i| {
                                                     i.modifiers.ctrl
@@ -3313,7 +3929,7 @@ impl MindGridApp {
                                                         ))
                                                         .size(11.5)
                                                         .strong()
-                                                        .color(p.accent),
+                                                        .color(p.accent_text),
                                                     );
                                                 });
                                         });
@@ -3325,8 +3941,10 @@ impl MindGridApp {
                                             p.text_muted,
                                             p.text_primary,
                                         );
+                                        let code_expanded =
+                                            self.preview_is_expanded("code", note.id);
                                         egui::ScrollArea::vertical()
-                                            .max_height(320.0)
+                                            .max_height(if code_expanded { 900.0 } else { 320.0 })
                                             .id_salt(("code_preview", note.id))
                                             .show(ui, |ui| {
                                                 code_editor::render_code_preview(
@@ -3336,8 +3954,13 @@ impl MindGridApp {
                                                     &colors,
                                                 );
                                             });
+                                        self.render_preview_toggle(ui, p, "code", note.id);
                                     } else {
-                                        render_markdown_preview(ui, &note.content, p);
+                                        let clicked_todos =
+                                            render_markdown_preview(ui, &note.content, p, true);
+                                        if !clicked_todos.is_empty() {
+                                            self.toggle_note_todos(note, &clicked_todos);
+                                        }
                                     }
 
                                     if !is_editing {
@@ -3445,7 +4068,22 @@ impl MindGridApp {
                                         )
                                         .clicked()
                                         {
-                                            action_delete = Some(note.id);
+                                            action_delete = Some(PendingNoteDelete {
+                                                id: note.id,
+                                                date_label: format!(
+                                                    "{} • {}",
+                                                    note.note_date.format("%d.%m.%Y"),
+                                                    note.note_time.format("%H:%M")
+                                                ),
+                                                preview: note
+                                                    .content
+                                                    .lines()
+                                                    .next()
+                                                    .unwrap_or("")
+                                                    .chars()
+                                                    .take(60)
+                                                    .collect(),
+                                            });
                                             ui.close_menu();
                                         }
                                     });
@@ -3454,8 +4092,8 @@ impl MindGridApp {
                         }
                     });
 
-                if let Some(id) = action_delete {
-                    self.delete_note(id);
+                if let Some(pending) = action_delete {
+                    self.pending_note_delete = Some(pending);
                 }
                 if let Some(note) = action_edit_note {
                     self.begin_note_edit(&note);
@@ -3478,7 +4116,18 @@ impl MindGridApp {
                     self.open_attachment(attachment_id);
                 }
                 if let Some(attachment_id) = action_delete_attachment {
-                    self.delete_attachment(attachment_id);
+                    let file_name = self
+                        .note_attachments
+                        .values()
+                        .flatten()
+                        .find(|a| a.id == attachment_id)
+                        .map(|a| a.file_name.clone())
+                        .unwrap_or_else(|| "Anhang".to_string());
+                    self.pending_attachment_delete = Some(PendingAttachmentDelete {
+                        attachment_id,
+                        file_name,
+                        is_wiki: false,
+                    });
                 }
             });
     }
@@ -3502,7 +4151,7 @@ impl MindGridApp {
                     draw_ui_icon(ui, 20.0, UiIcon::Book, None);
                     ui.label(
                         RichText::new("Wissen")
-                            .size(16.0)
+                            .size(FONT_PANEL_HEADING)
                             .strong()
                             .color(p.text_primary),
                     );
@@ -3526,13 +4175,35 @@ impl MindGridApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             draw_ui_icon(ui, 17.0, UiIcon::Search, None);
+                            let clear_reserve = if self.wiki_query.is_empty() {
+                                0.0
+                            } else {
+                                28.0
+                            };
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.wiki_query)
+                                    .id(egui::Id::new("wiki_search_input"))
                                     .frame(false)
-                                    .hint_text("Artikel durchsuchen...")
-                                    .desired_width(ui.available_width()),
+                                    .hint_text("Artikel durchsuchen (Strg+F)...")
+                                    .desired_width(ui.available_width() - clear_reserve),
                             );
                             if resp.changed() {
+                                search_changed = true;
+                            }
+                            if !self.wiki_query.is_empty()
+                                && icon_only_button(
+                                    ui,
+                                    p,
+                                    UiIcon::Clear,
+                                    14.0,
+                                    Vec2::splat(24.0),
+                                    Some(p.text_muted),
+                                    p.bg_hover,
+                                    "Suche leeren",
+                                )
+                                .clicked()
+                            {
+                                self.wiki_query.clear();
                                 search_changed = true;
                             }
                         });
@@ -3550,17 +4221,38 @@ impl MindGridApp {
 
                 let mut action_open: Option<i64> = None;
                 let mut action_delete: Option<i64> = None;
+                let mut action_new = false;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if self.wiki_articles.is_empty() {
-                        ui.label(
-                            RichText::new(if self.wiki_query.trim().is_empty() {
-                                "Noch keine Artikel angelegt."
-                            } else {
-                                "Keine Artikel gefunden."
-                            })
-                            .size(13.0)
-                            .color(p.text_muted),
-                        );
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(12.0);
+                            draw_ui_icon(ui, 26.0, UiIcon::Book, Some(p.text_muted));
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(if self.wiki_query.trim().is_empty() {
+                                    "Noch keine Artikel angelegt."
+                                } else {
+                                    "Keine Artikel gefunden."
+                                })
+                                .size(12.5)
+                                .color(p.text_muted),
+                            );
+                            ui.add_space(8.0);
+                            if icon_only_button(
+                                ui,
+                                p,
+                                UiIcon::PlusNew,
+                                13.0,
+                                Vec2::splat(26.0),
+                                Some(p.text_muted),
+                                p.bg_hover,
+                                "Neuen Artikel anlegen",
+                            )
+                            .clicked()
+                            {
+                                action_new = true;
+                            }
+                        });
                     }
                     for article in &self.wiki_articles {
                         let selected = self.wiki_current_id == Some(article.id);
@@ -3569,19 +4261,42 @@ impl MindGridApp {
                         } else {
                             format!("{}  ·  {}", article.title, article.category)
                         };
-                        let resp = ui.selectable_label(
-                            selected,
-                            RichText::new(label).size(13.0).color(p.text_primary),
-                        );
-                        if resp.clicked() {
-                            action_open = Some(article.id);
-                        }
-                        resp.context_menu(|ui| {
-                            if ui.button("Löschen").clicked() {
+                        let row_resp = ui.horizontal(|ui| {
+                            let list_width = ui.available_width() - 30.0;
+                            let text_resp = ui.add_sized(
+                                Vec2::new(list_width, 24.0),
+                                egui::SelectableLabel::new(
+                                    selected,
+                                    RichText::new(label).size(13.0).color(p.text_primary),
+                                ),
+                            );
+                            if text_resp.clicked() {
+                                action_open = Some(article.id);
+                            }
+                            text_resp.context_menu(|ui| {
+                                if ui.button("Löschen").clicked() {
+                                    action_delete = Some(article.id);
+                                    ui.close_menu();
+                                }
+                            });
+                            ui.add_space(2.0);
+                            if icon_only_button(
+                                ui,
+                                p,
+                                UiIcon::Delete,
+                                13.0,
+                                Vec2::splat(24.0),
+                                Some(p.text_muted),
+                                p.danger_soft,
+                                "Artikel löschen",
+                            )
+                            .clicked()
+                            {
                                 action_delete = Some(article.id);
-                                ui.close_menu();
                             }
                         });
+                        let _ = row_resp;
+                        ui.add_space(2.0);
                     }
                 });
 
@@ -3590,6 +4305,9 @@ impl MindGridApp {
                 }
                 if let Some(id) = action_delete {
                     self.pending_wiki_delete = Some(id);
+                }
+                if action_new {
+                    self.wiki_start_new(None);
                 }
             });
 
@@ -3655,6 +4373,9 @@ impl MindGridApp {
                     .font(egui::TextStyle::Monospace)
                     .hint_text("Artikelinhalt schreiben..."),
             );
+            if editor_resp.changed() {
+                self.wiki_dirty = true;
+            }
             // Wie in den Notiz-Editoren: Strg+Enter speichert nur, wenn der
             // Body-Editor den Fokus hat.
             save_shortcut = editor_resp.has_focus()
@@ -3687,7 +4408,7 @@ impl MindGridApp {
                 )
                 .clicked()
             {
-                self.wiki_cancel_edit();
+                self.request_discard_wiki_edit();
             }
         });
     }
@@ -4254,7 +4975,7 @@ impl MindGridApp {
             );
             for target in outgoing {
                 if ui
-                    .link(RichText::new(target.clone()).size(13.0).color(p.accent))
+                    .link(RichText::new(target.clone()).size(13.0).color(p.accent_text))
                     .clicked()
                 {
                     clicked_links.push(target);
@@ -4275,7 +4996,7 @@ impl MindGridApp {
             );
             for link in backlinks {
                 if ui
-                    .link(RichText::new(link.title.clone()).size(13.0).color(p.accent))
+                    .link(RichText::new(link.title.clone()).size(13.0).color(p.accent_text))
                     .clicked()
                 {
                     clicked_links.push(link.title);
@@ -4307,7 +5028,7 @@ impl MindGridApp {
                         .link(
                             RichText::new(format!("{kind_label} {}", att.file_name))
                                 .size(13.0)
-                                .color(p.accent),
+                                .color(p.accent_text),
                         )
                         .on_hover_text("Anhang öffnen")
                         .clicked()
@@ -4337,7 +5058,17 @@ impl MindGridApp {
             self.open_article_attachment(id);
         }
         if let Some(id) = delete_attachment {
-            self.delete_article_attachment(id);
+            let file_name = self
+                .wiki_attachments
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.file_name.clone())
+                .unwrap_or_else(|| "Anhang".to_string());
+            self.pending_attachment_delete = Some(PendingAttachmentDelete {
+                attachment_id: id,
+                file_name,
+                is_wiki: true,
+            });
         }
     }
 
@@ -4404,6 +5135,8 @@ impl MindGridApp {
         let mut action_select_day: Option<NaiveDate> = None;
         let mut action_new_appt = false;
         let mut action_new_note = false;
+        let mut action_new_appt_on: Option<NaiveDate> = None;
+        let mut action_new_note_on: Option<NaiveDate> = None;
 
         egui::CentralPanel::default()
             .frame(
@@ -4544,7 +5277,7 @@ impl MindGridApp {
 
                                     // Tageszahl (heute mit Akzent-Badge)
                                     let day_col = if is_selected {
-                                        p.accent
+                                        p.accent_text
                                     } else if in_month {
                                         p.text_primary
                                     } else {
@@ -4608,7 +5341,7 @@ impl MindGridApp {
                                                 ui.painter(),
                                                 label,
                                                 FontId::proportional(10.5),
-                                                p.accent,
+                                                p.accent_text,
                                                 bar_rect.width() - 8.0,
                                             );
                                             ui.painter().galley(
@@ -4617,7 +5350,7 @@ impl MindGridApp {
                                                     bar_rect.center().y - galley.size().y * 0.5,
                                                 ),
                                                 galley,
-                                                p.accent,
+                                                p.accent_text,
                                             );
                                             bar_y += 18.0;
                                         }
@@ -4641,7 +5374,7 @@ impl MindGridApp {
                                     let note_count = note_counts.get(&date).copied().unwrap_or(0);
                                     if note_count > 0 {
                                         let pill_col =
-                                            if is_selected { p.accent } else { p.text_muted };
+                                            if is_selected { p.accent_text } else { p.text_muted };
                                         let galley = ui.painter().layout_no_wrap(
                                             format!("📝 {note_count}"),
                                             FontId::proportional(10.5),
@@ -4670,6 +5403,89 @@ impl MindGridApp {
                                     if resp.clicked() {
                                         action_select_day = Some(date);
                                     }
+
+                                    // Tooltip mit Terminliste und Notizanzahl
+                                    let day_appts = appts_by_date.get(&date);
+                                    let mut tooltip = match day_appts {
+                                        Some(list) if !list.is_empty() => {
+                                            let items: Vec<String> = list
+                                                .iter()
+                                                .take(6)
+                                                .map(|a| {
+                                                    format!(
+                                                        "{} {}",
+                                                        a.start_time.format("%H:%M"),
+                                                        a.title
+                                                    )
+                                                })
+                                                .collect();
+                                            let more = if list.len() > 6 {
+                                                format!("\n… und {} weitere", list.len() - 6)
+                                            } else {
+                                                String::new()
+                                            };
+                                            format!(
+                                                "{} — {} Termin(e)\n{}{}",
+                                                date.format("%d.%m.%Y"),
+                                                list.len(),
+                                                items.join("\n"),
+                                                more
+                                            )
+                                        }
+                                        _ => {
+                                            format!("{} — Keine Termine", date.format("%d.%m.%Y"))
+                                        }
+                                    };
+                                    let day_notes =
+                                        note_counts.get(&date).copied().unwrap_or(0);
+                                    if day_notes > 0 {
+                                        tooltip.push_str(&format!("\n{day_notes} Notiz(en)"));
+                                    }
+                                    let resp = resp
+                                        .on_hover_text(tooltip)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                                    // Kontextmenü: direkt an diesem Tag anlegen
+                                    resp.context_menu(|ui| {
+                                        if custom_icon_button(
+                                            ui,
+                                            p,
+                                            UiIcon::PlusNew,
+                                            16.0,
+                                            None,
+                                            "Termin an diesem Tag anlegen",
+                                            Color32::TRANSPARENT,
+                                            p.bg_hover,
+                                            Stroke::NONE,
+                                            Stroke::NONE,
+                                            p.text_primary,
+                                            8,
+                                        )
+                                        .clicked()
+                                        {
+                                            action_new_appt_on = Some(date);
+                                            ui.close_menu();
+                                        }
+                                        if custom_icon_button(
+                                            ui,
+                                            p,
+                                            UiIcon::Edit,
+                                            16.0,
+                                            None,
+                                            "Notiz an diesem Tag anlegen",
+                                            Color32::TRANSPARENT,
+                                            p.bg_hover,
+                                            Stroke::NONE,
+                                            Stroke::NONE,
+                                            p.text_primary,
+                                            8,
+                                        )
+                                        .clicked()
+                                        {
+                                            action_new_note_on = Some(date);
+                                            ui.close_menu();
+                                        }
+                                    });
                                 }
                             });
                         }
@@ -4693,6 +5509,14 @@ impl MindGridApp {
         if action_new_note {
             self.open_editor_window(EditorWindowTarget::Composer);
         }
+        if let Some(d) = action_new_appt_on {
+            self.select_date(d);
+            self.open_new_appointment(d);
+        }
+        if let Some(d) = action_new_note_on {
+            self.select_date(d);
+            self.open_editor_window(EditorWindowTarget::Composer);
+        }
     }
 
     /// Rechtes Panel des Kalenders: Termine und Notizen des ausgewählten Tages.
@@ -4705,7 +5529,7 @@ impl MindGridApp {
         let mut action_new_appt = false;
         let mut action_new_note = false;
         let mut action_edit_appt: Option<Appointment> = None;
-        let mut action_delete_appt: Option<i64> = None;
+        let mut action_delete_appt: Option<PendingAppointmentDelete> = None;
         let mut action_edit_note: Option<Note> = None;
 
         egui::SidePanel::right("calendar_day_panel")
@@ -4738,7 +5562,7 @@ impl MindGridApp {
                         ui,
                         &format!("{} Termin(e)", appointments.len()),
                         11.5,
-                        p.accent,
+                        p.accent_text,
                         p.accent_soft,
                         Some(p.accent_border),
                     );
@@ -4807,7 +5631,7 @@ impl MindGridApp {
                                                     RichText::new(&time_label)
                                                         .size(12.0)
                                                         .strong()
-                                                        .color(p.accent),
+                                                        .color(p.accent_text),
                                                 );
                                             });
                                         ui.with_layout(
@@ -4825,7 +5649,17 @@ impl MindGridApp {
                                                 )
                                                 .clicked()
                                                 {
-                                                    action_delete_appt = Some(appt.id);
+                                                    action_delete_appt = Some(
+                                                        PendingAppointmentDelete {
+                                                            id: appt.id,
+                                                            label: format!(
+                                                                "{} • {} — {}",
+                                                                appt.appt_date.format("%d.%m.%Y"),
+                                                                appt.start_time.format("%H:%M"),
+                                                                appt.title
+                                                            ),
+                                                        },
+                                                    );
                                                 }
                                                 if icon_only_button(
                                                     ui,
@@ -4856,8 +5690,14 @@ impl MindGridApp {
                                             .max_height(120.0)
                                             .id_salt(("appt_details", appt.id))
                                             .show(ui, |ui| {
-                                                render_markdown_preview(ui, &appt.details, p);
+                                                render_markdown_preview(
+                                                    ui,
+                                                    &appt.details,
+                                                    p,
+                                                    false,
+                                                );
                                             });
+                                        self.render_preview_toggle(ui, p, "appt", appt.id);
                                     }
                                 });
                         }
@@ -4895,7 +5735,7 @@ impl MindGridApp {
                                             )
                                             .size(12.0)
                                             .strong()
-                                            .color(p.accent),
+                                            .color(p.accent_text),
                                         );
                                         if show_author && !note.author.is_empty() {
                                             ui.label(
@@ -4928,8 +5768,13 @@ impl MindGridApp {
                                         .max_height(110.0)
                                         .id_salt(("day_note_preview", note.id))
                                         .show(ui, |ui| {
-                                            render_markdown_preview(ui, &note.content, p);
+                                            let clicked_todos =
+                                                render_markdown_preview(ui, &note.content, p, true);
+                                            if !clicked_todos.is_empty() {
+                                                self.toggle_note_todos(note, &clicked_todos);
+                                            }
                                         });
+                                    self.render_preview_toggle(ui, p, "daynote", note.id);
                                 });
                         }
                     });
@@ -4944,8 +5789,8 @@ impl MindGridApp {
         if let Some(appt) = action_edit_appt {
             self.open_edit_appointment(&appt);
         }
-        if let Some(id) = action_delete_appt {
-            self.delete_appointment(id);
+        if let Some(pending) = action_delete_appt {
+            self.pending_appointment_delete = Some(pending);
         }
         if let Some(note) = action_edit_note {
             self.begin_note_edit(&note);
@@ -4970,7 +5815,7 @@ impl MindGridApp {
             } else {
                 "Neuer Termin"
             })
-            .size(16.0)
+            .size(FONT_PANEL_HEADING)
             .strong(),
         )
         .open(&mut open)
@@ -5045,7 +5890,7 @@ impl MindGridApp {
                     delete = true;
                 }
                 if ui
-                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(9)))
+                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(RADIUS_BTN)))
                     .clicked()
                 {
                     close = true;
@@ -5061,7 +5906,13 @@ impl MindGridApp {
             let id = draft.id;
             self.appointment_draft = None;
             if let Some(id) = id {
-                self.delete_appointment(id);
+                self.pending_appointment_delete = Some(PendingAppointmentDelete {
+                    id,
+                    label: format!(
+                        "{} • {} — {}",
+                        draft.date_str, draft.start_str, draft.title
+                    ),
+                });
             }
         } else if close || !open {
             self.appointment_draft = None;
@@ -5144,7 +5995,7 @@ impl MindGridApp {
                         save.set(true);
                     }
                     if ui
-                        .add(egui::Button::new("Fertig").corner_radius(CornerRadius::same(9)))
+                        .add(egui::Button::new("Fertig").corner_radius(CornerRadius::same(RADIUS_BTN)))
                         .clicked()
                     {
                         done.set(true);
@@ -5220,20 +6071,34 @@ impl MindGridApp {
                                 .size(12.5)
                                 .color(p.text_muted),
                         );
-                        ui.add(
+                        if add_invalidable_text_edit(
+                            ui,
+                            p,
+                            self.edit_invalid_date,
                             egui::TextEdit::singleline(&mut self.edit_date_str)
                                 .desired_width(96.0)
                                 .hint_text("JJJJ-MM-TT"),
-                        );
+                        )
+                        .changed()
+                        {
+                            self.edit_invalid_date = false;
+                        }
                         ui.label(
                             RichText::new("Uhrzeit:")
                                 .size(12.5)
                                 .color(p.text_muted),
                         );
-                        ui.add(
+                        if add_invalidable_text_edit(
+                            ui,
+                            p,
+                            self.edit_invalid_time,
                             egui::TextEdit::singleline(&mut self.edit_time_str)
                                 .desired_width(58.0),
-                        );
+                        )
+                        .changed()
+                        {
+                            self.edit_invalid_time = false;
+                        }
                     });
                     ui.add_space(6.0);
                     if self.edit_code_language.is_empty() {
@@ -5252,6 +6117,9 @@ impl MindGridApp {
                             })
                         {
                             save.set(true);
+                        }
+                        if resp.changed() {
+                            self.note_edit_dirty = true;
                         }
                     } else {
                         let colors = CodeColors::from_palette(
@@ -5276,6 +6144,9 @@ impl MindGridApp {
                             })
                         {
                             save.set(true);
+                        }
+                        if resp.changed() {
+                            self.note_edit_dirty = true;
                         }
                     }
                     let _ = id;
@@ -5331,15 +6202,34 @@ impl MindGridApp {
                             .color(p.text_muted),
                     );
 
-                    if let Some((msg, is_err, when)) = &self.status_message {
-                        if when.elapsed() < Duration::from_secs(8) {
+                    if let Some((msg, is_err, when)) = self.status_message.clone() {
+                        // Erfolgsmeldungen verblassen nach 8 s; Fehler bleiben
+                        // stehen (mit ✕ zum Schließen), damit sie nicht
+                        // unbemerkt verschwinden.
+                        let visible = is_err || when.elapsed() < Duration::from_secs(8);
+                        if visible {
                             ui.separator();
-                            let (col, bg) = if *is_err {
+                            let (col, bg) = if is_err {
                                 (p.danger, p.danger_soft)
                             } else {
                                 (p.accent, p.accent_soft)
                             };
-                            render_pill(ui, msg, 12.0, col, bg, None);
+                            render_pill(ui, &msg, 12.0, col, bg, None);
+                            if is_err
+                                && icon_only_button(
+                                    ui,
+                                    p,
+                                    UiIcon::Clear,
+                                    13.0,
+                                    Vec2::splat(22.0),
+                                    Some(p.danger),
+                                    p.bg_hover,
+                                    "Meldung ausblenden",
+                                )
+                                .clicked()
+                            {
+                                self.status_message = None;
+                            }
                         }
                     }
 
@@ -5475,7 +6365,7 @@ impl MindGridApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add(egui::Button::new("Schließen").corner_radius(CornerRadius::same(9)))
+                    .add(egui::Button::new("Schließen").corner_radius(CornerRadius::same(RADIUS_BTN)))
                     .clicked()
                 {
                     self.show_update_dialog = false;
@@ -5961,7 +6851,7 @@ impl MindGridApp {
                                             release.name, release.version
                                         ),
                                         12.0,
-                                        p.accent,
+                                        p.accent_text,
                                         p.accent_soft,
                                         None,
                                     );
@@ -6036,7 +6926,7 @@ impl MindGridApp {
                     if ui
                         .add(
                             egui::Button::new("Schließen")
-                                .corner_radius(CornerRadius::same(9)),
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
                         )
                         .clicked()
                     {
@@ -6255,6 +7145,16 @@ impl MindGridApp {
 
         for (version, entries) in [
             (
+                "1.1.8",
+                &[
+                    "Neu: Todo-Checkboxen ([ ]/[x]) sind in der Markdown-Vorschau direkt anklickbar und speichern die Notiz sofort.",
+                    "Neu: „Mehr anzeigen“-Toggles für lange Code-Vorschauen, Termin-Details und Notiz-Vorschauen im Kalender; Lösch-Button in der Wiki-Artikelliste und Clear-Button im Wiki-Suchfeld.",
+                    "Neu: Bestätigungs-Dialoge vor jedem Löschen (Notiz, Termin, Anhang) und Rückfrage beim Verwerfen ungespeicherter Änderungen; Esc bricht Editoren ab, Strg+F springt in die Suche, F5 aktualisiert.",
+                    "Geändert: Kontrast optimiert — Akzentfarbe als Textfarbe jetzt WCAG-geprüft (accent_text), gedämpfte Sekundärtexte in hellen Designs dunkler, Validierungsfehler bei Zeit/Datum mit roter Umrandung.",
+                    "Geändert: Barrierefreiheit — Tastaturfokus-Ringe, Zeiger-Cursor und Screenreader-Infos für eigene Buttons; Suchtreffer mit Textausschnitt und Hervorhebung, Suche mit Debounce statt Vollaktualisierung.",
+                ][..],
+            ),
+            (
                 "1.1.7",
                 &[
                     "Neu: Der Installer legt den Abhängigkeits-Lizenzbericht (THIRD_PARTY_LICENSES.md) neben LICENSE.txt und README.md im Programmordner ab.",
@@ -6343,7 +7243,7 @@ impl MindGridApp {
                 RichText::new(format!("Version {version}"))
                     .size(14.5)
                     .strong()
-                    .color(p.accent),
+                    .color(p.accent_text),
             );
             for entry in entries {
                 ui.label(
@@ -6450,6 +7350,8 @@ impl eframe::App for MindGridApp {
         self.check_scheduled_backup();
         self.poll_image_decodes(ctx);
         self.poll_update_check(ctx);
+        self.handle_global_shortcuts(ctx);
+        self.run_search_debounce(ctx);
         let p = apply_theme(ctx, self.config.theme, self.config.accent);
 
         self.render_top_bar(ctx, &p);
@@ -6468,6 +7370,8 @@ impl eframe::App for MindGridApp {
         self.render_backup_restore_modal(ctx, &p);
         self.render_day_delete_modal(ctx, &p);
         self.render_wiki_delete_modal(ctx, &p);
+        self.render_delete_confirm_modals(ctx, &p);
+        self.render_discard_edit_modal(ctx, &p);
         self.render_appointment_editor(ctx, &p);
         self.render_note_editor_window(ctx, &p);
         self.render_update_dialog(ctx, &p);
@@ -6538,6 +7442,64 @@ fn draw_symbol_icon(ui: &mut egui::Ui, size: f32, symbol: &str) {
     paint_symbol_icon(ui.painter(), rect, symbol);
 }
 
+fn with_alpha_color(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Rendert ein TextEdit; bei `invalid` mit roter Umrandung (Inline-Feedback
+/// für Parse-Fehler statt nur einer Meldung in der Statusleiste).
+fn add_invalidable_text_edit<'a>(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    invalid: bool,
+    edit: egui::TextEdit<'a>,
+) -> egui::Response {
+    if invalid {
+        let prev = ui.visuals_mut().widgets.inactive.bg_stroke;
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.3_f32, p.danger);
+        let r = ui.add(edit);
+        ui.visuals_mut().widgets.inactive.bg_stroke = prev;
+        r
+    } else {
+        ui.add(edit)
+    }
+}
+
+/// Kopfbereich eines Bestätigungs-Modals (Warn-Icon, Titel, Untertitel).
+fn confirm_modal_header(ui: &mut egui::Ui, p: &ThemePalette, title: &str, subtitle: &str) {
+    ui.horizontal(|ui| {
+        Frame::new()
+            .fill(p.danger_soft)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                draw_ui_icon(ui, 24.0, UiIcon::Delete, Some(p.danger));
+            });
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(title)
+                    .strong()
+                    .size(17.0)
+                    .color(p.text_primary),
+            );
+            ui.label(RichText::new(subtitle).size(12.5).color(p.text_muted));
+        });
+    });
+}
+
+/// Button-Zeile eines Bestätigungs-Modals: Danger-Aktion, dann Abbrechen.
+fn confirm_modal_buttons(ui: &mut egui::Ui, p: &ThemePalette, confirm: &mut bool, cancel: &mut bool) {
+    if danger_icon_button(ui, p, UiIcon::Delete, 17.5, "Endgültig löschen").clicked() {
+        *confirm = true;
+    }
+    if ui
+        .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(RADIUS_BTN)))
+        .clicked()
+    {
+        *cancel = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn custom_icon_button(
     ui: &mut egui::Ui,
@@ -6562,6 +7524,13 @@ fn custom_icon_button(
     let w = pad_x * 2.0 + icon_size + gap + galley.size().x;
     let h = (icon_size.max(galley.size().y) + pad_y * 2.0).max(32.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            if label.is_empty() { "Schaltfläche" } else { label },
+        )
+    });
 
     let (bg, bd) = if resp.is_pointer_button_down_on() {
         (p.accent_soft, Stroke::new(1.3_f32, p.accent))
@@ -6579,6 +7548,16 @@ fn custom_icon_button(
         egui::StrokeKind::Inside,
     );
 
+    if resp.has_focus() {
+        ui.painter().rect(
+            rect.expand(2.5),
+            CornerRadius::same(corner_radius + 2),
+            Color32::TRANSPARENT,
+            Stroke::new(1.5_f32, p.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+
     let icon_rect = Rect::from_center_size(
         pos2(rect.left() + pad_x + icon_size * 0.5, rect.center().y),
         Vec2::splat(icon_size),
@@ -6593,7 +7572,7 @@ fn custom_icon_button(
         ui.painter().galley(text_pos, galley, text_color);
     }
 
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn icon_button(
@@ -6610,7 +7589,7 @@ fn icon_button(
     } else {
         Stroke::new(1.0_f32, p.border)
     };
-    let color = if active { p.accent } else { p.text_primary };
+    let color = if active { p.accent_text } else { p.text_primary };
     custom_icon_button(
         ui,
         p,
@@ -6685,6 +7664,9 @@ fn icon_only_button(
     tooltip: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(box_size, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip.to_owned())
+    });
     let fill = if resp.is_pointer_button_down_on() {
         p.accent_soft
     } else if resp.hovered() {
@@ -6692,7 +7674,9 @@ fn icon_only_button(
     } else {
         Color32::TRANSPARENT
     };
-    let stroke = if resp.hovered() {
+    let stroke = if resp.has_focus() {
+        Stroke::new(1.5_f32, p.accent)
+    } else if resp.hovered() {
         Stroke::new(1.0_f32, p.border)
     } else {
         Stroke::NONE
@@ -6707,6 +7691,7 @@ fn icon_only_button(
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
     paint_ui_icon(ui.painter(), icon_rect, icon, tint);
     resp.on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6721,7 +7706,10 @@ fn symbol_tile(
     idle_fill: Color32,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(tile_size, Sense::click());
-    let (fill, stroke) = if selected {
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip.to_owned())
+    });
+    let (fill, stroke) = if resp.has_focus() || selected {
         (p.accent_soft, Stroke::new(1.8_f32, p.accent))
     } else if resp.hovered() {
         (p.bg_hover, Stroke::new(1.2_f32, p.accent_border))
@@ -6739,6 +7727,7 @@ fn symbol_tile(
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
     paint_symbol_icon(ui.painter(), icon_rect, icon);
     resp.on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn render_code_language_picker(ui: &mut egui::Ui, id_salt: &str, selected: &mut String) {
@@ -6815,6 +7804,9 @@ fn sidebar_tree_row(
 ) -> egui::Response {
     let width = ui.available_width().max(100.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.to_owned())
+    });
     let bg = if selected {
         p.accent_soft
     } else if resp.hovered() {
@@ -6822,7 +7814,7 @@ fn sidebar_tree_row(
     } else {
         Color32::TRANSPARENT
     };
-    let border = if selected {
+    let border = if selected || resp.has_focus() {
         Stroke::new(1.0_f32, p.accent_border)
     } else {
         Stroke::NONE
@@ -6844,7 +7836,7 @@ fn sidebar_tree_row(
             .rect_filled(indicator, CornerRadius::same(2), p.accent);
     }
 
-    let text_color = if selected { p.accent } else { p.text_primary };
+    let text_color = if selected { p.accent_text } else { p.text_primary };
     let font = if bold {
         FontId::proportional(font_size + 0.3)
     } else {
@@ -6859,31 +7851,40 @@ fn sidebar_tree_row(
     );
     ui.painter().galley(label_pos, text_galley, text_color);
 
-    // Count pill on the right
+    // Count pill on the right (bei 0 abgedimmt, damit leere Zeilen nicht wie
+    // Inhalte wirken)
+    let count_is_zero = count == 0;
+    let count_text_color = if selected {
+        p.accent_text
+    } else if count_is_zero {
+        with_alpha_color(p.text_muted, 100)
+    } else {
+        p.text_muted
+    };
     let count_str = count.to_string();
-    let count_galley = ui.painter().layout_no_wrap(
-        count_str,
-        FontId::proportional(11.5),
-        if selected { p.accent } else { p.text_muted },
-    );
+    let count_galley = ui
+        .painter()
+        .layout_no_wrap(count_str, FontId::proportional(11.5), count_text_color);
     let pill_w = (count_galley.size().x + 12.0).max(22.0);
     let pill_h = 18.0;
     let pill_rect = egui::Rect::from_min_size(
         egui::pos2(rect.right() - pill_w - 6.0, rect.center().y - pill_h * 0.5),
         Vec2::new(pill_w, pill_h),
     );
-    ui.painter().rect_filled(
-        pill_rect,
-        CornerRadius::same(9),
-        if selected { p.bg_card } else { p.bg_input },
-    );
+    if !count_is_zero || selected {
+        ui.painter().rect_filled(
+            pill_rect,
+            CornerRadius::same(9),
+            if selected { p.bg_card } else { p.bg_input },
+        );
+    }
     ui.painter().galley(
         egui::pos2(
             pill_rect.center().x - count_galley.size().x * 0.5,
             pill_rect.center().y - count_galley.size().y * 0.5,
         ),
         count_galley,
-        if selected { p.accent } else { p.text_muted },
+        count_text_color,
     );
 
     if let Some(badge_text) = badge {
@@ -6909,7 +7910,7 @@ fn sidebar_tree_row(
         );
     }
 
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn make_text_format(
@@ -6965,7 +7966,7 @@ fn render_inline_markdown(
     );
     let code_fmt = make_text_format(
         egui::FontId::monospace((font_size - 0.5).max(10.0)),
-        p.accent,
+        p.accent_text,
         p.bg_input,
         strikethrough,
         p,
@@ -7037,16 +8038,24 @@ fn render_code_block(ui: &mut egui::Ui, code: &str, p: &ThemePalette) {
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(code).monospace().color(p.accent));
+            ui.label(RichText::new(code).monospace().color(p.accent_text));
         });
 }
 
-fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
+/// Markdown-Preview inkl. klickbarer Todo-Checkboxen (`interactive = true`).
+/// Gibt die Indizes der angeklickten `[ ]`/`[x]`-Zeilen zurück.
+fn render_markdown_preview(
+    ui: &mut egui::Ui,
+    content: &str,
+    p: &ThemePalette,
+    interactive: bool,
+) -> Vec<usize> {
     let body_size = ui.style().text_styles[&egui::TextStyle::Body].size;
     let mut in_code_block = false;
     let mut code_lines: Vec<&str> = Vec::new();
+    let mut clicked_todos: Vec<usize> = Vec::new();
 
-    for line in content.lines() {
+    for (line_idx, line) in content.lines().enumerate() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             if in_code_block {
@@ -7070,21 +8079,43 @@ fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
         } else if let Some(h2) = trimmed.strip_prefix("## ") {
             ui.label(RichText::new(h2).size(16.0).strong().color(p.text_primary));
         } else if let Some(h3) = trimmed.strip_prefix("### ") {
-            ui.label(RichText::new(h3).size(14.5).strong().color(p.accent));
+            ui.label(RichText::new(h3).size(14.5).strong().color(p.accent_text));
         } else if let Some(todo) = trimmed
             .strip_prefix("- [ ] ")
             .or_else(|| trimmed.strip_prefix("[ ] "))
         {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
-                let (box_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                let sense = if interactive {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                };
+                let (box_rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), sense);
                 ui.painter().rect(
                     box_rect,
                     CornerRadius::same(4),
-                    p.bg_input,
+                    if interactive && resp.hovered() {
+                        p.bg_hover
+                    } else {
+                        p.bg_input
+                    },
                     Stroke::new(1.4_f32, p.accent),
                     egui::StrokeKind::Inside,
                 );
+                if interactive {
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Checkbox,
+                            true,
+                            "Aufgabe als erledigt markieren".to_owned(),
+                        )
+                    });
+                    if resp.clicked() {
+                        clicked_todos.push(line_idx);
+                    }
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
                 render_inline_markdown(
                     ui,
                     "",
@@ -7104,7 +8135,12 @@ fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
         {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
-                let (box_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                let sense = if interactive {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                };
+                let (box_rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), sense);
                 ui.painter()
                     .rect_filled(box_rect, CornerRadius::same(4), p.success);
                 paint_ui_icon(
@@ -7113,6 +8149,19 @@ fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
                     UiIcon::Check,
                     Some(Color32::WHITE),
                 );
+                if interactive {
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Checkbox,
+                            true,
+                            "Aufgabe wieder öffnen".to_owned(),
+                        )
+                    });
+                    if resp.clicked() {
+                        clicked_todos.push(line_idx);
+                    }
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
                 render_inline_markdown(
                     ui,
                     "",
@@ -7155,6 +8204,17 @@ fn render_markdown_preview(ui: &mut egui::Ui, content: &str, p: &ThemePalette) {
     if in_code_block && !code_lines.is_empty() {
         render_code_block(ui, &code_lines.join("\n"), p);
     }
+
+    clicked_todos
+}
+
+/// Stabiler Schlüssel für „Mehr anzeigen“-Toggles über alle Previews.
+fn preview_toggle_key(kind: &str, id: i64) -> i64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    kind.hash(&mut hasher);
+    id.hash(&mut hasher);
+    hasher.finish() as i64
 }
 
 /// Extrahiert alle eindeutigen `[[Wikilink]]`-Ziele aus einem Text (in Reihenfolge).
@@ -7203,7 +8263,7 @@ fn render_wiki_line(
                     .link(
                         RichText::new(format!("📄 {name}"))
                             .size(size)
-                            .color(p.accent),
+                            .color(p.accent_text),
                     )
                     .on_hover_text("Anhang öffnen")
                     .clicked()
@@ -7292,7 +8352,7 @@ fn render_wiki_links_family(
                     let target = after[..end].trim();
                     if !target.is_empty() {
                         if ui
-                            .link(RichText::new(target).size(size).color(p.accent))
+                            .link(RichText::new(target).size(size).color(p.accent_text))
                             .on_hover_text(format!("Artikel „{target}“ öffnen"))
                             .clicked()
                         {
@@ -7628,7 +8688,7 @@ fn render_wiki_body(
         } else if let Some(h2) = trimmed.strip_prefix("## ") {
             ui.label(RichText::new(h2).size(16.0).strong().color(p.text_primary));
         } else if let Some(h3) = trimmed.strip_prefix("### ") {
-            ui.label(RichText::new(h3).size(14.5).strong().color(p.accent));
+            ui.label(RichText::new(h3).size(14.5).strong().color(p.accent_text));
         } else if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -7800,8 +8860,85 @@ fn open_bytes_externally(file_name: &str, data: &[u8]) -> Result<(), String> {
 }
 
 /// Sortiert die Suchtreffer des Übersichtsfensters nach der gewählten Regel.
-fn sort_search_results(notes: &mut [Note], sort: SearchSort) {
-    match sort {
+/// Baut einen Suchtreffer-Snippet: Bei vorhandenem Suchbegriff um dessen
+/// erstes Vorkommen herum, sonst den Zeilenanfang; immer mit „…“-Ellipse.
+fn build_search_snippet(line: &str, term: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let truncate_from_start = |start: usize| -> String {
+        let mut s = String::new();
+        if start > 0 {
+            s.push('…');
+        }
+        for &c in chars.iter().skip(start).take(max_chars) {
+            s.push(c);
+        }
+        if chars.len() > start + max_chars {
+            s.push('…');
+        }
+        s
+    };
+    if chars.len() <= max_chars {
+        return line.to_string();
+    }
+    if term.is_empty() {
+        return truncate_from_start(0);
+    }
+    let lower_line = line.to_lowercase();
+    let lower_term = term.to_lowercase();
+    match lower_line.find(&lower_term) {
+        Some(byte_pos) => {
+            let char_pos = lower_line[..byte_pos].chars().count();
+            truncate_from_start(char_pos.saturating_sub(10))
+        }
+        None => truncate_from_start(0),
+    }
+}
+
+/// Rendert den Snippet und hebt Vorkommen des Suchbegriffs akzentuiert hervor.
+fn render_snippet_with_highlight(ui: &mut egui::Ui, preview: &str, term: &str, p: &ThemePalette) {
+    let font = FontId::proportional(12.5);
+    let mut job = egui::text::LayoutJob::default();
+    let mut rest = preview;
+    loop {
+        let found = if term.is_empty() {
+            None
+        } else {
+            rest.to_lowercase().find(&term.to_lowercase())
+        };
+        match found {
+            Some(byte_pos) => {
+                let before = &rest[..byte_pos];
+                let matched = &rest[byte_pos..byte_pos + term.len()];
+                if !before.is_empty() {
+                    job.append(
+                        before,
+                        0.0,
+                        egui::TextFormat::simple(font.clone(), p.text_muted),
+                    );
+                }
+                job.append(
+                    matched,
+                    0.0,
+                    egui::TextFormat::simple(font.clone(), p.accent_text),
+                );
+                rest = &rest[byte_pos + term.len()..];
+            }
+            None => {
+                if !rest.is_empty() {
+                    job.append(rest, 0.0, egui::TextFormat::simple(font, p.text_muted));
+                }
+                break;
+            }
+        }
+        if job.sections.len() > 20 {
+            job.append(rest, 0.0, egui::TextFormat::simple(font, p.text_muted));
+            break;
+        }
+    }
+    ui.label(job);
+}
+
+fn sort_search_results(notes: &mut [Note], sort: SearchSort) {    match sort {
         SearchSort::DateDesc => notes.sort_by(|a, b| {
             (b.note_date, b.note_time, b.id).cmp(&(a.note_date, a.note_time, a.id))
         }),
@@ -7986,6 +9123,84 @@ fn render_attachments(
                             *delete_request = Some(att.id);
                         }
                     });
+                } else if in_flight {
+                    // Platzhalter in Zielgröße, damit das Layout nicht springt,
+                    // während das Bild noch dekodiert wird.
+                    let frame = Frame::new()
+                        .fill(p.bg_input)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(14));
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(18.0));
+                            ui.label(
+                                RichText::new(format!("{} wird geladen…", att.file_name))
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
+                        });
+                    });
+                } else if failed.contains(&att.id) {
+                    // Dekodierung fehlgeschlagen: klar kennzeichnen statt
+                    // stumm als Dokument-Chip zu erscheinen.
+                    let frame = Frame::new()
+                        .fill(p.danger_soft)
+                        .stroke(Stroke::new(1.0_f32, p.danger))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10));
+                    let mut open_failed = false;
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            draw_ui_icon(ui, 16.0, UiIcon::Picture, Some(p.danger));
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&att.file_name)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Bild konnte nicht geladen werden — zum Öffnen extern klicken",
+                                    )
+                                    .size(11.0)
+                                    .color(p.danger),
+                                );
+                            });
+                            if icon_only_button(
+                                ui,
+                                p,
+                                UiIcon::OpenExternal,
+                                14.0,
+                                Vec2::new(26.0, 22.0),
+                                Some(p.danger),
+                                Color32::TRANSPARENT,
+                                "Extern öffnen",
+                            )
+                            .clicked()
+                            {
+                                open_failed = true;
+                            }
+                            if icon_only_button(
+                                ui,
+                                p,
+                                UiIcon::Delete,
+                                14.0,
+                                Vec2::new(26.0, 22.0),
+                                Some(p.danger),
+                                Color32::TRANSPARENT,
+                                "Anhang löschen",
+                            )
+                            .clicked()
+                            {
+                                *delete_request = Some(att.id);
+                            }
+                        });
+                    });
+                    if open_failed {
+                        *open_request = Some(att.id);
+                    }
                 } else {
                     // Bild konnte nicht dekodiert werden -> als Dokument-Chip zeigen
                     render_document_chip(ui, p, att, open_request, delete_request);

@@ -38,6 +38,7 @@ pub fn add_icon_font(fonts: &mut FontDefinitions) {
 pub enum UiIcon {
     BrandSpark,
     Today,
+    CalendarDays,
     Import,
     ExportDay,
     ExportAll,
@@ -75,6 +76,7 @@ fn ui_glyph(icon: UiIcon) -> char {
     match icon {
         UiIcon::BrandSpark => '\u{e416}', // sparkles
         UiIcon::Today => '\u{e063}',      // calendar
+        UiIcon::CalendarDays => '\u{e2b9}', // calendar-days
         UiIcon::Import => '\u{e22f}',     // import
         UiIcon::ExportDay => '\u{e082}',  // upload
         UiIcon::ExportAll => '\u{e0cf}',  // files
@@ -115,6 +117,7 @@ fn ui_default_color(icon: UiIcon) -> Color32 {
         UiIcon::BrandSpark | UiIcon::Check => Color32::WHITE,
         UiIcon::Today | UiIcon::ExportDay | UiIcon::Save | UiIcon::Picture
         | UiIcon::OpenExternal => Color32::from_rgb(59, 130, 246),
+        UiIcon::CalendarDays => Color32::from_rgb(245, 158, 11),
         UiIcon::Import | UiIcon::PlusNew => Color32::from_rgb(16, 185, 129),
         UiIcon::ExportAll | UiIcon::User | UiIcon::Help => Color32::from_rgb(99, 102, 241),
         UiIcon::ExportZip | UiIcon::SidebarOverview | UiIcon::FolderOpen

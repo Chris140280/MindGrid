@@ -1,5 +1,5 @@
 use eframe::egui::{
-    self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle,
+    self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Vec2,
 };
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +100,10 @@ pub struct ThemePalette {
     pub text_primary: Color32,
     pub text_muted: Color32,
     pub accent: Color32,
+    /// Akzentfarbe zur Verwendung als *Textfarbe* auf Karten-/Panelgrund:
+    /// bei hellen Themes so weit abgedunkelt, dass der Kontrast >= 4.5:1
+    /// bleibt (WCAG AA). Für Flächen (Badges, Balken) weiterhin `accent`.
+    pub accent_text: Color32,
     pub accent_soft: Color32,
     pub accent_border: Color32,
     pub danger: Color32,
@@ -111,6 +115,66 @@ pub struct ThemePalette {
 
 fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Zentrale Button-/Typografie-Konstanten (vorher Magic Numbers in ui.rs).
+pub const RADIUS_BTN: u8 = 9;
+pub const RADIUS_BTN_SMALL: u8 = 8;
+pub const BTN_MIN_SIZE: Vec2 = Vec2::splat(30.0);
+pub const FONT_PANEL_HEADING: f32 = 16.0;
+pub const FONT_TREE_ROW: f32 = 14.5;
+pub const FONT_TREE_ROW_SUB: f32 = 13.5;
+
+fn srgb_channel_to_linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Relative Luminanz nach WCAG (sRGB).
+fn relative_luminance(c: Color32) -> f32 {
+    let lin = |v: u8| srgb_channel_to_linear(v as f32 / 255.0);
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// Kontrastverhältnis zweier opaker Farben nach WCAG (1.0 ..= 21.0).
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Hellt eine Farbe Richtung Weiß auf (für dunkle Themes).
+fn lighten(c: Color32, amount: f32) -> Color32 {
+    let mix = |v: u8| (v as f32 + (255.0 - v as f32) * amount).round() as u8;
+    Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
+}
+
+/// Dunkelt eine Farbe Richtung Schwarz ab (für helle Themes).
+fn darken(c: Color32, amount: f32) -> Color32 {
+    let mix = |v: u8| (v as f32 * (1.0 - amount)).round() as u8;
+    Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
+}
+
+/// Liefert eine Variante von `accent`, die auf `background` mindestens
+/// `min_contrast` (WCAG AA für Fließtext: 4.5:1) erreicht. Dunkle Hintergründe
+/// werden durch Aufhellen gelöst, helle durch Abdunkeln.
+fn accent_for_contrast(accent: Color32, background: Color32, is_dark: bool) -> Color32 {
+    let mut color = accent;
+    for _ in 0..40 {
+        if contrast_ratio(color, background) >= 4.5 {
+            return color;
+        }
+        color = if is_dark {
+            lighten(color, 0.08)
+        } else {
+            darken(color, 0.08)
+        };
+    }
+    color
 }
 
 /// Farbtabellen-Eintrag je Theme. Alle Farben als RGBA (unmultiplied), sodass
@@ -191,7 +255,7 @@ const THEME_COLORS: [ThemeColors; 10] = [
         border: [214, 222, 235, 255],
         border_subtle: [229, 235, 244, 255],
         text_primary: [15, 23, 42, 255],
-        text_muted: [100, 116, 139, 255],
+        text_muted: [71, 85, 105, 255],
         danger: [220, 38, 38, 255],
         success: [22, 163, 74, 255],
         accent_soft_alpha: 28,
@@ -237,7 +301,7 @@ const THEME_COLORS: [ThemeColors; 10] = [
         border: [212, 200, 178, 255],
         border_subtle: [228, 218, 198, 255],
         text_primary: [58, 44, 30, 255],
-        text_muted: [122, 104, 84, 255],
+        text_muted: [101, 85, 66, 255],
         danger: [194, 65, 52, 255],
         success: [46, 125, 50, 255],
         accent_soft_alpha: 32,
@@ -329,7 +393,7 @@ const THEME_COLORS: [ThemeColors; 10] = [
         border: [216, 208, 183, 255],
         border_subtle: [230, 223, 201, 255],
         text_primary: [7, 54, 66, 255],
-        text_muted: [101, 123, 131, 255],
+        text_muted: [77, 104, 112, 255],
         danger: [220, 50, 47, 255],
         success: [133, 153, 0, 255],
         accent_soft_alpha: 30,
@@ -378,7 +442,7 @@ const THEME_COLORS: [ThemeColors; 10] = [
         border: [120, 138, 172, 105],
         border_subtle: [150, 165, 195, 80],
         text_primary: [15, 23, 42, 255],
-        text_muted: [92, 107, 130, 255],
+        text_muted: [71, 85, 105, 255],
         danger: [220, 38, 38, 255],
         success: [22, 163, 74, 255],
         accent_soft_alpha: 30,
@@ -410,6 +474,7 @@ pub fn palette(theme: ThemeId, accent: AccentId) -> ThemePalette {
         text_primary: rgba(c.text_primary),
         text_muted: rgba(c.text_muted),
         accent: acc,
+        accent_text: accent_for_contrast(acc, rgba(c.bg_card), c.is_dark),
         accent_soft: with_alpha(acc, c.accent_soft_alpha),
         accent_border: with_alpha(acc, c.accent_border_alpha),
         danger,
@@ -525,6 +590,45 @@ mod tests {
             seen[idx] = true;
         }
         assert!(seen.iter().all(|&s| s));
+    }
+
+    /// text_muted und accent_text müssen auf Sidebar-, Haupt- und Karten-
+    /// grund WCAG-AA-Fließtextkontrast (4.5:1) erreichen.
+    #[test]
+    fn muted_and_accent_text_meet_wcag_contrast() {
+        for theme in ThemeId::ALL {
+            for accent in AccentId::ALL {
+                let p = palette(*theme, *accent);
+                for bg in [p.bg_sidebar, p.bg_main] {
+                    let muted = contrast_ratio(p.text_muted, bg);
+                    assert!(
+                        muted >= 4.5,
+                        "{theme:?}/{accent:?}: text_muted auf bg_sidebar/bg_main nur {muted:.2}:1"
+                    );
+                }
+                let accent_text = contrast_ratio(p.accent_text, p.bg_card);
+                assert!(
+                    accent_text >= 4.5,
+                    "{theme:?}/{accent:?}: accent_text auf bg_card nur {accent_text:.2}:1"
+                );
+            }
+        }
+    }
+
+    /// Auf dunklen Themes bleibt accent_text die Akzentfarbe (oder eine leichte
+    /// Aufhellung), auf hellen wird sie deutlich abgedunkelt.
+    #[test]
+    fn accent_text_is_derived_per_theme_brightness() {
+        for accent in AccentId::ALL {
+            let dark = palette(ThemeId::Dark, *accent);
+            assert!(dark.accent_text.r() >= accent.color().r());
+            assert!(dark.accent_text.g() >= accent.color().g());
+            assert!(dark.accent_text.b() >= accent.color().b());
+            let light = palette(ThemeId::Light, *accent);
+            assert!(light.accent_text.r() <= accent.color().r());
+            assert!(light.accent_text.g() <= accent.color().g());
+            assert!(light.accent_text.b() <= accent.color().b());
+        }
     }
 
     /// Spot-Checks: Tabellenwerte gegen die alten Literal-Werte (RGBA,
