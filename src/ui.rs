@@ -180,6 +180,9 @@ pub struct MindGridApp {
     pub(crate) chat_client: Option<ChatClient>,
     pub(crate) chat_discovery_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     pub(crate) chat_server: Option<ChatServerHandle>,
+
+    // Lokales Terminal (PTY + VT-Emulator)
+    pub(crate) terminal: Option<crate::terminal::TerminalBackend>,
 }
 
 /// Ziel des frei vergrößerbaren Notiz-Editor-Fensters.
@@ -379,6 +382,8 @@ impl MindGridApp {
             chat_client: None,
             chat_discovery_rx: None,
             chat_server: None,
+
+            terminal: None,
         };
 
         // Zuletzt verwendeten Host als Vorschlag im Chat-Verbindungsdialog.
@@ -1785,7 +1790,8 @@ impl MindGridApp {
         } else if esc && self.wiki_editing {
             self.request_discard_wiki_edit();
         }
-        if ctrl_f {
+        if ctrl_f && !self.config.show_terminal {
+            // Im Terminal gehoert Strg+F der Shell (Steuerzeichen), nicht der Suche.
             let id = if self.config.show_wiki {
                 egui::Id::new("wiki_search_input")
             } else {
@@ -2509,17 +2515,21 @@ impl MindGridApp {
                         UiIcon::SidebarOverview,
                         18.0,
                         view_label("Notizen"),
-                        !self.config.show_calendar && !self.config.show_chat,
+                        !self.config.show_calendar
+                            && !self.config.show_chat
+                            && !self.config.show_terminal,
                     )
                     .on_hover_text("Klassische Notiz-Ansicht mit Tagesliste")
                     .clicked()
                     && (self.config.show_calendar
                         || self.config.show_wiki
-                        || self.config.show_chat)
+                        || self.config.show_chat
+                        || self.config.show_terminal)
                     {
                         self.config.show_calendar = false;
                         self.config.show_wiki = false;
                         self.config.show_chat = false;
+                        self.config.show_terminal = false;
                         self.save_config_with_status();
                     }
                     if icon_button(
@@ -2534,11 +2544,13 @@ impl MindGridApp {
                     .clicked()
                     && (!self.config.show_calendar
                         || self.config.show_wiki
-                        || self.config.show_chat)
+                        || self.config.show_chat
+                        || self.config.show_terminal)
                     {
                         self.config.show_calendar = true;
                         self.config.show_wiki = false;
                         self.config.show_chat = false;
+                        self.config.show_terminal = false;
                         self.save_config_with_status();
                         let selected = self.selected_date;
                         self.select_date(selected);
@@ -2555,11 +2567,14 @@ impl MindGridApp {
                         "Wissensdatenbank: Artikel mit Markdown und [[Wikilinks]]",
                     )
                     .clicked()
-                    && (!self.config.show_wiki || self.config.show_chat)
+                    && (!self.config.show_wiki
+                        || self.config.show_chat
+                        || self.config.show_terminal)
                     {
                         self.config.show_wiki = true;
                         self.config.show_calendar = false;
                         self.config.show_chat = false;
+                        self.config.show_terminal = false;
                         self.save_config_with_status();
                         self.refresh_wiki();
                     }
@@ -2580,6 +2595,27 @@ impl MindGridApp {
                         self.config.show_chat = true;
                         self.config.show_calendar = false;
                         self.config.show_wiki = false;
+                        self.config.show_terminal = false;
+                        self.save_config_with_status();
+                    }
+                    if icon_button(
+                        ui,
+                        p,
+                        UiIcon::Terminal,
+                        18.0,
+                        view_label("Terminal"),
+                        self.config.show_terminal,
+                    )
+                    .on_hover_text(
+                        "Lokales Terminal: PowerShell mit VT-Emulation und Scrollback",
+                    )
+                    .clicked()
+                    && !self.config.show_terminal
+                    {
+                        self.config.show_terminal = true;
+                        self.config.show_calendar = false;
+                        self.config.show_wiki = false;
+                        self.config.show_chat = false;
                         self.save_config_with_status();
                     }
 
@@ -7416,6 +7452,8 @@ impl eframe::App for MindGridApp {
         self.chat_poll(ctx);
         if self.config.show_chat {
             self.render_chat_view(ctx, &p);
+        } else if self.config.show_terminal {
+            self.render_terminal_view(ctx, &p);
         } else if self.config.show_wiki {
             self.render_wiki_view(ctx, &p);
         } else if self.config.show_calendar {
@@ -7440,6 +7478,8 @@ impl eframe::App for MindGridApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Chat-Verbindung und ggf. Chat-Host sauber beenden.
         self.chat_disconnect();
+        // Terminal-Sitzung beenden.
+        self.terminal_shutdown();
         self.save_all_on_exit();
         // Entpackte Anhänge aufräumen; offene Dateien in externen Programmen
         // lassen sich auf Windows evtl. nicht löschen — Fehler ignorieren.

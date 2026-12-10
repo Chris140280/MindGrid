@@ -232,6 +232,9 @@ pub struct AppConfig {
     /// true = Team-Chat-Ansicht (hat Vorrang vor Wiki/Kalender/Notizen).
     #[serde(default)]
     pub show_chat: bool,
+    /// true = Terminal-Ansicht (hat Vorrang vor Chat/Wiki/Kalender/Notizen).
+    #[serde(default)]
+    pub show_terminal: bool,
     /// TCP-Port des Team-Chats (Host und Client-Verbindungen).
     #[serde(default = "default_chat_port")]
     pub chat_port: u16,
@@ -259,6 +262,7 @@ impl Default for AppConfig {
             show_calendar: false,
             show_wiki: false,
             show_chat: false,
+            show_terminal: false,
             chat_port: default_chat_port(),
             chat_last_host: String::new(),
             backup: BackupConfig::default(),

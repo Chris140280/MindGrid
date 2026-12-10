@@ -74,6 +74,7 @@ pub enum UiIcon {
     Hash,
     Smile,
     Users,
+    Terminal,
 }
 
 /// Lucide-Codepoint je UI-Icon.
@@ -117,6 +118,7 @@ fn ui_glyph(icon: UiIcon) -> char {
         UiIcon::Hash => '\u{e0f3}',       // hash
         UiIcon::Smile => '\u{e168}',      // smile
         UiIcon::Users => '\u{e1a4}',      // users
+        UiIcon::Terminal => '\u{e20a}',   // square-terminal
     }
 }
 
@@ -144,6 +146,7 @@ fn ui_default_color(icon: UiIcon) -> Color32 {
         UiIcon::MessageCircle | UiIcon::Send => Color32::from_rgb(16, 185, 129),
         UiIcon::Hash | UiIcon::Users => Color32::from_rgb(99, 102, 241),
         UiIcon::Smile => Color32::from_rgb(245, 158, 11),
+        UiIcon::Terminal => Color32::from_rgb(14, 165, 233),
     }
 }
 

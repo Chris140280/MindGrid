@@ -11,6 +11,8 @@ mod markdown;
 mod models;
 #[cfg(test)]
 mod repro_tests;
+mod terminal;
+mod terminal_ui;
 mod theme;
 mod ui;
 mod update;
