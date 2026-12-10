@@ -7187,6 +7187,14 @@ impl MindGridApp {
 
         for (version, entries) in [
             (
+                "1.1.10",
+                &[
+                    "Behoben: Ansichts-Buttons (Notizen, Kalender, Wissen) funktionieren wieder, während der Chat geöffnet ist.",
+                    "Behoben: Die Eingabezeile des Chats (Text, Anhänge, Emojis, Senden) bleibt unten sichtbar, statt hinter den Panelrand zu rutschen.",
+                    "Behoben: Der Installer schreibt die korrekte App-Version in die Uninstall-Metadaten; der Release-Workflow prüft App- und Installer-Version gegen den Tag.",
+                ][..],
+            ),
+            (
                 "1.1.9",
                 &[
                     "Neu: Team-Chat im lokalen Netzwerk — Kanäle und Direktnachrichten, Emojis und Anhänge (bis 8 MB), lokale Benutzerverwaltung mit Passwort-Hashing. Ein Client übernimmt per Klick die Host-Rolle, andere Instanzen finden den Host per Netzwerksuche.",
