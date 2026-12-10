@@ -7223,6 +7223,14 @@ impl MindGridApp {
 
         for (version, entries) in [
             (
+                "1.1.11",
+                &[
+                    "Neu: Eingebautes Terminal mit echter PowerShell-Sitzung, VT-Emulation, 256 Farben und 10.000 Zeilen Scrollback.",
+                    "Neu: Terminal-Eingabe mit Steuerzeichen (Strg+C, Strg+L, Pfeiltasten), Maus-Scroll und Zwischenablage (Strg+V).",
+                    "Neu: Die Terminal-Ansicht passt Gitter und PTY automatisch an die Fenstergröße an und bietet neue Sitzungen nach Prozessende.",
+                ][..],
+            ),
+            (
                 "1.1.10",
                 &[
                     "Behoben: Ansichts-Buttons (Notizen, Kalender, Wissen) funktionieren wieder, während der Chat geöffnet ist.",
