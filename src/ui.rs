@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::backup::{self, BackupSelection};
+use crate::chat::{ChatClient, ChatServerHandle};
+use crate::chat_ui::ChatState;
 use crate::code_editor::{self, CodeColors};
 use crate::config::{
     config_file_path, AppConfig, BackupSchedule, OverviewSort, SearchSort, UpdateCheckMode,
@@ -31,7 +33,7 @@ use crate::theme::{
 use crate::update::{self, ReleaseInfo, UpdateError};
 
 pub struct MindGridApp {
-    config: AppConfig,
+    pub(crate) config: AppConfig,
     db: Option<NoteDb>,
     db_error: Option<String>,
 
@@ -172,6 +174,12 @@ pub struct MindGridApp {
         Option<std::sync::mpsc::Receiver<Result<ReleaseInfo, UpdateError>>>,
     update_result: Option<Result<ReleaseInfo, UpdateError>>,
     show_update_dialog: bool,
+
+    // Team-Chat (LAN-Messenger)
+    pub(crate) chat_state: ChatState,
+    pub(crate) chat_client: Option<ChatClient>,
+    pub(crate) chat_discovery_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    pub(crate) chat_server: Option<ChatServerHandle>,
 }
 
 /// Ziel des frei vergrößerbaren Notiz-Editor-Fensters.
@@ -366,7 +374,15 @@ impl MindGridApp {
             update_receiver: None,
             update_result: None,
             show_update_dialog: false,
+
+            chat_state: ChatState::default(),
+            chat_client: None,
+            chat_discovery_rx: None,
+            chat_server: None,
         };
+
+        // Zuletzt verwendeten Host als Vorschlag im Chat-Verbindungsdialog.
+        app.chat_state.host_addr = app.config.chat_last_host.clone();
 
         let db_path = app.config.db_path.clone();
         app.connect_db(&db_path);
@@ -376,7 +392,7 @@ impl MindGridApp {
         app
     }
 
-    fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+    pub(crate) fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_message = Some((msg.into(), is_error, Instant::now()));
     }
 
@@ -458,7 +474,7 @@ impl MindGridApp {
 
     /// Speichert die Konfiguration und zeigt Fehler als Statusmeldung,
     /// statt sie still zu verschlucken.
-    fn save_config_with_status(&mut self) {
+    pub(crate) fn save_config_with_status(&mut self) {
         if let Err(e) = self.config.save() {
             self.set_status(
                 format!("Einstellungen konnten nicht gespeichert werden: {e}"),
@@ -2539,6 +2555,25 @@ impl MindGridApp {
                         self.config.show_calendar = false;
                         self.save_config_with_status();
                         self.refresh_wiki();
+                    }
+                    if icon_button(
+                        ui,
+                        p,
+                        UiIcon::MessageCircle,
+                        18.0,
+                        view_label("Chat"),
+                        self.config.show_chat,
+                    )
+                    .on_hover_text(
+                        "Team-Chat im lokalen Netzwerk: Kanäle, DMs, Emojis und Anhänge",
+                    )
+                    .clicked()
+                    && !self.config.show_chat
+                    {
+                        self.config.show_chat = true;
+                        self.config.show_calendar = false;
+                        self.config.show_wiki = false;
+                        self.save_config_with_status();
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -7145,6 +7180,13 @@ impl MindGridApp {
 
         for (version, entries) in [
             (
+                "1.1.9",
+                &[
+                    "Neu: Team-Chat im lokalen Netzwerk — Kanäle und Direktnachrichten, Emojis und Anhänge (bis 8 MB), lokale Benutzerverwaltung mit Passwort-Hashing. Ein Client übernimmt per Klick die Host-Rolle, andere Instanzen finden den Host per Netzwerksuche.",
+                    "Neu: Chat-Einstellungen — eigener TCP-Port konfigurierbar, zuletzt verwendete Host-Adresse wird gemerkt; Online-Status und Unread-Zähler in der Kanalliste.",
+                ][..],
+            ),
+            (
                 "1.1.8",
                 &[
                     "Neu: Todo-Checkboxen ([ ]/[x]) sind in der Markdown-Vorschau direkt anklickbar und speichern die Notiz sofort.",
@@ -7356,7 +7398,10 @@ impl eframe::App for MindGridApp {
 
         self.render_top_bar(ctx, &p);
         self.render_status_bar(ctx, &p);
-        if self.config.show_wiki {
+        self.chat_poll(ctx);
+        if self.config.show_chat {
+            self.render_chat_view(ctx, &p);
+        } else if self.config.show_wiki {
             self.render_wiki_view(ctx, &p);
         } else if self.config.show_calendar {
             self.render_calendar_day_panel(ctx, &p);
@@ -7378,6 +7423,8 @@ impl eframe::App for MindGridApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Chat-Verbindung und ggf. Chat-Host sauber beenden.
+        self.chat_disconnect();
         self.save_all_on_exit();
         // Entpackte Anhänge aufräumen; offene Dateien in externen Programmen
         // lassen sich auf Windows evtl. nicht löschen — Fehler ignorieren.
@@ -7432,7 +7479,7 @@ fn symbol_label(icon: &str) -> &'static str {
         .unwrap_or("Notiz")
 }
 
-fn draw_ui_icon(ui: &mut egui::Ui, size: f32, icon: UiIcon, tint: Option<Color32>) {
+pub(crate) fn draw_ui_icon(ui: &mut egui::Ui, size: f32, icon: UiIcon, tint: Option<Color32>) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     paint_ui_icon(ui.painter(), rect, icon, tint);
 }
@@ -7575,7 +7622,7 @@ fn custom_icon_button(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn icon_button(
+pub(crate) fn icon_button(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     icon: UiIcon,
@@ -7653,7 +7700,7 @@ fn danger_icon_button(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn icon_only_button(
+pub(crate) fn icon_only_button(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     icon: UiIcon,

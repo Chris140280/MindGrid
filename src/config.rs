@@ -74,6 +74,10 @@ fn default_auto_sync_secs() -> u64 {
     5
 }
 
+fn default_chat_port() -> u16 {
+    crate::chat::DEFAULT_CHAT_PORT
+}
+
 fn default_show_author() -> bool {
     true
 }
@@ -225,6 +229,15 @@ pub struct AppConfig {
     /// true = Wissensdatenbank-Ansicht (hat Vorrang vor Kalender/Notizen).
     #[serde(default)]
     pub show_wiki: bool,
+    /// true = Team-Chat-Ansicht (hat Vorrang vor Wiki/Kalender/Notizen).
+    #[serde(default)]
+    pub show_chat: bool,
+    /// TCP-Port des Team-Chats (Host und Client-Verbindungen).
+    #[serde(default = "default_chat_port")]
+    pub chat_port: u16,
+    /// Zuletzt verbundener Chat-Host (IP:Port) als Verbindungsvorschlag.
+    #[serde(default)]
+    pub chat_last_host: String,
     #[serde(default)]
     pub backup: BackupConfig,
     /// Automatische Suche nach neuen Programm-Releases auf GitHub.
@@ -245,6 +258,9 @@ impl Default for AppConfig {
             show_author: default_show_author(),
             show_calendar: false,
             show_wiki: false,
+            show_chat: false,
+            chat_port: default_chat_port(),
+            chat_last_host: String::new(),
             backup: BackupConfig::default(),
             update_check: UpdateCheckMode::default(),
         }

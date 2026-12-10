@@ -69,6 +69,11 @@ pub enum UiIcon {
     User,
     Book,
     Help,
+    MessageCircle,
+    Send,
+    Hash,
+    Smile,
+    Users,
 }
 
 /// Lucide-Codepoint je UI-Icon.
@@ -107,6 +112,11 @@ fn ui_glyph(icon: UiIcon) -> char {
         UiIcon::User => '\u{e19f}',       // user
         UiIcon::Book => '\u{e05f}',       // book-open
         UiIcon::Help => '\u{e082}',       // circle-question-mark
+        UiIcon::MessageCircle => '\u{e11a}', // message-circle
+        UiIcon::Send => '\u{e156}',       // send
+        UiIcon::Hash => '\u{e0f3}',       // hash
+        UiIcon::Smile => '\u{e168}',      // smile
+        UiIcon::Users => '\u{e1a4}',      // users
     }
 }
 
@@ -131,6 +141,9 @@ fn ui_default_color(icon: UiIcon) -> Color32 {
         UiIcon::Copy => Color32::from_rgb(2, 132, 199),
         UiIcon::Paste => Color32::from_rgb(34, 197, 94),
         UiIcon::Delete => Color32::from_rgb(239, 68, 68),
+        UiIcon::MessageCircle | UiIcon::Send => Color32::from_rgb(16, 185, 129),
+        UiIcon::Hash | UiIcon::Users => Color32::from_rgb(99, 102, 241),
+        UiIcon::Smile => Color32::from_rgb(245, 158, 11),
     }
 }
 

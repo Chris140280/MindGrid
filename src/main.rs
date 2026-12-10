@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backup;
+mod chat;
+mod chat_ui;
 mod code_editor;
 mod config;
 mod db;
