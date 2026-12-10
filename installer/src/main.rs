@@ -13,7 +13,9 @@ const LICENSE_TXT: &[u8] = include_bytes!("../../LICENSE");
 const README_MD: &[u8] = include_bytes!("../../README.md");
 const THIRD_PARTY_LICENSES_MD: &[u8] = include_bytes!("../../THIRD_PARTY_LICENSES.md");
 
-const APP_VERSION: &str = "1.1.3";
+// Versionsmetadaten: direkt aus der Crate-Version des Installers beziehen,
+// damit sie beim Release nicht mehr manuell nachgezogen werden muessen.
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNINSTALL_REG_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\MindGrid";
 const LEGACY_UNINSTALL_REG_KEY: &str =

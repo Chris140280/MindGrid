@@ -43,7 +43,12 @@ jobs:
             Write-Error "Tag ($tag) passt nicht zur Version in Cargo.toml ($cargoVersion)."
             exit 1
           }
-          Write-Host "Version stimmt mit Tag überein: $cargoVersion"
+          $installerVersion = (Select-String -Path installer/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($installerVersion -ne $expected) {
+            Write-Error "Tag ($tag) passt nicht zur Version in installer/Cargo.toml ($installerVersion)."
+            exit 1
+          }
+          Write-Host "Version stimmt mit Tag ueberein: $cargoVersion (App und Installer)"
 
       - name: Tests ausführen
         run: cargo test --locked
