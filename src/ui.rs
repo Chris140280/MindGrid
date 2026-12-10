@@ -2509,14 +2509,17 @@ impl MindGridApp {
                         UiIcon::SidebarOverview,
                         18.0,
                         view_label("Notizen"),
-                        !self.config.show_calendar,
+                        !self.config.show_calendar && !self.config.show_chat,
                     )
                     .on_hover_text("Klassische Notiz-Ansicht mit Tagesliste")
                     .clicked()
-                    && (self.config.show_calendar || self.config.show_wiki)
+                    && (self.config.show_calendar
+                        || self.config.show_wiki
+                        || self.config.show_chat)
                     {
                         self.config.show_calendar = false;
                         self.config.show_wiki = false;
+                        self.config.show_chat = false;
                         self.save_config_with_status();
                     }
                     if icon_button(
@@ -2529,10 +2532,13 @@ impl MindGridApp {
                     )
                     .on_hover_text("Monatskalender mit Terminen und Notizen")
                     .clicked()
-                    && (!self.config.show_calendar || self.config.show_wiki)
+                    && (!self.config.show_calendar
+                        || self.config.show_wiki
+                        || self.config.show_chat)
                     {
                         self.config.show_calendar = true;
                         self.config.show_wiki = false;
+                        self.config.show_chat = false;
                         self.save_config_with_status();
                         let selected = self.selected_date;
                         self.select_date(selected);
@@ -2549,10 +2555,11 @@ impl MindGridApp {
                         "Wissensdatenbank: Artikel mit Markdown und [[Wikilinks]]",
                     )
                     .clicked()
-                    && !self.config.show_wiki
+                    && (!self.config.show_wiki || self.config.show_chat)
                     {
                         self.config.show_wiki = true;
                         self.config.show_calendar = false;
+                        self.config.show_chat = false;
                         self.save_config_with_status();
                         self.refresh_wiki();
                     }

@@ -960,7 +960,10 @@ impl MindGridApp {
 
         // Nachrichtenliste.
         ScrollArea::vertical()
-            .auto_shrink([false, false])
+            // In der Hoehe auf den Inhalt schrumpfen, damit die Eingabezeile
+            // darunter sichtbar bleibt; bei langen Verlaeufen wird der
+            // verfuegbare Platz gedeckelt.
+            .auto_shrink([false, true])
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 ui.add_space(8.0);
