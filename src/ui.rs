@@ -7504,7 +7504,10 @@ impl eframe::App for MindGridApp {
         } else if self.config.show_chat {
             self.render_chat_view(ctx, &p);
         } else if self.config.show_terminal {
-            self.render_terminal_view(ctx, &p);
+            // Terminal laeuft im eigenen Fenster; das Hauptfenster zeigt die
+            // klassische Notiz-Ansicht.
+            self.render_left_panel(ctx, &p);
+            self.render_right_panel(ctx, &p);
         } else if self.config.show_wiki {
             self.render_wiki_view(ctx, &p);
         } else if self.config.show_calendar {
@@ -7513,6 +7516,9 @@ impl eframe::App for MindGridApp {
         } else {
             self.render_left_panel(ctx, &p);
             self.render_right_panel(ctx, &p);
+        }
+        if self.config.show_terminal {
+            self.render_terminal_view(ctx, &p);
         }
         self.render_settings_modal(ctx, &p);
         self.render_help_modal(ctx, &p);

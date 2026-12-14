@@ -34,8 +34,30 @@ impl MindGridApp {
         Ok(())
     }
 
-    /// Zeichnet die Terminal-Ansicht (exklusive Vollansicht wie Chat/Wiki).
+    /// Zeigt das Terminal in einem eigenen Betriebssystem-Fenster (egui-Viewport),
+    /// bewusst schmaler als der Bildschirm; frei verschiebbar und skalierbar.
     pub fn render_terminal_view(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        ctx.show_viewport_immediate(
+            egui::ViewportId(egui::Id::new("terminal_fenster")),
+            egui::ViewportBuilder::default()
+                .with_title("MindGrid – Terminal")
+                .with_inner_size([900.0, 540.0])
+                .with_min_inner_size([320.0, 200.0]),
+            |ctx, _class| {
+                self.render_terminal_window(ctx, p);
+            },
+        );
+    }
+
+    /// Inhalt des Terminal-Fensters.
+    fn render_terminal_window(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        // Fenster ueber das X schliessen: Sitzung beenden, Ansicht ausschalten.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.terminal_shutdown();
+            self.config.show_terminal = false;
+            self.save_config_with_status();
+            return;
+        }
         // Lazy Spawn beim ersten Anzeigen.
         if self.terminal.is_none() {
             if let Err(e) = self.terminal_spawn() {
