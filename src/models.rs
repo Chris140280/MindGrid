@@ -188,6 +188,45 @@ pub fn german_weekday_name(weekday: chrono::Weekday) -> &'static str {
     }
 }
 
+/// Ein gemeinsames Projekt mit Mindmap, an dem mehrere Nutzer arbeiten können.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Ein Knoten einer Projekt-Mindmap. Positionen werden geteilt gespeichert,
+/// damit alle Clients dasselbe Layout sehen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MindmapNode {
+    pub id: i64,
+    pub project_id: i64,
+    /// `None` = Wurzelknoten.
+    pub parent_id: Option<i64>,
+    pub text: String,
+    /// Hex-Farbe wie `#4f46e5`; leer = Theme-Akzentfarbe.
+    pub color: String,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Aktive Präsenz eines Nutzers in einem Projekt (Heartbeat-basiert).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MindmapPresence {
+    pub client_id: String,
+    pub user_name: String,
+    /// Knoten, den dieser Nutzer gerade ausgewählt/bearbeitet hat.
+    pub node_id: Option<i64>,
+    pub last_seen: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct DaySummary {
     pub date: NaiveDate,

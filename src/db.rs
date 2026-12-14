@@ -6,7 +6,8 @@ use std::path::Path;
 
 use crate::markdown::ImportedNote;
 use crate::models::{
-    Appointment, Article, ArticleSummary, Attachment, AttachmentKind, DaySummary, Note,
+    Appointment, Article, ArticleSummary, Attachment, AttachmentKind, DaySummary, MindmapNode,
+    MindmapPresence, Note, Project,
 };
 
 pub struct NoteDb {
@@ -103,7 +104,37 @@ impl NoteDb {
                 size_bytes INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_article_attachments_article ON article_attachments(article_id);",
+            CREATE INDEX IF NOT EXISTS idx_article_attachments_article ON article_attachments(article_id);
+            CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
+            CREATE TABLE IF NOT EXISTS mindmap_nodes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                parent_id INTEGER REFERENCES mindmap_nodes(id) ON DELETE CASCADE,
+                text TEXT NOT NULL DEFAULT '',
+                color TEXT NOT NULL DEFAULT '',
+                pos_x REAL NOT NULL DEFAULT 0.0,
+                pos_y REAL NOT NULL DEFAULT 0.0,
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mindmap_nodes_project ON mindmap_nodes(project_id);
+            CREATE TABLE IF NOT EXISTS project_presence (
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                client_id TEXT NOT NULL,
+                user_name TEXT NOT NULL DEFAULT '',
+                node_id INTEGER,
+                last_seen TEXT NOT NULL,
+                PRIMARY KEY (project_id, client_id)
+            );",
         )
         .map_err(|e| format!("Datenbank-Schema konnte nicht erstellt werden: {e}"))?;
 
@@ -1183,6 +1214,283 @@ impl NoteDb {
         Ok(deleted)
     }
 
+    // ------------------------------------------------------------------
+    // Projekte / Mindmaps (gemeinsame Bearbeitung über die geteilte DB)
+    // ------------------------------------------------------------------
+
+    /// Legt ein neues Projekt mit Wurzelknoten an und liefert die Projekt-ID.
+    pub fn insert_project(
+        &mut self,
+        name: &str,
+        description: &str,
+        created_by: &str,
+        root_text: &str,
+    ) -> Result<i64, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Der Projektname darf nicht leer sein.".into());
+        }
+        if name.chars().count() > 80 {
+            return Err("Der Projektname darf höchstens 80 Zeichen lang sein.".into());
+        }
+        let now_str = Self::now_str();
+        self.conn
+            .execute(
+                "INSERT INTO projects (name, description, created_by, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, description.trim(), created_by, now_str, now_str],
+            )
+            .map_err(|e| format!("Projekt konnte nicht erstellt werden: {e}"))?;
+        let project_id = self.conn.last_insert_rowid();
+        self.conn
+            .execute(
+                "INSERT INTO mindmap_nodes
+                    (project_id, parent_id, text, color, pos_x, pos_y, created_by, created_at, updated_at)
+                 VALUES (?1, NULL, ?2, '', 0.0, 0.0, ?3, ?4, ?4)",
+                params![project_id, root_text, created_by, now_str],
+            )
+            .map_err(|e| format!("Wurzelknoten konnte nicht erstellt werden: {e}"))?;
+        Ok(project_id)
+    }
+
+    /// Listet alle Projekte (Metadaten) alphabetisch nach Name.
+    pub fn get_projects(&self) -> Result<Vec<Project>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, description, created_by, created_at, updated_at
+                 FROM projects ORDER BY lower_de(name), name",
+            )
+            .map_err(|e| format!("Projekte konnten nicht geladen werden: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Project {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    created_by: row.get(3)?,
+                    created_at: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| format!("Projekte konnten nicht geladen werden: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Projekte konnten nicht geladen werden: {e}"))?;
+        Ok(rows)
+    }
+
+    /// Aktualisiert Name/Beschreibung eines Projekts mit optimistischer Sperre.
+    pub fn update_project(
+        &mut self,
+        id: i64,
+        name: &str,
+        description: &str,
+        expected_updated_at: Option<&str>,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Der Projektname darf nicht leer sein.".into());
+        }
+        let now_str = Self::now_str();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE projects SET name = ?1, description = ?2, updated_at = ?3
+                 WHERE id = ?4 AND (?5 IS NULL OR updated_at = ?5)",
+                params![name, description.trim(), now_str, id, expected_updated_at],
+            )
+            .map_err(|e| format!("Projekt konnte nicht aktualisiert werden: {e}"))?;
+        if affected == 0 {
+            let exists = self
+                .conn
+                .query_row("SELECT 1 FROM projects WHERE id = ?1", params![id], |_| Ok(()))
+                .is_ok();
+            return Err(Self::update_conflict_error(exists, "Projekt"));
+        }
+        Ok(())
+    }
+
+    /// Löscht ein Projekt inklusive aller Knoten und Präsenz-Einträge.
+    pub fn delete_project(&mut self, id: i64) -> Result<usize, String> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM projects WHERE id = ?1", params![id])
+            .map_err(|e| format!("Projekt konnte nicht gelöscht werden: {e}"))?;
+        Ok(affected)
+    }
+
+    /// Liefert alle Knoten eines Projekts (unsortiert, Aufbau über parent_id).
+    pub fn get_nodes_for_project(&self, project_id: i64) -> Result<Vec<MindmapNode>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, project_id, parent_id, text, color, pos_x, pos_y,
+                        created_by, created_at, updated_at
+                 FROM mindmap_nodes WHERE project_id = ?1 ORDER BY id",
+            )
+            .map_err(|e| format!("Mindmap konnte nicht geladen werden: {e}"))?;
+        let rows = stmt
+            .query_map(params![project_id], |row| {
+                Ok(MindmapNode {
+                    id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    parent_id: row.get(2)?,
+                    text: row.get(3)?,
+                    color: row.get(4)?,
+                    pos_x: row.get(5)?,
+                    pos_y: row.get(6)?,
+                    created_by: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| format!("Mindmap konnte nicht geladen werden: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Mindmap konnte nicht geladen werden: {e}"))?;
+        Ok(rows)
+    }
+
+    /// Fügt einen Knoten hinzu und liefert die neue ID.
+    pub fn insert_node(
+        &mut self,
+        project_id: i64,
+        parent_id: Option<i64>,
+        text: &str,
+        color: &str,
+        pos_x: f64,
+        pos_y: f64,
+        created_by: &str,
+    ) -> Result<i64, String> {
+        let now_str = Self::now_str();
+        self.conn
+            .execute(
+                "INSERT INTO mindmap_nodes
+                    (project_id, parent_id, text, color, pos_x, pos_y, created_by, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                params![project_id, parent_id, text, color, pos_x, pos_y, created_by, now_str],
+            )
+            .map_err(|e| format!("Knoten konnte nicht erstellt werden: {e}"))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Aktualisiert Text/Farbe eines Knotens mit optimistischer Sperre.
+    pub fn update_node(
+        &mut self,
+        id: i64,
+        text: &str,
+        color: &str,
+        expected_updated_at: Option<&str>,
+    ) -> Result<(), String> {
+        let now_str = Self::now_str();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE mindmap_nodes SET text = ?1, color = ?2, updated_at = ?3
+                 WHERE id = ?4 AND (?5 IS NULL OR updated_at = ?5)",
+                params![text, color, now_str, id, expected_updated_at],
+            )
+            .map_err(|e| format!("Knoten konnte nicht aktualisiert werden: {e}"))?;
+        if affected == 0 {
+            let exists = self
+                .conn
+                .query_row("SELECT 1 FROM mindmap_nodes WHERE id = ?1", params![id], |_| Ok(()))
+                .is_ok();
+            return Err(Self::update_conflict_error(exists, "Knoten"));
+        }
+        Ok(())
+    }
+
+    /// Speichert die Knotenposition (letzte Änderung gewinnt, kein Lock:
+    /// Positionen sind kontinuierlich und kollisionsarm).
+    pub fn update_node_position(&mut self, id: i64, pos_x: f64, pos_y: f64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE mindmap_nodes SET pos_x = ?1, pos_y = ?2, updated_at = ?3 WHERE id = ?4",
+                params![pos_x, pos_y, Self::now_str(), id],
+            )
+            .map_err(|e| format!("Position konnte nicht gespeichert werden: {e}"))?;
+        Ok(())
+    }
+
+    /// Löscht einen Knoten samt Unterknoten (FK-Kaskade) und liefert die Anzahl.
+    pub fn delete_node(&mut self, id: i64) -> Result<usize, String> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM mindmap_nodes WHERE id = ?1", params![id])
+            .map_err(|e| format!("Knoten konnte nicht gelöscht werden: {e}"))?;
+        Ok(affected)
+    }
+
+    /// Aktualisiert den Heartbeat eines Clients im Projekt (Präsenz).
+    pub fn heartbeat_presence(
+        &mut self,
+        project_id: i64,
+        client_id: &str,
+        user_name: &str,
+        node_id: Option<i64>,
+    ) -> Result<(), String> {
+        let now_str = Self::now_str();
+        self.conn
+            .execute(
+                "INSERT INTO project_presence (project_id, client_id, user_name, node_id, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(project_id, client_id)
+                 DO UPDATE SET user_name = ?3, node_id = ?4, last_seen = ?5",
+                params![project_id, client_id, user_name, node_id, now_str],
+            )
+            .map_err(|e| format!("Präsenz konnte nicht gespeichert werden: {e}"))?;
+        // Veraltete Einträge (älter als 30 Sekunden) aufräumen.
+        self.conn
+            .execute(
+                "DELETE FROM project_presence WHERE last_seen < datetime('now', 'localtime', '-30 seconds')",
+                [],
+            )
+            .map_err(|e| format!("Präsenz konnte nicht aufgeräumt werden: {e}"))?;
+        Ok(())
+    }
+
+    /// Aktive Nutzer eines Projekts (Heartbeat innerhalb von `within_secs`).
+    pub fn get_active_presence(
+        &self,
+        project_id: i64,
+        within_secs: i64,
+    ) -> Result<Vec<MindmapPresence>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT client_id, user_name, node_id, last_seen
+                 FROM project_presence
+                 WHERE project_id = ?1
+                   AND last_seen >= datetime('now', 'localtime', printf('-%d seconds', ?2))
+                 ORDER BY last_seen DESC",
+            )
+            .map_err(|e| format!("Präsenz konnte nicht geladen werden: {e}"))?;
+        let rows = stmt
+            .query_map(params![project_id, within_secs], |row| {
+                Ok(MindmapPresence {
+                    client_id: row.get(0)?,
+                    user_name: row.get(1)?,
+                    node_id: row.get(2)?,
+                    last_seen: row.get(3)?,
+                })
+            })
+            .map_err(|e| format!("Präsenz konnte nicht geladen werden: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Präsenz konnte nicht geladen werden: {e}"))?;
+        Ok(rows)
+    }
+
+    /// Entfernt alle Präsenz-Einträge dieses Clients (beim Beenden/Wechsel).
+    pub fn clear_presence(&mut self, client_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM project_presence WHERE client_id = ?1",
+                params![client_id],
+            )
+            .map_err(|e| format!("Präsenz konnte nicht entfernt werden: {e}"))?;
+        Ok(())
+    }
+
     fn map_note_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
         let d_str: String = row.get(1)?;
         let t_str: String = row.get(2)?;
@@ -1935,6 +2243,82 @@ mod tests {
             chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S%.3f")
                 .unwrap_or_else(|e| panic!("Zeitstempel nicht im %.3f-Format: '{stamp}' ({e})"));
         }
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_projects_mindmap_and_presence() {
+        let path = temp_db_path("mindmap");
+        let mut db = NoteDb::open(&path).expect("open db");
+
+        // Projekt mit Wurzelknoten anlegen
+        let project_id = db
+            .insert_project("Projekt A", "Beschreibung", "tester", "Projekt A")
+            .expect("insert project");
+        let nodes = db.get_nodes_for_project(project_id).expect("nodes");
+        assert_eq!(nodes.len(), 1, "Wurzelknoten erwartet");
+        let root = &nodes[0];
+        assert_eq!(root.parent_id, None);
+        assert_eq!(root.text, "Projekt A");
+        assert_eq!(root.created_by, "tester");
+
+        // Leerer Projektname abweisen
+        assert!(db.insert_project("   ", "", "tester", "x").is_err());
+
+        // Kindknoten anlegen, Text mit optimistischer Sperre ändern
+        let child_id = db
+            .insert_node(project_id, Some(root.id), "Kind", "#059669", 10.0, 20.0, "user2")
+            .expect("insert node");
+        let child = &db.get_nodes_for_project(project_id).unwrap()[1];
+        assert_eq!(child.parent_id, Some(root.id));
+        assert_eq!(child.color, "#059669");
+
+        let stale = child.updated_at.clone();
+        db.update_node(child_id, "Umbenannt", "#059669", Some(&stale))
+            .expect("update with lock");
+        // Erneuter Versuch mit altem Zeitstempel → Konflikt
+        assert!(db.update_node(child_id, "Nochmal", "", Some(&stale)).is_err());
+
+        // Position speichern
+        db.update_node_position(child_id, -5.5, 42.25).expect("position");
+        let nodes = db.get_nodes_for_project(project_id).unwrap();
+        let child = nodes.iter().find(|n| n.id == child_id).unwrap();
+        assert!((child.pos_x - (-5.5)).abs() < f64::EPSILON);
+        assert!((child.pos_y - 42.25).abs() < f64::EPSILON);
+
+        // Kindknoten löschen (kein Kaskadeneffekt auf andere Knoten)
+        assert_eq!(db.delete_node(child_id).unwrap(), 1);
+        let nodes = db.get_nodes_for_project(project_id).unwrap();
+        assert_eq!(nodes.len(), 1);
+
+        // Präsenz: Heartbeat setzen, aktive Nutzer lesen, aufräumen
+        db.heartbeat_presence(project_id, "client-1", "anna@PC1", Some(root.id))
+            .expect("heartbeat");
+        db.heartbeat_presence(project_id, "client-2", "ben@PC2", None)
+            .expect("heartbeat");
+        // Gleichzeitiger Upsert überschreibt (kein Constraint-Fehler)
+        db.heartbeat_presence(project_id, "client-1", "anna@PC1", None)
+            .expect("heartbeat upsert");
+        let active = db.get_active_presence(project_id, 15).expect("presence");
+        assert_eq!(active.len(), 2);
+        assert!(db.clear_presence("client-1").is_ok());
+        let active = db.get_active_presence(project_id, 15).expect("presence");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].client_id, "client-2");
+
+        // Projekt-Update mit Sperre + Löschen (kaskadiert Knoten & Präsenz)
+        let projects = db.get_projects().expect("projects");
+        assert_eq!(projects.len(), 1);
+        let stamp = projects[0].updated_at.clone();
+        db.update_project(project_id, "Projekt A (neu)", "", Some(&stamp))
+            .expect("update project");
+        assert!(db
+            .update_project(project_id, "Nochmal", "", Some(&stamp))
+            .is_err());
+        assert_eq!(db.delete_project(project_id).unwrap(), 1);
+        assert!(db.get_nodes_for_project(project_id).unwrap().is_empty());
+        assert!(db.get_active_presence(project_id, 15).unwrap().is_empty());
 
         let _ = fs::remove_file(&path);
     }

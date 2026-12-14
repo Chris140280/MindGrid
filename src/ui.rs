@@ -34,7 +34,7 @@ use crate::update::{self, ReleaseInfo, UpdateError};
 
 pub struct MindGridApp {
     pub(crate) config: AppConfig,
-    db: Option<NoteDb>,
+    pub(crate) db: Option<NoteDb>,
     db_error: Option<String>,
 
     selected_date: NaiveDate,
@@ -153,7 +153,7 @@ pub struct MindGridApp {
     // Sync & status
     last_sync_check: Instant,
     status_message: Option<(String, bool, Instant)>,
-    current_author: String,
+    pub(crate) current_author: String,
 
     // Kalender-Ansicht
     calendar_month: (i32, u32),
@@ -183,6 +183,9 @@ pub struct MindGridApp {
 
     // Lokales Terminal (PTY + VT-Emulator)
     pub(crate) terminal: Option<crate::terminal::TerminalBackend>,
+
+    // Projekte / gemeinsame Mindmaps
+    pub(crate) mindmap: crate::mindmap::MindmapState,
 }
 
 /// Ziel des frei vergrößerbaren Notiz-Editor-Fensters.
@@ -384,6 +387,7 @@ impl MindGridApp {
             chat_server: None,
 
             terminal: None,
+            mindmap: crate::mindmap::MindmapState::default(),
         };
 
         // Zuletzt verwendeten Host als Vorschlag im Chat-Verbindungsdialog.
@@ -578,6 +582,12 @@ impl MindGridApp {
         // nachgelagerten Meldungen (Termine/Wiki) überschrieben werden.
         self.refresh_appointments();
         self.refresh_wiki();
+        // Mindmap-Bereich mitaktualisieren, wenn er geöffnet ist (Änderungen
+        // von anderen Clients werden so ohne Extra-Intervall übernommen).
+        if self.config.show_mindmap && self.mindmap.projects_loaded {
+            self.mindmap_reload_projects();
+            self.mindmap_reload_nodes();
+        }
         if let Some(err) = first_err {
             self.set_status(err, true);
         }
@@ -2508,7 +2518,7 @@ impl MindGridApp {
                     }
 
                     ui.separator();
-                    // Ansicht-Umschalter: klassische Notiz-Ansicht / Monatskalender
+                    // Ansicht-Umschalter: Notizen / Kalender / Wissen / Chat / Projekte / Terminal
                     if icon_button(
                         ui,
                         p,
@@ -2517,19 +2527,22 @@ impl MindGridApp {
                         view_label("Notizen"),
                         !self.config.show_calendar
                             && !self.config.show_chat
-                            && !self.config.show_terminal,
+                            && !self.config.show_terminal
+                            && !self.config.show_mindmap,
                     )
                     .on_hover_text("Klassische Notiz-Ansicht mit Tagesliste")
                     .clicked()
                     && (self.config.show_calendar
                         || self.config.show_wiki
                         || self.config.show_chat
-                        || self.config.show_terminal)
+                        || self.config.show_terminal
+                        || self.config.show_mindmap)
                     {
                         self.config.show_calendar = false;
                         self.config.show_wiki = false;
                         self.config.show_chat = false;
                         self.config.show_terminal = false;
+                        self.config.show_mindmap = false;
                         self.save_config_with_status();
                     }
                     if icon_button(
@@ -2545,12 +2558,14 @@ impl MindGridApp {
                     && (!self.config.show_calendar
                         || self.config.show_wiki
                         || self.config.show_chat
-                        || self.config.show_terminal)
+                        || self.config.show_terminal
+                        || self.config.show_mindmap)
                     {
                         self.config.show_calendar = true;
                         self.config.show_wiki = false;
                         self.config.show_chat = false;
                         self.config.show_terminal = false;
+                        self.config.show_mindmap = false;
                         self.save_config_with_status();
                         let selected = self.selected_date;
                         self.select_date(selected);
@@ -2569,12 +2584,14 @@ impl MindGridApp {
                     .clicked()
                     && (!self.config.show_wiki
                         || self.config.show_chat
-                        || self.config.show_terminal)
+                        || self.config.show_terminal
+                        || self.config.show_mindmap)
                     {
                         self.config.show_wiki = true;
                         self.config.show_calendar = false;
                         self.config.show_chat = false;
                         self.config.show_terminal = false;
+                        self.config.show_mindmap = false;
                         self.save_config_with_status();
                         self.refresh_wiki();
                     }
@@ -2596,6 +2613,28 @@ impl MindGridApp {
                         self.config.show_calendar = false;
                         self.config.show_wiki = false;
                         self.config.show_terminal = false;
+                        self.config.show_mindmap = false;
+                        self.save_config_with_status();
+                    }
+                    if icon_button(
+                        ui,
+                        p,
+                        UiIcon::Users,
+                        18.0,
+                        view_label("Projekte"),
+                        self.config.show_mindmap,
+                    )
+                    .on_hover_text(
+                        "Gemeinsame Projekte: Mindmaps, die mehrere Nutzer gleichzeitig bearbeiten",
+                    )
+                    .clicked()
+                    && !self.config.show_mindmap
+                    {
+                        self.config.show_mindmap = true;
+                        self.config.show_calendar = false;
+                        self.config.show_wiki = false;
+                        self.config.show_chat = false;
+                        self.config.show_terminal = false;
                         self.save_config_with_status();
                     }
                     if icon_button(
@@ -2616,6 +2655,7 @@ impl MindGridApp {
                         self.config.show_calendar = false;
                         self.config.show_wiki = false;
                         self.config.show_chat = false;
+                        self.config.show_mindmap = false;
                         self.save_config_with_status();
                     }
 
@@ -7458,7 +7498,10 @@ impl eframe::App for MindGridApp {
         self.render_top_bar(ctx, &p);
         self.render_status_bar(ctx, &p);
         self.chat_poll(ctx);
-        if self.config.show_chat {
+        if self.config.show_mindmap {
+            self.mindmap_tick();
+            self.render_mindmap_view(ctx, &p);
+        } else if self.config.show_chat {
             self.render_chat_view(ctx, &p);
         } else if self.config.show_terminal {
             self.render_terminal_view(ctx, &p);
@@ -7486,6 +7529,8 @@ impl eframe::App for MindGridApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Chat-Verbindung und ggf. Chat-Host sauber beenden.
         self.chat_disconnect();
+        // Eigenen Mindmap-Präsenz-Heartbeat entfernen.
+        self.mindmap_on_exit();
         // Terminal-Sitzung beenden.
         self.terminal_shutdown();
         self.save_all_on_exit();
