@@ -84,7 +84,7 @@ fn ui_glyph(icon: UiIcon) -> char {
         UiIcon::Today => '\u{e063}',      // calendar
         UiIcon::CalendarDays => '\u{e2b9}', // calendar-days
         UiIcon::Import => '\u{e22f}',     // import
-        UiIcon::ExportDay => '\u{e082}',  // upload
+        UiIcon::ExportDay => '\u{e601}',  // upload
         UiIcon::ExportAll => '\u{e0cf}',  // files
         UiIcon::ExportZip => '\u{e30d}',  // file-archive
         UiIcon::Refresh => '\u{e145}',    // refresh-cw
@@ -112,7 +112,7 @@ fn ui_glyph(icon: UiIcon) -> char {
         UiIcon::Database => '\u{e0ad}',   // database
         UiIcon::User => '\u{e19f}',       // user
         UiIcon::Book => '\u{e05f}',       // book-open
-        UiIcon::Help => '\u{e082}',       // circle-question-mark
+        UiIcon::Help => '\u{e602}',       // circle-question-mark
         UiIcon::MessageCircle => '\u{e11a}', // message-circle
         UiIcon::Send => '\u{e156}',       // send
         UiIcon::Hash => '\u{e0f3}',       // hash

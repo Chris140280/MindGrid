@@ -251,15 +251,20 @@ impl MindGridApp {
         let Some(active) = self.chat_state.active else {
             return;
         };
-        let attachment = self
-            .chat_state
-            .pending_attachment
-            .take()
-            .map(|p| ChatAttachment::from_bytes(p.name, &p.data));
+        let pending = self.chat_state.pending_attachment.take();
+        let attachment = pending
+            .as_ref()
+            .map(|p| ChatAttachment::from_bytes(p.name.clone(), &p.data));
         if body.is_empty() && attachment.is_none() {
+            // Nichts zu senden: vormerkten Anhang zurücklegen statt verwerfen.
+            self.chat_state.pending_attachment = pending;
             return;
         }
         let Some(client) = &self.chat_client else {
+            // Keine Verbindung: Anhang zurücklegen und Text behalten, damit
+            // beim erneuten Verbinden nichts stillschweigend verloren geht.
+            self.chat_state.pending_attachment = pending;
+            self.set_status("Nicht verbunden — Nachricht nicht gesendet.", true);
             return;
         };
         let msg = match active {
@@ -269,6 +274,9 @@ impl MindGridApp {
         if let Err(e) = client.send(&msg) {
             self.set_status(e.clone(), true);
             self.chat_state.status = Some(e);
+            // Sendeversuch fehlgeschlagen: Anhang zurücklegen, Text behalten.
+            self.chat_state.pending_attachment = pending;
+            return;
         }
         self.chat_state.input.clear();
     }

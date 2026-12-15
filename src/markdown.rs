@@ -130,6 +130,9 @@ pub fn import_markdown(
                 );
                 buffer.clear();
                 current_date = parsed_date;
+                // Symbol/Autor des Vortags nicht in die neue Notiz hinüberreichen.
+                current_symbol = String::from("📝");
+                current_author = String::new();
                 saw_date_header = true;
                 continue;
             }
@@ -156,7 +159,14 @@ pub fn import_markdown(
                 // dann optional `(autor)`; alles darüber hinausgehende Text
                 // bleibt als erste Inhaltszeile erhalten, statt still
                 // verworfen zu werden.
-                let mut remainder = rest[time_token.len()..].trim();
+                // NB: `time_token` stammt aus split_whitespace und ist nicht
+                // zwingend ein Präfix von `rest` (z. B. doppeltes Leerzeichen
+                // nach `## `) — daher den Offset suchen statt zu addieren.
+                let token_end = rest
+                    .find(time_token)
+                    .map(|i| i + time_token.len())
+                    .unwrap_or(0);
+                let mut remainder = rest[token_end..].trim();
                 let token = remainder.split_whitespace().next().unwrap_or("");
                 if SYMBOLS.iter().any(|s| s.icon == token) {
                     current_symbol = token.to_string();
@@ -506,7 +516,7 @@ pub fn import_markdown_zip<R: Read + Seek>(
     let mut file_count = 0usize;
 
     for i in 0..archive.len() {
-        let mut file = archive
+        let file = archive
             .by_index(i)
             .map_err(|e| format!("ZIP-Eintrag konnte nicht gelesen werden: {e}"))?;
 
@@ -537,9 +547,27 @@ pub fn import_markdown_zip<R: Read + Seek>(
             continue;
         }
 
+        // Größenlimit pro Eintrag (100 MB): schützt vor Zip-Bomben und
+        // versehentlichen Riesen-Dateien; ohne Limit würde read_to_end das
+        // Archiv vollständig in den Speicher laden. Das Limit wird doppelt
+        // geprüft: am Header und beim tatsächlichen Lesen (`take`), da der
+        // Header gelogen sein kann.
+        const MAX_IMPORT_ENTRY_BYTES: u64 = 100 * 1024 * 1024;
+        if file.size() > MAX_IMPORT_ENTRY_BYTES {
+            return Err(format!(
+                "Datei '{name}' im ZIP ist zu groß (Maximum: 100 MB)."
+            ));
+        }
+
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        file.take(MAX_IMPORT_ENTRY_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|e| format!("Datei '{name}' im ZIP konnte nicht gelesen werden: {e}"))?;
+        if bytes.len() as u64 > MAX_IMPORT_ENTRY_BYTES {
+            return Err(format!(
+                "Datei '{name}' im ZIP ist zu groß (Maximum: 100 MB)."
+            ));
+        }
         let raw = decode_import_bytes(&bytes);
 
         // Datumshierarchie: Dateiname → Ordnerstruktur → Standarddatum.

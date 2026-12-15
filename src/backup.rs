@@ -98,8 +98,14 @@ pub fn create_backup(
     if let Some(snap) = snapshot {
         let _ = fs::remove_file(snap);
     }
-    result?;
-    finish?;
+    let outcome = result.and(finish);
+    if let Err(e) = outcome {
+        // Halb geschriebenes Archiv entfernen — sonst zaehlt es in
+        // prune_backups als gueltiges Backup und kann sogar ein intaktes
+        // aelteres Archiv verdraengen.
+        let _ = fs::remove_file(&zip_path);
+        return Err(e);
+    }
 
     if let Err(e) = prune_backups(backup_dir, keep_count) {
         // Aufräumen ist unkritisch — das Backup selbst ist bereits fertig.
@@ -261,8 +267,15 @@ fn restore_db_entry<R: Read + std::io::Seek>(
             format!("Bestehende Datenbank konnte nicht als .bak gesichert werden: {e}")
         })?;
     }
-    fs::rename(&tmp, target)
-        .map_err(|e| format!("Datenbank konnte nicht wiederhergestellt werden: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, target) {
+        // Rollback: ohne die urspruengliche Datei wuerde `Connection::open`
+        // beim naechsten Verbindungsversuch eine LEERE Datenbank anlegen.
+        if target.exists() {
+            let bak = target.with_extension("pre-restore.bak");
+            let _ = fs::rename(&bak, target);
+        }
+        return Err(format!("Datenbank konnte nicht wiederhergestellt werden: {e}"));
+    }
     Ok(())
 }
 
@@ -324,6 +337,18 @@ pub fn is_backup_due(cfg: &BackupConfig, now: DateTime<Local>) -> bool {
             (now.date_naive() - chrono::Duration::days(days_since as i64)).and_time(time)
         }
         BackupSchedule::Off => return false,
+    };
+    let step_back_days: i64 = match cfg.schedule {
+        BackupSchedule::Weekly => 7,
+        _ => 1,
+    };
+    // Liegt der kandidierende Termin noch in der Zukunft, den VORHERIGEN
+    // Termin pruefen — sonst wird ein verpasster Termin (App nur vor der
+    // Backup-Uhrzeit geoeffnet) nie nachgeholt.
+    let naive_scheduled = if now.naive_local() < naive_scheduled {
+        naive_scheduled - chrono::Duration::days(step_back_days)
+    } else {
+        naive_scheduled
     };
     let scheduled = Local
         .from_local_datetime(&naive_scheduled)
@@ -405,7 +430,8 @@ mod tests {
     #[test]
     fn daily_backup_fires_after_scheduled_time() {
         let c = cfg(true, BackupSchedule::Daily, "12:00", 1, None);
-        assert!(!is_backup_due(&c, at(11, 59)));
+        // Verpasster Vortagstermin wird nachgeholt (auch vor der heutigen Uhrzeit).
+        assert!(is_backup_due(&c, at(11, 59)));
         assert!(is_backup_due(&c, at(12, 0)));
         // Bereits heute gesichert → nicht erneut fällig.
         let done = cfg(
@@ -416,6 +442,16 @@ mod tests {
             Some("2025-07-16 12:00:00"),
         );
         assert!(!is_backup_due(&done, at(23, 0)));
+        // Gestern zur geplanten Zeit gesichert → vor der heutigen Uhrzeit
+        // NICHT erneut fällig (kein Doppelpendant zum verpassten Termin).
+        let done_yesterday_slot = cfg(
+            true,
+            BackupSchedule::Daily,
+            "12:00",
+            1,
+            Some("2025-07-15 12:00:00"),
+        );
+        assert!(!is_backup_due(&done_yesterday_slot, at(11, 59)));
         // Gestern gesichert → heute wieder fällig.
         let yesterday = cfg(
             true,

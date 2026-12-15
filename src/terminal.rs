@@ -427,9 +427,11 @@ impl TerminalBackend {
     }
 
     /// true, solange die Shell noch laeuft.
+    /// Ein Fehler von `try_wait` (z. B. kurzzeitiger OS-Fehler) wird wie
+    /// "laeuft noch" behandelt — falsches "beendet" wäre verwirrender.
     pub fn is_running(&mut self) -> bool {
         if let Some(child) = &mut self.child {
-            matches!(child.try_wait(), Ok(None))
+            !matches!(child.try_wait(), Ok(Some(_)))
         } else {
             false
         }

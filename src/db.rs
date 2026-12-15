@@ -1,4 +1,4 @@
-use chrono::{Local, NaiveDate, NaiveTime};
+use chrono::{Local, NaiveDate, NaiveTime, Utc};
 use rusqlite::{params, params_from_iter, Connection};
 use std::collections::HashSet;
 use std::fs;
@@ -959,11 +959,22 @@ impl NoteDb {
                     Box::new(e),
                 )
             })?;
-        let end_time = e_str.and_then(|t| {
-            NaiveTime::parse_from_str(&t, "%H:%M:%S")
-                .or_else(|_| NaiveTime::parse_from_str(&t, "%H:%M"))
-                .ok()
-        });
+        // Parse-Fehler genauso propagieren wie bei start_time — stillschweigend
+        // zu None zu werden würde den Datenfehler verbergen und beim nächsten
+        // update_appointment mit NULL überschrieben.
+        let end_time = e_str
+            .map(|t| {
+                NaiveTime::parse_from_str(&t, "%H:%M:%S")
+                    .or_else(|_| NaiveTime::parse_from_str(&t, "%H:%M"))
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            3,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })
+            })
+            .transpose()?;
 
         Ok(Appointment {
             id: row.get(0)?,
@@ -1234,22 +1245,29 @@ impl NoteDb {
             return Err("Der Projektname darf höchstens 80 Zeichen lang sein.".into());
         }
         let now_str = Self::now_str();
-        self.conn
-            .execute(
-                "INSERT INTO projects (name, description, created_by, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![name, description.trim(), created_by, now_str, now_str],
-            )
+        // Transaktion: Projekt und Wurzelknoten müssen gemeinsam entstehen —
+        // sonst bliebe bei einem Fehler zwischendrin ein Projekt ohne
+        // benutzbare Mindmap zurück.
+        let tx = self
+            .conn
+            .unchecked_transaction()
             .map_err(|e| format!("Projekt konnte nicht erstellt werden: {e}"))?;
-        let project_id = self.conn.last_insert_rowid();
-        self.conn
-            .execute(
-                "INSERT INTO mindmap_nodes
-                    (project_id, parent_id, text, color, pos_x, pos_y, created_by, created_at, updated_at)
-                 VALUES (?1, NULL, ?2, '', 0.0, 0.0, ?3, ?4, ?4)",
-                params![project_id, root_text, created_by, now_str],
-            )
-            .map_err(|e| format!("Wurzelknoten konnte nicht erstellt werden: {e}"))?;
+        tx.execute(
+            "INSERT INTO projects (name, description, created_by, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![name, description.trim(), created_by, now_str, now_str],
+        )
+        .map_err(|e| format!("Projekt konnte nicht erstellt werden: {e}"))?;
+        let project_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO mindmap_nodes
+                (project_id, parent_id, text, color, pos_x, pos_y, created_by, created_at, updated_at)
+             VALUES (?1, NULL, ?2, '', 0.0, 0.0, ?3, ?4, ?4)",
+            params![project_id, root_text, created_by, now_str],
+        )
+        .map_err(|e| format!("Wurzelknoten konnte nicht erstellt werden: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Projekt konnte nicht erstellt werden: {e}"))?;
         Ok(project_id)
     }
 
@@ -1429,7 +1447,10 @@ impl NoteDb {
         user_name: &str,
         node_id: Option<i64>,
     ) -> Result<(), String> {
-        let now_str = Self::now_str();
+        // UTC: last_seen wird über die geteilte Datenbank mit anderen
+        // Maschinen verglichen — lokale Zeitzonen/Uhrzeiten wären nicht
+        // vergleichbar.
+        let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         self.conn
             .execute(
                 "INSERT INTO project_presence (project_id, client_id, user_name, node_id, last_seen)
@@ -1439,10 +1460,10 @@ impl NoteDb {
                 params![project_id, client_id, user_name, node_id, now_str],
             )
             .map_err(|e| format!("Präsenz konnte nicht gespeichert werden: {e}"))?;
-        // Veraltete Einträge (älter als 30 Sekunden) aufräumen.
+        // Veraltete Einträge (älter als 30 Sekunden) aufräumen — gegen UTC.
         self.conn
             .execute(
-                "DELETE FROM project_presence WHERE last_seen < datetime('now', 'localtime', '-30 seconds')",
+                "DELETE FROM project_presence WHERE last_seen < datetime('now', '-30 seconds')",
                 [],
             )
             .map_err(|e| format!("Präsenz konnte nicht aufgeräumt werden: {e}"))?;
@@ -1461,7 +1482,7 @@ impl NoteDb {
                 "SELECT client_id, user_name, node_id, last_seen
                  FROM project_presence
                  WHERE project_id = ?1
-                   AND last_seen >= datetime('now', 'localtime', printf('-%d seconds', ?2))
+                   AND last_seen >= datetime('now', printf('-%d seconds', ?2))
                  ORDER BY last_seen DESC",
             )
             .map_err(|e| format!("Präsenz konnte nicht geladen werden: {e}"))?;

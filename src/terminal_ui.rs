@@ -58,10 +58,23 @@ impl MindGridApp {
             self.save_config_with_status();
             return;
         }
-        // Lazy Spawn beim ersten Anzeigen.
+        // Lazy Spawn beim ersten Anzeigen; bei dauerhaftem Fehler nur alle
+        // 5 Sekunden erneut versuchen — nicht in jedem Frame.
         if self.terminal.is_none() {
-            if let Err(e) = self.terminal_spawn() {
-                self.set_status(format!("Terminal konnte nicht gestartet werden: {e}"), true);
+            let throttled = self
+                .terminal_last_spawn_fail
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5));
+            if !throttled {
+                match self.terminal_spawn() {
+                    Ok(()) => self.terminal_last_spawn_fail = None,
+                    Err(e) => {
+                        self.terminal_last_spawn_fail = Some(std::time::Instant::now());
+                        self.set_status(
+                            format!("Terminal konnte nicht gestartet werden: {e}"),
+                            true,
+                        );
+                    }
+                }
             }
         }
         if self.terminal.is_none() {

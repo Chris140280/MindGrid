@@ -339,16 +339,53 @@ fn quarantine_corrupt_config(path: &Path) {
 impl AppConfig {
     pub fn load() -> Self {
         let path = config_file_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            match serde_json::from_str::<AppConfig>(&raw) {
-                Ok(cfg) => return cfg,
-                Err(e) => {
-                    eprintln!(
-                        "WARNUNG: Konfig {} ist beschädigt oder unparsebar ({e}); Standardwerte werden geladen.",
-                        path.display()
-                    );
-                    quarantine_corrupt_config(&path);
+        match fs::read(&path) {
+            Ok(bytes) => {
+                // BOM entfernen (UTF-8/UTF-16), dann als UTF-8 dekodieren;
+                // UTF-16-Kodierung (z. B. von fremden Editoren) wird als
+                // Fallback gelesen, statt die Konfig als „fehlt“ zu behandeln.
+                let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).map(<[u8]>::to_vec)
+                    .unwrap_or(bytes);
+                let text = if stripped.len() >= 2 && stripped[0] == 0xFF && stripped[1] == 0xFE {
+                    let utf16: Vec<u16> = stripped[2..]
+                        .chunks(2)
+                        .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+                        .collect();
+                    String::from_utf16(&utf16).ok()
+                } else if stripped.len() >= 2 && stripped[0] == 0xFE && stripped[1] == 0xFF {
+                    let utf16: Vec<u16> = stripped[2..]
+                        .chunks(2)
+                        .map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+                        .collect();
+                    String::from_utf16(&utf16).ok()
+                } else {
+                    String::from_utf8(stripped).ok()
+                };
+                match text
+                    .map(|t| t.trim_start_matches('\u{feff}').to_string())
+                    .map(|t| serde_json::from_str::<AppConfig>(&t))
+                {
+                    Some(Ok(cfg)) => return cfg,
+                    other => {
+                        let reason = match other {
+                            Some(Err(e)) => format!("{e}"),
+                            _ => "kein gültiges UTF-8/UTF-16".to_string(),
+                        };
+                        eprintln!(
+                            "WARNUNG: Konfig {} ist beschädigt oder unparsebar ({reason}); Standardwerte werden geladen.",
+                            path.display()
+                        );
+                        quarantine_corrupt_config(&path);
+                    }
                 }
+            }
+            // Fehlende Datei ist der Erststart-Pfad — still Defaultwerte laden.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!(
+                    "WARNUNG: Konfig {} konnte nicht gelesen werden ({e}); Standardwerte werden geladen.",
+                    path.display()
+                );
             }
         }
         Self::default()

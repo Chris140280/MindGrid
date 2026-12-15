@@ -12,7 +12,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -187,8 +187,10 @@ fn hex_encode(data: &[u8]) -> String {
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) {
-        return Err("Ungerade Hex-Länge".to_owned());
+    // is_ascii() ist nötig: len() zählt Bytes, und das Slicing unten würde
+    // bei Multibyte-Zeichen (z. B. "üü") mitten im UTF-8-Zeichen pangen.
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return Err("Ungültige Hex-Zeichenkette".to_owned());
     }
     (0..s.len() / 2)
         .map(|i| {
@@ -352,14 +354,14 @@ impl ChatStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    /// Nachricht speichern (Anhang als BLOB); liefert die ID zurück.
+    /// Nachricht speichern (Anhang als BLOB); liefert (ID, Zeitstempel) zurück.
     pub fn insert_message(
         &self,
         target: ChatTarget,
         sender_id: i64,
         body: &str,
         attachment: Option<&ChatAttachment>,
-    ) -> Result<i64, String> {
+    ) -> Result<(i64, String), String> {
         if body.trim().is_empty() && attachment.is_none() {
             return Err("Leere Nachricht (ohne Text und Anhang) ist nicht erlaubt.".to_owned());
         }
@@ -393,7 +395,7 @@ impl ChatStore {
                 ],
             )
             .map_err(|e| format!("Nachricht konnte nicht gespeichert werden: {e}"))?;
-        Ok(self.conn.last_insert_rowid())
+        Ok((self.conn.last_insert_rowid(), now))
     }
 
     /// Nachrichten eines Ziels laden (aufsteigend nach ID).
@@ -496,8 +498,11 @@ impl Drop for ChatServerHandle {
 
 struct ServerShared {
     store: ChatStore,
-    /// user_id -> Ausgangskanal (serialisierte ServerMsg-Zeilen) je Client.
-    sessions: HashMap<i64, Sender<String>>,
+    /// user_id -> Ausgangskanal (serialisierte ServerMsg-Zeilen) + SocketAddr
+    /// der Verbindung, die die Session besitzt. Die Addr ist nötig, damit beim
+    /// Trennen EINER mehrerer Verbindungen desselben Benutzers nicht die
+    /// Session einer anderen (neueren) Verbindung entfernt wird.
+    sessions: HashMap<i64, (Sender<String>, SocketAddr)>,
     /// IP -> temporäre Session vor dem Login (für Hello/Login-Antworten).
     pending: HashMap<SocketAddr, Sender<String>>,
 }
@@ -516,8 +521,15 @@ pub fn start_server(port: u16, db_path: &Path) -> Result<ChatServerHandle, Strin
     let discovery = start_discovery_responder(port, Arc::clone(&shutdown))
         .map_err(|e| format!("UDP-Discovery konnte nicht gestartet werden: {e}"))?;
 
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .map_err(|e| format!("Chat-Port {port} konnte nicht geöffnet werden: {e}"))?;
+    let listener = match TcpListener::bind(("0.0.0.0", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            // Discovery-Responder stoppen — sonst läuft er ohne Server weiter
+            // und blockiert einen erneuten Startversuch in derselben Sitzung.
+            shutdown.store(true, Ordering::SeqCst);
+            return Err(format!("Chat-Port {port} konnte nicht geöffnet werden: {e}"));
+        }
+    };
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("Chat-Port konnte nicht konfiguriert werden: {e}"))?;
@@ -590,10 +602,15 @@ fn spawn_client(
             let mut line = String::new();
             loop {
                 line.clear();
-                match reader.read_line(&mut line) {
+                // Lese-Limit: ohne `take` würde eine Zeile ohne Newline
+                // beliebig viel RAM binden (DoS).
+                let mut limited = reader
+                    .by_ref()
+                    .take(MAX_PAYLOAD_BYTES as u64 + 1);
+                match limited.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if line.len() > MAX_PAYLOAD_BYTES {
+                    Ok(n) => {
+                        if n > MAX_PAYLOAD_BYTES {
                             break;
                         }
                         let session_user = {
@@ -635,7 +652,10 @@ fn cleanup_session(shared: &Arc<Mutex<ServerShared>>, addr: SocketAddr, user_id:
     if let Ok(mut sh) = shared.lock() {
         sh.pending.remove(&addr);
         if let Some(uid) = user_id {
-            if sh.sessions.remove(&uid).is_some() {
+            // Nur die eigene Verbindung räumt die Session ab — hat eine neuere
+            // Verbindung dieselbe Session übernommen, bleibt sie bestehen.
+            let owns_session = matches!(sh.sessions.get(&uid), Some((_, owner)) if *owner == addr);
+            if owns_session && sh.sessions.remove(&uid).is_some() {
                 let note = ServerMsg::UserOnline { user_id: uid, online: false };
                 broadcast(&sh.sessions, &note);
             }
@@ -644,18 +664,22 @@ fn cleanup_session(shared: &Arc<Mutex<ServerShared>>, addr: SocketAddr, user_id:
 }
 
 /// Versendet eine ServerMsg an alle aktiven Sessions.
-fn broadcast(sessions: &HashMap<i64, Sender<String>>, msg: &ServerMsg) {
+fn broadcast(sessions: &HashMap<i64, (Sender<String>, SocketAddr)>, msg: &ServerMsg) {
     if let Ok(line) = serde_json::to_string(msg) {
         let line = format!("{line}\n");
-        for tx in sessions.values() {
+        for (tx, _) in sessions.values() {
             let _ = tx.send(line.clone());
         }
     }
 }
 
 /// Versendet eine ServerMsg an eine bestimmte Session.
-fn send_to(sessions: &HashMap<i64, Sender<String>>, user_id: i64, msg: &ServerMsg) {
-    if let Some(tx) = sessions.get(&user_id) {
+fn send_to(
+    sessions: &HashMap<i64, (Sender<String>, SocketAddr)>,
+    user_id: i64,
+    msg: &ServerMsg,
+) {
+    if let Some((tx, _)) = sessions.get(&user_id) {
         if let Ok(line) = serde_json::to_string(msg) {
             let _ = tx.send(format!("{line}\n"));
         }
@@ -721,6 +745,20 @@ fn handle_client_line(
             let Some(uid) = authenticated else {
                 return Err("Nicht angemeldet".to_owned());
             };
+            // Kanal muss existieren — sonst landen Nachrichten mit beliebigem
+            // channel_id als Leichen in der Datenbank.
+            if !sh
+                .store
+                .list_channels()
+                .unwrap_or_default()
+                .iter()
+                .any(|c| c.id == channel_id)
+            {
+                send_to(&sh.sessions, uid, &ServerMsg::Error {
+                    reason: format!("Kanal {channel_id} existiert nicht."),
+                });
+                return Ok(Some(uid));
+            }
             store_and_push(sh, ChatTarget::Channel(channel_id), uid, body, attachment)?;
             Ok(Some(uid))
         }
@@ -791,14 +829,30 @@ fn finish_auth(sh: &mut ServerShared, addr: SocketAddr, uid: i64) -> Result<i64,
         if let Ok(line) = serde_json::to_string(&auth) {
             let _ = tx.send(format!("{line}\n"));
         }
-        sh.sessions.insert(uid, tx);
+        // Bestand bereits eine Session für denselben Benutzer (z. B. zweiter
+        // Gerät oder App-Neustart ohne Logout), übernimmt die neue Verbindung
+        // die Session — die alte wird informiert und erhält keine Broadcasts
+        // mehr. Ihr späterer Disconnect entfernt NICHT die neue Session
+        // (Prüfung über die SocketAddr in cleanup_session).
+        if let Some((old_tx, old_addr)) = sh.sessions.insert(uid, (tx, addr)) {
+            if old_addr != addr {
+                let note = ServerMsg::Error {
+                    reason: "Diese Anmeldung wurde von einer anderen Verbindung übernommen."
+                        .to_owned(),
+                };
+                if let Ok(line) = serde_json::to_string(&note) {
+                    let _ = old_tx.send(format!("{line}\n"));
+                }
+            }
+        }
     }
     // Andere über den neuen Online-Status informieren.
     broadcast(&sh.sessions, &ServerMsg::UserOnline { user_id: uid, online: true });
     Ok(uid)
 }
 
-/// Speichert die Nachricht und verteilt sie an alle aktiven Clients.
+/// Speichert die Nachricht und verteilt sie: Kanäle an alle, Direktnachrichten
+/// ausschließlich an die beiden Beteiligten.
 fn store_and_push(
     sh: &mut ServerShared,
     target: ChatTarget,
@@ -806,10 +860,19 @@ fn store_and_push(
     body: String,
     attachment: Option<ChatAttachment>,
 ) -> Result<(), String> {
-    let id = sh.store.insert_message(target, uid, &body, attachment.as_ref())?;
-    let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let (id, created_at) = sh
+        .store
+        .insert_message(target, uid, &body, attachment.as_ref())?;
     let message = ChatMessage { id, target, sender_id: uid, body, attachment, created_at };
-    broadcast(&sh.sessions, &ServerMsg::Message(message));
+    match &message.target {
+        ChatTarget::Channel(_) => broadcast(&sh.sessions, &ServerMsg::Message(message)),
+        ChatTarget::Direct(a, b) => {
+            send_to(&sh.sessions, *a, &ServerMsg::Message(message.clone()));
+            if b != a {
+                send_to(&sh.sessions, *b, &ServerMsg::Message(message));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -892,7 +955,11 @@ impl ChatClient {
                         break;
                     }
                     line.clear();
-                    match reader.read_line(&mut line) {
+                    // Lese-Limit gegen überlange Zeilen ohne Newline (DoS).
+                    let mut limited = reader
+                        .by_ref()
+                        .take(MAX_PAYLOAD_BYTES as u64 + 1);
+                    match limited.read_line(&mut line) {
                         Ok(0) => {
                             let _ = reader_event_tx.send(ClientEvent::Disconnected(
                                 "Verbindung vom Host geschlossen.".to_owned(),
@@ -904,12 +971,12 @@ impl ChatClient {
                                 .send(ClientEvent::Disconnected(format!("Verbindungsfehler: {e}")));
                             break;
                         }
-                        Ok(_) => {
-                            if line.len() > MAX_PAYLOAD_BYTES {
+                        Ok(n) => {
+                            if n > MAX_PAYLOAD_BYTES {
                                 let _ = reader_event_tx.send(ClientEvent::Error(
-                                    "Nachricht zu groß – ignoriert.".to_owned(),
+                                    "Nachricht zu groß – Verbindung wird getrennt.".to_owned(),
                                 ));
-                                continue;
+                                break;
                             }
                             match serde_json::from_str::<ServerMsg>(line.trim()) {
                                 Ok(server_msg) => {

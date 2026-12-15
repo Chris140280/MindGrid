@@ -54,7 +54,10 @@ pub const NODE_COLORS: &[&str] = &[
 /// Hex-Farbe (`#rrggbb`) in eine egui-Farbe umwandeln; Fehler → Akzentfarbe.
 fn parse_node_color(hex: &str, accent: Color32) -> Color32 {
     let hex = hex.trim();
-    if hex.len() == 7 && hex.starts_with('#') {
+    // Slicing nur für reines ASCII — `len()` zählt Bytes, und der Wert kommt
+    // ungeprüft aus der geteilten Datenbank (z. B. "#äöü" hat 7 Bytes, aber
+    // kein sicheres ASCII-Slicing an den Grenzen).
+    if hex.len() == 7 && hex.starts_with('#') && hex.is_ascii() {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&hex[1..3], 16),
             u8::from_str_radix(&hex[3..5], 16),
@@ -210,18 +213,26 @@ impl MindGridApp {
         if self.mindmap.projects_loaded {
             return;
         }
-        self.mindmap.projects_loaded = true;
-        self.mindmap_reload_projects();
-        if self.mindmap.active_project.is_none() {
+        if self.db.is_none() {
+            // Ohne Datenbank gibt es nichts zu laden — Versuch nicht endlos
+            // wiederholen.
+            self.mindmap.projects_loaded = true;
+            return;
+        }
+        let ok = self.mindmap_reload_projects();
+        // Flag erst bei Erfolg setzen — bei einem Fehler (z. B. Netzlaufwerk
+        // momentan nicht erreichbar) versucht der nächste Aufruf es erneut.
+        self.mindmap.projects_loaded = ok;
+        if ok && self.mindmap.active_project.is_none() {
             self.mindmap.active_project = self.mindmap.projects.first().map(|p| p.id);
         }
         self.mindmap_reload_nodes();
     }
 
     /// Projektliste neu laden (aktives Projekt beibehalten, wenn möglich).
-    pub(crate) fn mindmap_reload_projects(&mut self) {
+    pub(crate) fn mindmap_reload_projects(&mut self) -> bool {
         let Some(db) = self.db.as_ref() else {
-            return;
+            return false;
         };
         match db.get_projects() {
             Ok(projects) => {
@@ -237,8 +248,12 @@ impl MindGridApp {
                 if let Some(meta) = self.mindmap.active_project_meta() {
                     self.mindmap.active_project_updated_at = meta.updated_at.clone();
                 }
+                true
             }
-            Err(e) => self.set_status(format!("Projekte konnten nicht geladen werden: {e}"), true),
+            Err(e) => {
+                self.set_status(format!("Projekte konnten nicht geladen werden: {e}"), true);
+                false
+            }
         }
     }
 

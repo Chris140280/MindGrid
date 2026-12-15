@@ -125,6 +125,9 @@ pub struct MindGridApp {
     note_edit_dirty: bool,
     wiki_dirty: bool,
     pending_discard_edit: Option<DiscardEditTarget>,
+    /// Discard-Dialog wurde vom Schließen des Notiz-Editor-Fensters (X)
+    /// ausgelöst — die Auflösung schließt dann auch das Fenster.
+    discard_edit_from_window: bool,
 
     // „Mehr anzeigen“-Zustand für eingebettete Previews (pro Notiz/Termin)
     expanded_previews: HashMap<i64, bool>,
@@ -183,6 +186,8 @@ pub struct MindGridApp {
 
     // Lokales Terminal (PTY + VT-Emulator)
     pub(crate) terminal: Option<crate::terminal::TerminalBackend>,
+    /// Letzter fehlgeschlagener Terminal-Spawn (Drossel gegen Retry pro Frame).
+    pub(crate) terminal_last_spawn_fail: Option<std::time::Instant>,
 
     // Projekte / gemeinsame Mindmaps
     pub(crate) mindmap: crate::mindmap::MindmapState,
@@ -349,6 +354,7 @@ impl MindGridApp {
             note_edit_dirty: false,
             wiki_dirty: false,
             pending_discard_edit: None,
+            discard_edit_from_window: false,
             expanded_previews: HashMap::new(),
             wiki_articles: Vec::new(),
             wiki_query: String::new(),
@@ -387,6 +393,7 @@ impl MindGridApp {
             chat_server: None,
 
             terminal: None,
+            terminal_last_spawn_fail: None,
             mindmap: crate::mindmap::MindmapState::default(),
         };
 
@@ -2023,6 +2030,16 @@ impl MindGridApp {
             }
         } else if cancel || modal.should_close() {
             self.pending_discard_edit = None;
+            // "Weiter bearbeiten": Fenster offen lassen.
+            self.discard_edit_from_window = false;
+            return;
+        }
+        // Wurde der Dialog durch das X des Editor-Fensters ausgelöst, schließt
+        // die Auflösung (Speichern oder Verwerfen) auch das Fenster.
+        if (save || discard) && self.discard_edit_from_window {
+            self.discard_edit_from_window = false;
+            self.show_editor_window = false;
+            self.editor_window_target = None;
         }
     }
 
@@ -6279,6 +6296,21 @@ impl MindGridApp {
                 EditorWindowTarget::EditNote(id) => self.save_edited_note(id),
             }
         }
+        // X-Button des Fensters: Bei ungespeicherten Änderungen erst den
+        // Verwerfen-Dialog zeigen (wie bei Esc/Abbrechen), statt die
+        // Bearbeitung still zu verwerfen.
+        if !open {
+            if let EditorWindowTarget::EditNote(id) = target {
+                if self.editing_id == Some(id)
+                    && self.note_edit_dirty
+                    && self.pending_discard_edit.is_none()
+                {
+                    self.pending_discard_edit = Some(DiscardEditTarget::NoteEdit);
+                    self.discard_edit_from_window = true;
+                    open = true;
+                }
+            }
+        }
         if done.get() || !open {
             // Beim Schließen eines Notiz-Editor-Fensters endet auch die
             // Inline-Bearbeitung derselben Notiz (Abbrechen-Semantik).
@@ -8602,7 +8634,11 @@ fn find_attachment_ref(text: &str) -> Option<(usize, usize, String, i64, bool)> 
             continue;
         }
         let before = &text[..abs - 2];
-        let Some(open) = before.rfind('[') else {
+        // Gleiches Muster-Kriterium wie in strip_attachment_ref: die gefundene
+        // Klammer darf kein weiteres `[`/`]` bis zum Link einschliessen.
+        let Some(open) = before.rfind('[').filter(|&o| {
+            !before[o + 1..].contains('[') && !before[o + 1..].contains(']')
+        }) else {
             search_from = abs + MARKER.len();
             continue;
         };
@@ -8735,7 +8771,14 @@ fn strip_attachment_ref(content: &str, attachment_id: i64) -> String {
     let mut rest = content;
     while let Some(pos) = rest.find(&needle) {
         let before = &rest[..pos];
-        match before.rfind('[') {
+        // Nur die Klammer entfernen, die tatsaechlich zum Muster
+        // `[name](attachment:N)` gehoert: zwischen `[` und `(attachment:`
+        // darf kein weiteres `[` oder `]` liegen. Andernfalls wuerde ein
+        // Freitext-Klammer-Paar wie `Siehe [Kapitel 1] ... (attachment:5)`
+        // den gesamten Artikelinhalt dazwischen abschneiden.
+        match before.rfind('[').filter(|&o| {
+            !before[o + 1..].contains('[') && !before[o + 1..].contains(']')
+        }) {
             Some(open) => {
                 // "!"-Präfix von Bildern mitsamt Klammer entfernen.
                 let cut = if open > 0 && before.as_bytes()[open - 1] == b'!' {
@@ -9044,15 +9087,65 @@ fn build_search_snippet(line: &str, term: &str, max_chars: usize) -> String {
     if term.is_empty() {
         return truncate_from_start(0);
     }
-    let lower_line = line.to_lowercase();
-    let lower_term = term.to_lowercase();
-    match lower_line.find(&lower_term) {
-        Some(byte_pos) => {
-            let char_pos = lower_line[..byte_pos].chars().count();
+    match find_case_insensitive_range(line, term) {
+        Some((byte_start, _)) => {
+            let char_pos = line[..byte_start].chars().count();
             truncate_from_start(char_pos.saturating_sub(10))
         }
         None => truncate_from_start(0),
     }
+}
+
+/// Findet `needle` case-insensitive in `hay` und liefert (Start, Ende) als
+/// Byte-Offsets auf CHAR-GRENZEN des Originals. Ein einfaches
+/// `hay.to_lowercase().find(..)` genuegt nicht, weil das Lowercasing die
+/// Bytelaenge veraendern kann (z. B. 'İ' -> "i̇") und der Offset dann mitten
+/// in ein UTF-8-Zeichen des Originals zeigen wuerde (Panic beim Slicing).
+fn find_case_insensitive_range(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    let needle_chars: Vec<char> = needle.to_lowercase().chars().collect();
+    if needle_chars.is_empty() {
+        return None;
+    }
+    let hay_lower: Vec<char> = hay.to_lowercase().chars().collect();
+    let start_flat = hay_lower
+        .windows(needle_chars.len())
+        .position(|w| w == needle_chars)?;
+
+    // Flachierten Index auf den Original-Char-Index zurueckmappen.
+    let mut start_char = None;
+    let mut flat = 0usize;
+    for (i, c) in hay.chars().enumerate() {
+        if flat >= start_flat {
+            if flat == start_flat {
+                start_char = Some(i);
+            }
+            break;
+        }
+        flat += c.to_lowercase().count();
+    }
+    let start_char = start_char?;
+
+    // Laenge des Treffers in Original-Chars bestimmen.
+    let mut end_char = start_char;
+    let mut matched = 0usize;
+    for c in hay.chars().skip(start_char) {
+        if matched >= needle_chars.len() {
+            break;
+        }
+        matched += c.to_lowercase().count();
+        end_char += 1;
+    }
+    if matched != needle_chars.len() {
+        return None;
+    }
+
+    let start = hay.char_indices().nth(start_char).map(|(b, _)| b).unwrap_or(hay.len());
+    let end = hay
+        .char_indices()
+        .nth(end_char)
+        .map(|(b, _)| b)
+        .unwrap_or(hay.len());
+    Some((start, end))
 }
 
 /// Rendert den Snippet und hebt Vorkommen des Suchbegriffs akzentuiert hervor.
@@ -9064,12 +9157,12 @@ fn render_snippet_with_highlight(ui: &mut egui::Ui, preview: &str, term: &str, p
         let found = if term.is_empty() {
             None
         } else {
-            rest.to_lowercase().find(&term.to_lowercase())
+            find_case_insensitive_range(rest, term)
         };
         match found {
-            Some(byte_pos) => {
-                let before = &rest[..byte_pos];
-                let matched = &rest[byte_pos..byte_pos + term.len()];
+            Some((byte_start, byte_end)) => {
+                let before = &rest[..byte_start];
+                let matched = &rest[byte_start..byte_end];
                 if !before.is_empty() {
                     job.append(
                         before,
@@ -9082,7 +9175,7 @@ fn render_snippet_with_highlight(ui: &mut egui::Ui, preview: &str, term: &str, p
                     0.0,
                     egui::TextFormat::simple(font.clone(), p.accent_text),
                 );
-                rest = &rest[byte_pos + term.len()..];
+                rest = &rest[byte_end..];
             }
             None => {
                 if !rest.is_empty() {
