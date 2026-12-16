@@ -606,7 +606,16 @@ impl MindGridApp {
         self.expanded_years.insert(date.year());
         self.expanded_months.insert((date.year(), date.month()));
         self.calendar_month = (date.year(), date.month());
-        self.editing_id = None;
+        // Läuft ein Editor-Fenster auf der gerade bearbeiteten Notiz, gehört die
+        // Bearbeitung zum Fenster — editing_id darf dann nicht zurückgesetzt
+        // werden, sonst ließe sich aus dem Fenster nicht mehr speichern.
+        let window_holds_edit = matches!(
+            (self.editor_window_target, self.editing_id),
+            (Some(EditorWindowTarget::EditNote(window_id)), Some(edit_id)) if window_id == edit_id
+        );
+        if !window_holds_edit {
+            self.editing_id = None;
+        }
         self.refresh_all();
     }
 
@@ -844,6 +853,7 @@ impl MindGridApp {
         // Schutz gegen auseinandergelaufene Zustände: Das Editor-Fenster darf
         // nur unter der Notiz speichern, die gerade wirklich bearbeitet wird.
         if self.editing_id != Some(id) {
+            self.set_status("Bearbeitung dieser Notiz ist nicht mehr aktiv.", true);
             return;
         }
         let content = self.edit_content.trim().to_string();
@@ -877,8 +887,25 @@ impl MindGridApp {
         if let Some(db) = self.db.as_mut() {
             match db.update_note(id, date, time, &symbol, &content, &code_language, expected) {
                 Ok(_) => {
-                    self.editing_id = None;
+                    // Bleibt das Editor-Fenster für diese Notiz offen, läuft die
+                    // Bearbeitung dort weiter — editing_id darf dann nicht
+                    // zurückgesetzt werden, sonst scheitert jedes weitere
+                    // Speichern im Fenster am Guard oben.
+                    if self.editor_window_target != Some(EditorWindowTarget::EditNote(id)) {
+                        self.editing_id = None;
+                    }
                     self.note_edit_dirty = false;
+                    // Neue Versionsmarke übernehmen, sonst schlägt die
+                    // optimistische Sperre beim nächsten Speichern mit der
+                    // veralteten updated_at fehl.
+                    if let Some(note) = self
+                        .db
+                        .as_ref()
+                        .and_then(|db| db.get_notes_for_date(date, false).ok())
+                        .and_then(|notes| notes.into_iter().find(|n| n.id == id))
+                    {
+                        self.edit_updated_at = note.updated_at;
+                    }
                     if date != self.selected_date {
                         self.select_date(date);
                         self.set_status(
