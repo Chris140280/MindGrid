@@ -3,8 +3,9 @@
 # Auslösen: Tag im Format v* pushen, z.B.
 #   git tag v1.0.1 && git push origin v1.0.1
 #
-# Der Workflow baut App und Installer im Release-Modus, führt die Tests aus
-# und erstellt eine GitHub Release mit mindgrid-setup.exe und mindgrid.exe.
+# Der Workflow baut die App im Release-Modus, führt die Tests aus, kompiliert
+# den Inno-Setup-Installer (installer/MindGrid.iss) und erstellt eine GitHub
+# Release mit mindgrid-setup.exe und mindgrid.exe.
 
 name: Release
 
@@ -43,12 +44,7 @@ jobs:
             Write-Error "Tag ($tag) passt nicht zur Version in Cargo.toml ($cargoVersion)."
             exit 1
           }
-          $installerVersion = (Select-String -Path installer/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          if ($installerVersion -ne $expected) {
-            Write-Error "Tag ($tag) passt nicht zur Version in installer/Cargo.toml ($installerVersion)."
-            exit 1
-          }
-          Write-Host "Version stimmt mit Tag ueberein: $cargoVersion (App und Installer)"
+          Write-Host "Version stimmt mit Tag ueberein: $cargoVersion"
 
       - name: Tests ausführen
         run: cargo test --locked
@@ -56,22 +52,32 @@ jobs:
       - name: App bauen (mindgrid.exe)
         run: cargo build --release --locked
 
-      - name: Installer bauen (mindgrid-setup.exe, bettet die App-EXE ein)
-        run: cargo build --release --locked
-        working-directory: installer
+      - name: Inno Setup installieren
+        run: choco install innosetup --yes --no-progress
+
+      - name: Setup kompilieren (mindgrid-setup.exe via Inno Setup)
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "installer\MindGrid.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Artefakte sammeln
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/mindgrid.exe dist/
-          Copy-Item target/release/mindgrid-setup.exe dist/
+          # ISCC schreibt das Setup laut MindGrid.iss nach dist\mindgrid-setup.exe
+          if (-not (Test-Path dist/mindgrid-setup.exe)) {
+            Write-Error "Inno Setup hat kein dist/mindgrid-setup.exe erzeugt."
+            exit 1
+          }
           Get-ChildItem dist
 
       - name: GitHub Release erstellen
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/mindgrid.exe
             dist/mindgrid-setup.exe
+            dist/mindgrid.exe
           generate_release_notes: true

@@ -42,13 +42,18 @@ cargo build --release
 Die fertige native x64-Datei liegt anschließend unter:
 `target\release\mindgrid.exe`
 
-## Setup-Installer bauen
+## Setup-Installer bauen (Inno Setup)
+
+Voraussetzung: [Inno Setup 6](https://jrsoftware.org/isdl.php) ist installiert.
 
 ```powershell
 cargo build --release
-cd installer
-cargo build --release
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\MindGrid.iss
 ```
 
 Die fertige Setupdatei liegt anschließend unter:
-`installer\target\release\mindgrid-setup.exe`
+`dist\mindgrid-setup.exe`
+
+Das Setup installiert pro Benutzer nach `%LOCALAPPDATA%\Programs\MindGrid` und
+unterstützt Silent-Upgrades (`/VERYSILENT /NORESTART /CLOSEAPPLICATIONS`), die der
+automatische Updater der App verwendet.

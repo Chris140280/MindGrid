@@ -177,6 +177,16 @@ pub struct MindGridApp {
         Option<std::sync::mpsc::Receiver<Result<ReleaseInfo, UpdateError>>>,
     update_result: Option<Result<ReleaseInfo, UpdateError>>,
     show_update_dialog: bool,
+    /// Läuft gerade der automatische Download des Setup-Installers?
+    update_downloading: bool,
+    update_dl_receiver: Option<std::sync::mpsc::Receiver<update::DownloadEvent>>,
+    update_dl_progress: Option<(u64, u64)>,
+    update_dl_error: Option<String>,
+    update_dl_dest: Option<std::path::PathBuf>,
+    /// Fertig heruntergeladenes Setup, das als Nächstes gestartet wird.
+    pending_update_setup: Option<std::path::PathBuf>,
+    /// true, wenn der Nutzer das automatische Update abgelehnt hat.
+    update_dismissed: bool,
 
     // Team-Chat (LAN-Messenger)
     pub(crate) chat_state: ChatState,
@@ -386,6 +396,13 @@ impl MindGridApp {
             update_receiver: None,
             update_result: None,
             show_update_dialog: false,
+            update_downloading: false,
+            update_dl_receiver: None,
+            update_dl_progress: None,
+            update_dl_error: None,
+            update_dl_dest: None,
+            pending_update_setup: None,
+            update_dismissed: false,
 
             chat_state: ChatState::default(),
             chat_client: None,
@@ -421,6 +438,7 @@ impl MindGridApp {
         let (sender, receiver) = std::sync::mpsc::channel();
         self.update_checking = true;
         self.update_receiver = Some(receiver);
+        self.update_dismissed = false;
         std::thread::spawn(move || {
             let result = update::fetch_latest_release();
             // Ein fehlgeschlagener Send bedeutet, dass die App inzwischen
@@ -466,6 +484,11 @@ impl MindGridApp {
                             ),
                             false,
                         );
+                        // Neue Version selbstständig herunterladen, sofern das
+                        // Release ein Setup-Installationspaket mitliefert.
+                        if !self.update_dismissed && release.setup_download_url.is_some() {
+                            self.start_update_download(release);
+                        }
                     } else {
                         self.set_status(
                             format!(
@@ -485,6 +508,99 @@ impl MindGridApp {
                 Err(UpdateError::NoRelease) => {}
             }
             self.update_result = Some(result);
+        }
+    }
+
+    /// Startet den automatischen Download des Setup-Installers für ein neues
+    /// Release in einem Hintergrund-Thread.
+    fn start_update_download(&mut self, release: &ReleaseInfo) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(url) = release.setup_download_url.clone() else {
+            return;
+        };
+        let dest = std::env::temp_dir().join(format!("mindgrid-setup-{}.exe", release.version));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.update_downloading = true;
+        self.update_dl_receiver = Some(receiver);
+        self.update_dl_progress = Some((0, release.setup_size.unwrap_or(0)));
+        self.update_dl_error = None;
+        self.update_dl_dest = Some(dest.clone());
+        std::thread::spawn(move || {
+            // Das Ergebnis wird über das Kanal-Ende (Finished) gemeldet.
+            let _ = update::download_file(&url, &dest, sender);
+        });
+    }
+
+    /// Nimmt Download-Ereignisse ab; startet nach erfolgreichem Download
+    /// automatisch den Upgrade-Prozess.
+    fn poll_update_download(&mut self, ctx: &egui::Context) {
+        if !self.update_downloading {
+            return;
+        }
+        // Erst alle Events einsammeln (beendet die Borrow), dann State ändern.
+        let mut events = Vec::new();
+        if let Some(receiver) = &self.update_dl_receiver {
+            while let Ok(ev) = receiver.try_recv() {
+                events.push(ev);
+            }
+        }
+        let mut finished: Option<Result<u64, String>> = None;
+        for ev in events {
+            match ev {
+                update::DownloadEvent::Progress(d, t) => {
+                    self.update_dl_progress = Some((d, t));
+                    ctx.request_repaint();
+                }
+                update::DownloadEvent::Finished(res) => finished = Some(res),
+            }
+        }
+        if let Some(res) = finished {
+            self.update_downloading = false;
+            self.update_dl_receiver = None;
+            match res {
+                Ok(_) => {
+                    if let Some(dest) = self.update_dl_dest.take() {
+                        self.pending_update_setup = Some(dest);
+                        // Upgrade direkt starten: alle offenen Eingaben werden
+                        // beim Beenden über save_all_on_exit gesichert.
+                        self.begin_update_install(ctx);
+                    }
+                }
+                Err(e) => {
+                    self.set_status(format!("Update-Download fehlgeschlagen: {e}"), true);
+                    self.update_dl_error = Some(e);
+                }
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// Startet das heruntergeladene Setup still und schließt die App; alle
+    /// offenen Fenster/Eingaben werden dabei über on_exit -> save_all_on_exit
+    /// gespeichert.
+    fn begin_update_install(&mut self, ctx: &egui::Context) {
+        let Some(setup) = self.pending_update_setup.take() else {
+            return;
+        };
+        match std::process::Command::new(&setup)
+            .args([
+                "/VERYSILENT",
+                "/NORESTART",
+                "/CLOSEAPPLICATIONS",
+                "/SUPPRESSMSGBOXES",
+            ])
+            .spawn()
+        {
+            Ok(_) => {
+                self.set_status("Update wird installiert – MindGrid wird beendet.", false);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.set_status(format!("Setup konnte nicht gestartet werden: {e}"), true);
+            }
         }
     }
 
@@ -6494,21 +6610,98 @@ impl MindGridApp {
                     });
                     if is_newer {
                         ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(
-                                "Das Update wird nicht automatisch installiert. Lade die neue mindgrid-setup.exe von der Release-Seite herunter und schließe vor der Installation MindGrid.",
-                            )
-                            .size(12.0)
-                            .color(p.text_muted),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        if self.update_downloading {
+                            let (d, t) = self.update_dl_progress.unwrap_or((0, 0));
+                            let frac = if t > 0 { d as f32 / t as f32 } else { 0.0 };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Update {} wird heruntergeladen...",
+                                    release.version
+                                ))
+                                .size(12.0)
+                                .color(p.text_muted),
+                            );
+                            ui.add(
+                                egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                                    .animate(true)
+                                    .text(if t > 0 {
+                                        format!("{:.0} %", frac * 100.0)
+                                    } else {
+                                        "...".to_string()
+                                    }),
+                            );
+                            ui.add_space(6.0);
+                            if ui
+                                .add(
+                                    egui::Button::new("Abbrechen")
+                                        .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                                )
+                                .clicked()
+                            {
+                                self.update_downloading = false;
+                                self.update_dl_receiver = None;
+                                self.update_dismissed = true;
+                                self.show_update_dialog = false;
+                            }
+                        } else if let Some(err) = self.update_dl_error.clone() {
+                            ui.label(
+                                RichText::new(format!("Download fehlgeschlagen: {err}"))
+                                    .size(12.0)
+                                    .color(p.danger),
+                            );
+                            ui.add_space(6.0);
                             if primary_icon_button(
                                 ui,
                                 p,
-                                UiIcon::OpenExternal,
+                                UiIcon::Refresh,
                                 17.0,
+                                "Erneut versuchen",
+                            )
+                            .clicked()
+                            {
+                                self.update_dl_error = None;
+                                self.start_update_download(&release);
+                            }
+                        } else if self.pending_update_setup.is_some() {
+                            ui.label(
+                                RichText::new(
+                                    "Update heruntergeladen – Installation startet, MindGrid wird dafür beendet (offene Eingaben werden gespeichert).",
+                                )
+                                .size(12.0)
+                                .color(p.text_muted),
+                            );
+                        } else if release.setup_download_url.is_some() {
+                            ui.label(
+                                RichText::new(
+                                    "Die neue Version wird als Inno-Setup-Paket heruntergeladen und danach automatisch installiert.",
+                                )
+                                .size(12.0)
+                                .color(p.text_muted),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if primary_icon_button(
+                                    ui,
+                                    p,
+                                    UiIcon::Import,
+                                    17.0,
+                                    "Jetzt herunterladen & installieren",
+                                )
+                                .clicked()
+                                {
+                                    self.start_update_download(&release);
+                                }
+                            });
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if icon_button(
+                                ui,
+                                p,
+                                UiIcon::OpenExternal,
+                                16.0,
                                 "Release-Seite öffnen",
+                                false,
                             )
                             .clicked()
                             {
@@ -7322,6 +7515,14 @@ impl MindGridApp {
 
         for (version, entries) in [
             (
+                "1.2.3",
+                &[
+                    "Neu: Installer auf Inno Setup umgestellt (mindgrid-setup.exe, Per-User-Installation, Silent-Modus).",
+                    "Neu: Automatisches Update — nach der Prüfung wird die neue Version selbstständig heruntergeladen und der Upgradeprozess automatisch gestartet; offene Eingaben werden dabei gespeichert und MindGrid beendet.",
+                    "Fix: Notiz-Editor-Fenster speichert wieder zuverlässig (erneutes Speichern, Tageswechsel, optimistische Sperre).",
+                ][..],
+            ),
+            (
                 "1.1.11",
                 &[
                     "Neu: Eingebautes Terminal mit echter PowerShell-Sitzung, VT-Emulation, 256 Farben und 10.000 Zeilen Scrollback.",
@@ -7550,6 +7751,7 @@ impl eframe::App for MindGridApp {
         self.check_scheduled_backup();
         self.poll_image_decodes(ctx);
         self.poll_update_check(ctx);
+        self.poll_update_download(ctx);
         self.handle_global_shortcuts(ctx);
         self.run_search_debounce(ctx);
         let p = apply_theme(ctx, self.config.theme, self.config.accent);
