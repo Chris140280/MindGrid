@@ -62,4 +62,4 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\mindgrid.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Name: "{cm:LaunchProgram,{#MyAppName}}"; Filename: "{app}\mindgrid.exe"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Description: "{cm:LaunchProgram,{#MyAppName}}"; Filename: "{app}\mindgrid.exe"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
