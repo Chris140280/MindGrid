@@ -2695,7 +2695,7 @@ impl MindGridApp {
                     ui.separator();
 
                     // Segmented Control für die Ansicht-Umschaltung
-                    #[derive(Clone, Copy, PartialEq)]
+                    #[derive(Clone, Copy, PartialEq, Hash)]
                     enum ViewMode {
                         Notes,
                         Calendar,
@@ -2766,7 +2766,7 @@ impl MindGridApp {
                         .inner_margin(seg_inner)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
                                 for (mode, icon, label, tooltip) in views {
                                     let active = *mode == current_view;
                                     // Auto-Breite bei nicht-schmalen Fenstern
@@ -2784,9 +2784,9 @@ impl MindGridApp {
                                             .x;
                                         text_w + 28.0 + 16.0 // icon + padding
                                     };
-                                    let (rect, resp) = ui.allocate_exact_size(
+                                    let (rect, _resp) = ui.allocate_exact_size(
                                         Vec2::new(desired, btn_h),
-                                        Sense::click(),
+                                        Sense::hover(),
                                     );
                                     let fill = if active {
                                         p.accent
@@ -2795,9 +2795,9 @@ impl MindGridApp {
                                     };
                                     let fg = if active { Color32::WHITE } else { p.text_muted };
                                     let hover_fill = if active { p.accent } else { p.bg_hover };
-                                    let final_fill = if resp.is_pointer_button_down_on() {
+                                    let final_fill = if _resp.is_pointer_button_down_on() {
                                         p.accent_soft
-                                    } else if resp.hovered() && !active {
+                                    } else if _resp.hovered() && !active {
                                         hover_fill
                                     } else {
                                         fill
@@ -2827,7 +2827,15 @@ impl MindGridApp {
                                             });
                                         },
                                     );
-                                    let resp = resp.on_hover_text(*tooltip);
+                                    // interact NACH den Inhalten: so gewinnt die Button-Response
+                                    // den Hit-Test (egui: letzte Response auf einer Rect siegt)
+                                    let resp = ui
+                                        .interact(
+                                            rect,
+                                            ui.id().with(("seg_btn", mode)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(*tooltip);
                                     if resp.clicked() {
                                         match mode {
                                             ViewMode::Notes => {
@@ -3955,19 +3963,6 @@ impl MindGridApp {
                                 .inner_margin(Margin::symmetric(18, 16));
                             let note_response = card_frame
                                 .show(ui, |ui| {
-                                    // Farblicher linker Rand als Symbol-Indikator
-                                    let avail = ui.available_rect_before_wrap();
-                                    let bar_rect = Rect::from_min_size(
-                                        avail.min + Vec2::new(0.0, 0.0),
-                                        Vec2::new(4.0, avail.height()),
-                                    );
-                                    ui.painter().rect(
-                                        bar_rect,
-                                        CornerRadius::same(2),
-                                        p.accent,
-                                        Stroke::NONE,
-                                        egui::StrokeKind::Inside,
-                                    );
                                     ui.horizontal(|ui| {
                                         ui.add_space(10.0);
                                         // Kleineres Symbol-Badge
@@ -7623,6 +7618,13 @@ impl MindGridApp {
         ui.add_space(6.0);
 
         for (version, entries) in [
+            (
+                "1.3.2",
+                &[
+                    "Fix: Segmented-Control-Buttons sind jetzt über die gesamte Fläche klickbar (Hit-Test nach den Inhalten registriert) und stehen weiter auseinander (6px Abstand).",
+                    "Fix: Blauer Akzentbalken am linken Rand der Notizkarten entfernt.",
+                ][..],
+            ),
             (
                 "1.3.1",
                 &[
