@@ -2718,12 +2718,42 @@ impl MindGridApp {
                         ViewMode::Notes
                     };
                     let views: &[(ViewMode, UiIcon, &'static str, &'static str)] = &[
-                        (ViewMode::Notes, UiIcon::SidebarOverview, "Notizen", "Klassische Notiz-Ansicht mit Tagesliste"),
-                        (ViewMode::Calendar, UiIcon::CalendarDays, "Kalender", "Monatskalender mit Terminen und Notizen"),
-                        (ViewMode::Wiki, UiIcon::Book, "Wissen", "Wissensdatenbank: Artikel mit Markdown und [[Wikilinks]]"),
-                        (ViewMode::Chat, UiIcon::MessageCircle, "Chat", "Team-Chat im lokalen Netzwerk"),
-                        (ViewMode::Projects, UiIcon::Users, "Projekte", "Gemeinsame Mindmap-Projekte"),
-                        (ViewMode::Terminal, UiIcon::Terminal, "Terminal", "Lokales Terminal mit PowerShell"),
+                        (
+                            ViewMode::Notes,
+                            UiIcon::SidebarOverview,
+                            "Notizen",
+                            "Klassische Notiz-Ansicht mit Tagesliste",
+                        ),
+                        (
+                            ViewMode::Calendar,
+                            UiIcon::CalendarDays,
+                            "Kalender",
+                            "Monatskalender mit Terminen und Notizen",
+                        ),
+                        (
+                            ViewMode::Wiki,
+                            UiIcon::Book,
+                            "Wissen",
+                            "Wissensdatenbank: Artikel mit Markdown und [[Wikilinks]]",
+                        ),
+                        (
+                            ViewMode::Chat,
+                            UiIcon::MessageCircle,
+                            "Chat",
+                            "Team-Chat im lokalen Netzwerk",
+                        ),
+                        (
+                            ViewMode::Projects,
+                            UiIcon::Users,
+                            "Projekte",
+                            "Gemeinsame Mindmap-Projekte",
+                        ),
+                        (
+                            ViewMode::Terminal,
+                            UiIcon::Terminal,
+                            "Terminal",
+                            "Lokales Terminal mit PowerShell",
+                        ),
                     ];
                     // Segmented container
                     let seg_fill = p.bg_input;
@@ -2747,21 +2777,31 @@ impl MindGridApp {
                                     let desired = if narrow {
                                         36.0
                                     } else {
-                                        let text_w = ui.painter().layout_no_wrap(
-                                            label.to_string(),
-                                            FontId::proportional(13.5),
-                                            p.text_primary,
-                                        ).size().x;
+                                        let text_w = ui
+                                            .painter()
+                                            .layout_no_wrap(
+                                                label.to_string(),
+                                                FontId::proportional(13.5),
+                                                p.text_primary,
+                                            )
+                                            .size()
+                                            .x;
                                         text_w + 28.0 + 16.0 // icon + padding
                                     };
-                                    let rect = if narrow { rect } else {
+                                    let rect = if narrow {
+                                        rect
+                                    } else {
                                         let (r, _) = ui.allocate_exact_size(
                                             Vec2::new(desired, btn_h),
                                             Sense::click(),
                                         );
                                         r
                                     };
-                                    let fill = if active { p.accent } else { Color32::TRANSPARENT };
+                                    let fill = if active {
+                                        p.accent
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
                                     let fg = if active { Color32::WHITE } else { p.text_muted };
                                     let hover_fill = if active { p.accent } else { p.bg_hover };
                                     let final_fill = if resp.is_pointer_button_down_on() {
@@ -2779,20 +2819,23 @@ impl MindGridApp {
                                         egui::StrokeKind::Inside,
                                     );
                                     let content_rect = rect.shrink(6.0);
-                                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-                                        ui.horizontal_centered(|ui| {
-                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                                            draw_ui_icon(ui, 16.0, *icon, Some(fg));
-                                            if !narrow {
-                                                ui.label(
-                                                    RichText::new(*label)
-                                                        .size(13.5)
-                                                        .strong()
-                                                        .color(fg),
-                                                );
-                                            }
-                                        });
-                                    });
+                                    ui.allocate_new_ui(
+                                        egui::UiBuilder::new().max_rect(content_rect),
+                                        |ui| {
+                                            ui.horizontal_centered(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                                                draw_ui_icon(ui, 16.0, *icon, Some(fg));
+                                                if !narrow {
+                                                    ui.label(
+                                                        RichText::new(*label)
+                                                            .size(13.5)
+                                                            .strong()
+                                                            .color(fg),
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    );
                                     let resp = resp.on_hover_text(*tooltip);
                                     if resp.clicked() {
                                         match mode {
