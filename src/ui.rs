@@ -2769,10 +2769,6 @@ impl MindGridApp {
                                 ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
                                 for (mode, icon, label, tooltip) in views {
                                     let active = *mode == current_view;
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(if narrow { 36.0 } else { 0.0 }, btn_h),
-                                        Sense::click(),
-                                    );
                                     // Auto-Breite bei nicht-schmalen Fenstern
                                     let desired = if narrow {
                                         36.0
@@ -2788,15 +2784,10 @@ impl MindGridApp {
                                             .x;
                                         text_w + 28.0 + 16.0 // icon + padding
                                     };
-                                    let rect = if narrow {
-                                        rect
-                                    } else {
-                                        let (r, _) = ui.allocate_exact_size(
-                                            Vec2::new(desired, btn_h),
-                                            Sense::click(),
-                                        );
-                                        r
-                                    };
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(desired, btn_h),
+                                        Sense::click(),
+                                    );
                                     let fill = if active {
                                         p.accent
                                     } else {
