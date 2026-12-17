@@ -2693,135 +2693,215 @@ impl MindGridApp {
                     }
 
                     ui.separator();
-                    // Ansicht-Umschalter: Notizen / Kalender / Wissen / Chat / Projekte / Terminal
-                    if icon_button(
-                        ui,
-                        p,
-                        UiIcon::SidebarOverview,
-                        18.0,
-                        view_label("Notizen"),
-                        !self.config.show_calendar
-                            && !self.config.show_chat
-                            && !self.config.show_terminal
-                            && !self.config.show_mindmap,
-                    )
-                    .on_hover_text("Klassische Notiz-Ansicht mit Tagesliste")
-                    .clicked()
-                        && (self.config.show_calendar
-                            || self.config.show_wiki
-                            || self.config.show_chat
-                            || self.config.show_terminal
-                            || self.config.show_mindmap)
-                    {
-                        self.config.show_calendar = false;
-                        self.config.show_wiki = false;
-                        self.config.show_chat = false;
-                        self.config.show_terminal = false;
-                        self.config.show_mindmap = false;
-                        self.save_config_with_status();
+
+                    // Segmented Control für die Ansicht-Umschaltung
+                    #[derive(Clone, Copy, PartialEq)]
+                    enum ViewMode {
+                        Notes,
+                        Calendar,
+                        Wiki,
+                        Chat,
+                        Projects,
+                        Terminal,
                     }
-                    if icon_button(
-                        ui,
-                        p,
-                        UiIcon::CalendarDays,
-                        18.0,
-                        view_label("Kalender"),
-                        self.config.show_calendar,
-                    )
-                    .on_hover_text("Monatskalender mit Terminen und Notizen")
-                    .clicked()
-                        && (!self.config.show_calendar
-                            || self.config.show_wiki
-                            || self.config.show_chat
-                            || self.config.show_terminal
-                            || self.config.show_mindmap)
-                    {
-                        self.config.show_calendar = true;
-                        self.config.show_wiki = false;
-                        self.config.show_chat = false;
-                        self.config.show_terminal = false;
-                        self.config.show_mindmap = false;
-                        self.save_config_with_status();
-                        let selected = self.selected_date;
-                        self.select_date(selected);
-                    }
-                    if icon_button(ui, p, UiIcon::Book, 18.0, "Wissen", self.config.show_wiki)
-                        .on_hover_text("Wissensdatenbank: Artikel mit Markdown und [[Wikilinks]]")
-                        .clicked()
-                        && (!self.config.show_wiki
-                            || self.config.show_chat
-                            || self.config.show_terminal
-                            || self.config.show_mindmap)
-                    {
-                        self.config.show_wiki = true;
-                        self.config.show_calendar = false;
-                        self.config.show_chat = false;
-                        self.config.show_terminal = false;
-                        self.config.show_mindmap = false;
-                        self.save_config_with_status();
-                        self.refresh_wiki();
-                    }
-                    if icon_button(
-                        ui,
-                        p,
-                        UiIcon::MessageCircle,
-                        18.0,
-                        view_label("Chat"),
-                        self.config.show_chat,
-                    )
-                    .on_hover_text("Team-Chat im lokalen Netzwerk: Kanäle, DMs, Emojis und Anhänge")
-                    .clicked()
-                        && !self.config.show_chat
-                    {
-                        self.config.show_chat = true;
-                        self.config.show_calendar = false;
-                        self.config.show_wiki = false;
-                        self.config.show_terminal = false;
-                        self.config.show_mindmap = false;
-                        self.save_config_with_status();
-                    }
-                    if icon_button(
-                        ui,
-                        p,
-                        UiIcon::Users,
-                        18.0,
-                        view_label("Projekte"),
-                        self.config.show_mindmap,
-                    )
-                    .on_hover_text(
-                        "Gemeinsame Projekte: Mindmaps, die mehrere Nutzer gleichzeitig bearbeiten",
-                    )
-                    .clicked()
-                        && !self.config.show_mindmap
-                    {
-                        self.config.show_mindmap = true;
-                        self.config.show_calendar = false;
-                        self.config.show_wiki = false;
-                        self.config.show_chat = false;
-                        self.config.show_terminal = false;
-                        self.save_config_with_status();
-                    }
-                    if icon_button(
-                        ui,
-                        p,
-                        UiIcon::Terminal,
-                        18.0,
-                        view_label("Terminal"),
-                        self.config.show_terminal,
-                    )
-                    .on_hover_text("Lokales Terminal: PowerShell mit VT-Emulation und Scrollback")
-                    .clicked()
-                        && !self.config.show_terminal
-                    {
-                        self.config.show_terminal = true;
-                        self.config.show_calendar = false;
-                        self.config.show_wiki = false;
-                        self.config.show_chat = false;
-                        self.config.show_mindmap = false;
-                        self.save_config_with_status();
-                    }
+                    let current_view = if self.config.show_calendar {
+                        ViewMode::Calendar
+                    } else if self.config.show_wiki {
+                        ViewMode::Wiki
+                    } else if self.config.show_chat {
+                        ViewMode::Chat
+                    } else if self.config.show_mindmap {
+                        ViewMode::Projects
+                    } else if self.config.show_terminal {
+                        ViewMode::Terminal
+                    } else {
+                        ViewMode::Notes
+                    };
+                    let views: &[(ViewMode, UiIcon, &'static str, &'static str)] = &[
+                        (ViewMode::Notes, UiIcon::SidebarOverview, "Notizen", "Klassische Notiz-Ansicht mit Tagesliste"),
+                        (ViewMode::Calendar, UiIcon::CalendarDays, "Kalender", "Monatskalender mit Terminen und Notizen"),
+                        (ViewMode::Wiki, UiIcon::Book, "Wissen", "Wissensdatenbank: Artikel mit Markdown und [[Wikilinks]]"),
+                        (ViewMode::Chat, UiIcon::MessageCircle, "Chat", "Team-Chat im lokalen Netzwerk"),
+                        (ViewMode::Projects, UiIcon::Users, "Projekte", "Gemeinsame Mindmap-Projekte"),
+                        (ViewMode::Terminal, UiIcon::Terminal, "Terminal", "Lokales Terminal mit PowerShell"),
+                    ];
+                    // Segmented container
+                    let seg_fill = p.bg_input;
+                    let seg_radius = CornerRadius::same(10);
+                    let seg_inner = Margin::same(3);
+                    let btn_h = 32.0_f32;
+                    Frame::new()
+                        .fill(seg_fill)
+                        .corner_radius(seg_radius)
+                        .inner_margin(seg_inner)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                                for (mode, icon, label, tooltip) in views {
+                                    let active = *mode == current_view;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(if narrow { 36.0 } else { 0.0 }, btn_h),
+                                        Sense::click(),
+                                    );
+                                    // Auto-Breite bei nicht-schmalen Fenstern
+                                    let desired = if narrow {
+                                        36.0
+                                    } else {
+                                        let text_w = ui.painter().layout_no_wrap(
+                                            label.to_string(),
+                                            FontId::proportional(13.5),
+                                            p.text_primary,
+                                        ).size().x;
+                                        text_w + 28.0 + 16.0 // icon + padding
+                                    };
+                                    let rect = if narrow { rect } else {
+                                        let (r, _) = ui.allocate_exact_size(
+                                            Vec2::new(desired, btn_h),
+                                            Sense::click(),
+                                        );
+                                        r
+                                    };
+                                    let fill = if active { p.accent } else { Color32::TRANSPARENT };
+                                    let fg = if active { Color32::WHITE } else { p.text_muted };
+                                    let hover_fill = if active { p.accent } else { p.bg_hover };
+                                    let final_fill = if resp.is_pointer_button_down_on() {
+                                        p.accent_soft
+                                    } else if resp.hovered() && !active {
+                                        hover_fill
+                                    } else {
+                                        fill
+                                    };
+                                    ui.painter().rect(
+                                        rect,
+                                        CornerRadius::same(8),
+                                        final_fill,
+                                        Stroke::NONE,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let content_rect = rect.shrink(6.0);
+                                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                                        ui.horizontal_centered(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                                            draw_ui_icon(ui, 16.0, *icon, Some(fg));
+                                            if !narrow {
+                                                ui.label(
+                                                    RichText::new(*label)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(fg),
+                                                );
+                                            }
+                                        });
+                                    });
+                                    let resp = resp.on_hover_text(*tooltip);
+                                    if resp.clicked() {
+                                        match mode {
+                                            ViewMode::Notes => {
+                                                self.config.show_calendar = false;
+                                                self.config.show_wiki = false;
+                                                self.config.show_chat = false;
+                                                self.config.show_terminal = false;
+                                                self.config.show_mindmap = false;
+                                                self.save_config_with_status();
+                                            }
+                                            ViewMode::Calendar => {
+                                                self.config.show_calendar = true;
+                                                self.config.show_wiki = false;
+                                                self.config.show_chat = false;
+                                                self.config.show_terminal = false;
+                                                self.config.show_mindmap = false;
+                                                self.save_config_with_status();
+                                                let selected = self.selected_date;
+                                                self.select_date(selected);
+                                            }
+                                            ViewMode::Wiki => {
+                                                self.config.show_wiki = true;
+                                                self.config.show_calendar = false;
+                                                self.config.show_chat = false;
+                                                self.config.show_terminal = false;
+                                                self.config.show_mindmap = false;
+                                                self.save_config_with_status();
+                                                self.refresh_wiki();
+                                            }
+                                            ViewMode::Chat => {
+                                                self.config.show_chat = true;
+                                                self.config.show_calendar = false;
+                                                self.config.show_wiki = false;
+                                                self.config.show_terminal = false;
+                                                self.config.show_mindmap = false;
+                                                self.save_config_with_status();
+                                            }
+                                            ViewMode::Projects => {
+                                                self.config.show_mindmap = true;
+                                                self.config.show_calendar = false;
+                                                self.config.show_wiki = false;
+                                                self.config.show_chat = false;
+                                                self.config.show_terminal = false;
+                                                self.save_config_with_status();
+                                            }
+                                            ViewMode::Terminal => {
+                                                self.config.show_terminal = true;
+                                                self.config.show_calendar = false;
+                                                self.config.show_wiki = false;
+                                                self.config.show_chat = false;
+                                                self.config.show_mindmap = false;
+                                                self.save_config_with_status();
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        });
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        // Suche in der Top-Bar (nur in Notizen-/Kalender-Ansicht)
+                        if !self.config.show_wiki
+                            && !self.config.show_chat
+                            && !self.config.show_mindmap
+                            && !self.config.show_terminal
+                        {
+                            Frame::new()
+                                .fill(p.bg_input)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(9))
+                                .inner_margin(Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        draw_ui_icon(ui, 15.0, UiIcon::Search, Some(p.text_muted));
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.search_query)
+                                                .id(egui::Id::new("left_search_input"))
+                                                .frame(false)
+                                                .hint_text("Suchen... (Strg+F)")
+                                                .desired_width(160.0),
+                                        );
+                                        if resp.changed() {
+                                            self.search_refresh_pending = true;
+                                            self.search_last_input = Instant::now();
+                                            ctx.request_repaint_after(Duration::from_millis(300));
+                                        }
+                                        if !self.search_query.is_empty()
+                                            && icon_only_button(
+                                                ui,
+                                                p,
+                                                UiIcon::Clear,
+                                                13.0,
+                                                Vec2::splat(22.0),
+                                                Some(p.text_muted),
+                                                p.bg_hover,
+                                                "Suche leeren",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.search_query.clear();
+                                            self.search_refresh_pending = true;
+                                            self.search_last_input = Instant::now();
+                                            ctx.request_repaint_after(Duration::from_millis(300));
+                                        }
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
                         if icon_button(ui, p, UiIcon::Help, 18.0, view_label("Hilfe"), false)
                             .on_hover_text("Hilfethemen, Changelog und Lizenz")
                             .clicked()
@@ -2884,136 +2964,69 @@ impl MindGridApp {
                 ui.horizontal(|ui| {
                     draw_ui_icon(ui, 20.0, UiIcon::SidebarOverview, None);
                     ui.label(
-                        RichText::new("Übersicht & Suche")
+                        RichText::new("Übersicht")
                             .size(FONT_PANEL_HEADING)
                             .strong()
                             .color(p.text_primary),
                     );
                 });
-                ui.add_space(8.0);
+                ui.add_space(12.0);
 
-                // Search input inside modern rounded container
-                let mut search_changed = false;
+                // Symbolfilter als Dropdown
+                let mut filter_changed = false;
+                let current_label = self
+                    .symbol_filter
+                    .as_deref()
+                    .and_then(|icon| SYMBOLS.iter().find(|s| s.icon == icon))
+                    .map(|s| format!("{} {}", s.icon, s.label))
+                    .unwrap_or_else(|| "Alle Symbole".to_string());
                 Frame::new()
                     .fill(p.bg_input)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(10, 6))
+                    .inner_margin(Margin::symmetric(10, 7))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            draw_ui_icon(ui, 17.0, UiIcon::Search, None);
-                            // Platz fuer Icon + Loeschen-Button + Abstaende reservieren,
-                            // damit die Zeile nie breiter als das Panel werden kann
-                            // (sonst springt das SidePanel auf die alte Breite zurueck).
-                            let clear_reserve = if self.search_query.is_empty() {
-                                0.0
-                            } else {
-                                17.0 + 24.0 + 2.0 * ui.spacing().item_spacing.x
-                            };
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.search_query)
-                                    .id(egui::Id::new("left_search_input"))
-                                    .frame(false)
-                                    .hint_text("Notizen durchsuchen (Strg+F)...")
-                                    .desired_width(ui.available_width() - clear_reserve),
-                            );
-                            if resp.changed() {
-                                search_changed = true;
-                            }
-                            if !self.search_query.is_empty()
-                                && icon_only_button(
-                                    ui,
-                                    p,
-                                    UiIcon::Clear,
-                                    14.0,
-                                    Vec2::splat(24.0),
-                                    Some(p.text_muted),
-                                    p.bg_hover,
-                                    "Suche leeren",
-                                )
-                                .clicked()
-                            {
-                                self.search_query.clear();
-                                search_changed = true;
-                            }
-                        });
+                        egui::ComboBox::from_id_salt("symbol_filter_dropdown")
+                            .selected_text(RichText::new(&current_label).size(13.5))
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(self.symbol_filter.is_none(), "Alle Symbole")
+                                    .clicked()
+                                {
+                                    self.symbol_filter = None;
+                                    filter_changed = true;
+                                }
+                                ui.separator();
+                                for sym in SYMBOLS {
+                                    let active = self.symbol_filter.as_deref() == Some(sym.icon);
+                                    if ui
+                                        .selectable_label(
+                                            active,
+                                            format!("{} {}", sym.icon, sym.label),
+                                        )
+                                        .clicked()
+                                    {
+                                        if active {
+                                            self.symbol_filter = None;
+                                        } else {
+                                            self.symbol_filter = Some(sym.icon.to_string());
+                                        }
+                                        filter_changed = true;
+                                    }
+                                }
+                            });
                     });
 
-                ui.add_space(10.0);
-
-                // Symbol filter header + large symbol tiles
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Symbolfilter")
-                            .size(12.5)
-                            .strong()
-                            .color(p.text_muted),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let all_active = self.symbol_filter.is_none();
-                        let pill_fill = if all_active { p.accent_soft } else { p.bg_card };
-                        let pill_stroke = if all_active {
-                            Stroke::new(1.3_f32, p.accent)
-                        } else {
-                            Stroke::new(1.0_f32, p.border)
-                        };
-                        let pill_text = if all_active {
-                            p.accent_text
-                        } else {
-                            p.text_muted
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new("Alle").size(12.0).strong().color(pill_text),
-                        )
-                        .fill(pill_fill)
-                        .stroke(pill_stroke)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(44.0, 24.0));
-                        if ui.add(btn).clicked() {
-                            self.symbol_filter = None;
-                            search_changed = true;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    for sym in SYMBOLS {
-                        let active = self.symbol_filter.as_deref() == Some(sym.icon);
-                        if symbol_tile(
-                            ui,
-                            p,
-                            sym.icon,
-                            sym.label,
-                            active,
-                            Vec2::new(36.0, 34.0),
-                            23.0,
-                            p.bg_card,
-                        )
-                        .clicked()
-                        {
-                            if active {
-                                self.symbol_filter = None;
-                            } else {
-                                self.symbol_filter = Some(sym.icon.to_string());
-                            }
-                            search_changed = true;
-                        }
-                    }
-                });
-
-                if search_changed {
-                    // Debounce: Eingaben sammeln, dann nur die Suchtreffer
-                    // aktualisieren (nicht refresh_all mit Texture-Verwerfen).
+                if filter_changed {
                     self.search_refresh_pending = true;
                     self.search_last_input = Instant::now();
                     ctx.request_repaint_after(std::time::Duration::from_millis(300));
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
                 let filtering =
                     !self.search_query.trim().is_empty() || self.symbol_filter.is_some();
@@ -3537,7 +3550,7 @@ impl MindGridApp {
             .frame(
                 Frame::new()
                     .fill(p.bg_main)
-                    .inner_margin(Margin::symmetric(24, 18)),
+                    .inner_margin(Margin::symmetric(28, 22)),
             )
             .show(ctx, |ui| {
                 // Header
@@ -3552,17 +3565,17 @@ impl MindGridApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(date_title)
-                            .size(25.0)
+                            .size(28.0)
                             .strong()
                             .color(p.text_primary),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     let count_text = if self.day_notes.len() == 1 {
                         "1 Eintrag".to_string()
                     } else {
                         format!("{} Einträge", self.day_notes.len())
                     };
-                    render_pill(ui, &count_text, 12.5, p.accent, p.accent_soft, Some(p.accent_border));
+                    render_pill(ui, &count_text, 13.0, p.accent, p.accent_soft, Some(p.accent_border));
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let (sort_icon, sort_label) = if self.config.sort_newest_first {
@@ -3578,15 +3591,15 @@ impl MindGridApp {
                     });
                 });
 
-                ui.add_space(14.0);
+                ui.add_space(20.0);
 
                 // Composer Card
                 Frame::new()
                     .fill(p.bg_card)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(CornerRadius::same(14))
+                    .corner_radius(CornerRadius::same(12))
                     .shadow(p.shadow)
-                    .inner_margin(Margin::same(16))
+                    .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             draw_ui_icon(ui, 18.0, UiIcon::Clock, None);
@@ -3641,7 +3654,7 @@ impl MindGridApp {
                                 });
                         });
 
-                        ui.add_space(10.0);
+                        ui.add_space(14.0);
 
                         // Large symbol picker row
                         render_symbol_picker(
@@ -3653,7 +3666,7 @@ impl MindGridApp {
                             p.bg_input,
                         );
 
-                        ui.add_space(10.0);
+                        ui.add_space(14.0);
 
                         // Code-Sprache wählen (leer = normale Markdown-Notiz)
                         ui.horizontal(|ui| {
@@ -3677,14 +3690,14 @@ impl MindGridApp {
                             }
                         });
 
-                        ui.add_space(6.0);
+                        ui.add_space(10.0);
 
                         if self.new_code_language.is_empty() {
                             Frame::new()
                                 .fill(p.bg_input)
                                 .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(12, 10))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(14, 12))
                                 .show(ui, |ui| {
                                     let editor_resp = ui.add(
                                         egui::TextEdit::multiline(&mut self.new_content)
@@ -3846,33 +3859,34 @@ impl MindGridApp {
                     .id_salt("day_notes_scroll")
                     .show(ui, |ui| {
                         if notes_snapshot.is_empty() {
+                            ui.add_space(40.0);
                             Frame::new()
                                 .fill(p.bg_card)
                                 .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                                .corner_radius(CornerRadius::same(14))
-                                .inner_margin(Margin::same(32))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::same(40))
                                 .show(ui, |ui| {
                                     ui.vertical_centered(|ui| {
                                         Frame::new()
                                             .fill(p.accent_soft)
-                                            .corner_radius(CornerRadius::same(18))
-                                            .inner_margin(Margin::same(14))
+                                            .corner_radius(CornerRadius::same(20))
+                                            .inner_margin(Margin::same(18))
                                             .show(ui, |ui| {
-                                                draw_symbol_icon(ui, 42.0, "📝");
+                                                draw_symbol_icon(ui, 48.0, "📝");
                                             });
-                                        ui.add_space(10.0);
+                                        ui.add_space(16.0);
                                         ui.label(
-                                            RichText::new("Noch keine Notizen für diesen Tag.")
-                                                .size(16.5)
+                                            RichText::new("Noch keine Notizen für diesen Tag")
+                                                .size(18.0)
                                                 .strong()
                                                 .color(p.text_primary),
                                         );
-                                        ui.add_space(4.0);
+                                        ui.add_space(6.0);
                                         ui.label(
                                             RichText::new(
-                                                "Erstelle oben eine neue Notiz oder importiere eine .md-Datei.",
+                                                "Erstelle oben eine neue Notiz mit dem Composer oder importiere eine .md-Datei.",
                                             )
-                                            .size(13.0)
+                                            .size(14.0)
                                             .color(p.text_muted),
                                         );
                                     });
@@ -3896,42 +3910,57 @@ impl MindGridApp {
                                 .unwrap_or(Rect::NOTHING);
                             let card_resp =
                                 ui.interact(card_hit_rect, card_hit_id, Sense::click());
-                            let note_response = Frame::new()
+                            let card_frame = Frame::new()
                                 .fill(p.bg_card)
                                 .stroke(Stroke::new(
                                     if is_editing { 1.6_f32 } else { 1.0_f32 },
                                     if is_editing { p.accent } else { p.border_subtle },
                                 ))
-                                .corner_radius(CornerRadius::same(14))
+                                .corner_radius(CornerRadius::same(12))
                                 .shadow(p.shadow)
-                                .inner_margin(Margin::same(16))
+                                .inner_margin(Margin::symmetric(18, 16));
+                            let note_response = card_frame
                                 .show(ui, |ui| {
+                                    // Farblicher linker Rand als Symbol-Indikator
+                                    let avail = ui.available_rect_before_wrap();
+                                    let bar_rect = Rect::from_min_size(
+                                        avail.min + Vec2::new(0.0, 0.0),
+                                        Vec2::new(4.0, avail.height()),
+                                    );
+                                    ui.painter().rect(
+                                        bar_rect,
+                                        CornerRadius::same(2),
+                                        p.accent,
+                                        Stroke::NONE,
+                                        egui::StrokeKind::Inside,
+                                    );
                                     ui.horizontal(|ui| {
-                                        // Prominent large colored symbol badge
+                                        ui.add_space(10.0);
+                                        // Kleineres Symbol-Badge
                                         let (badge_rect, _) = ui.allocate_exact_size(
-                                            Vec2::splat(44.0),
+                                            Vec2::splat(36.0),
                                             Sense::hover(),
                                         );
                                         ui.painter().rect(
                                             badge_rect,
-                                            CornerRadius::same(11),
+                                            CornerRadius::same(9),
                                             p.accent_soft,
                                             Stroke::new(1.0_f32, p.accent_border),
                                             egui::StrokeKind::Inside,
                                         );
                                         let icon_rect = Rect::from_center_size(
                                             badge_rect.center(),
-                                            Vec2::splat(29.0),
+                                            Vec2::splat(23.0),
                                         );
                                         paint_symbol_icon(ui.painter(), icon_rect, &note.symbol);
 
-                                        ui.add_space(4.0);
+                                        ui.add_space(6.0);
 
                                         ui.vertical(|ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(symbol_label(&note.symbol))
-                                                        .size(14.5)
+                                                        .size(15.0)
                                                         .strong()
                                                         .color(p.text_primary),
                                                 );
@@ -3977,87 +4006,92 @@ impl MindGridApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                if icon_only_button(
-                                                    ui,
-                                                    p,
-                                                    UiIcon::Paperclip,
-                                                    17.5,
-                                                    Vec2::new(34.0, 32.0),
-                                                    None,
-                                                    p.bg_hover,
-                                                    "Bilder/PDFs/Dokumente anhängen",
-                                                )
-                                                .clicked()
-                                                {
-                                                    action_attach = Some(note.id);
-                                                }
-                                                if icon_only_button(
-                                                    ui,
-                                                    p,
-                                                    UiIcon::Delete,
-                                                    18.5,
-                                                    Vec2::new(34.0, 32.0),
-                                                    Some(p.danger),
-                                                    p.danger_soft,
-                                                    "Notiz löschen",
-                                                )
-                                                .clicked()
-                                                {
-                                                    action_delete = Some(PendingNoteDelete {
-                                                        id: note.id,
-                                                        date_label: format!(
-                                                            "{} • {}",
-                                                            note.note_date.format("%d.%m.%Y"),
-                                                            note.note_time.format("%H:%M")
-                                                        ),
-                                                        preview: note
-                                                            .content
-                                                            .lines()
-                                                            .next()
-                                                            .unwrap_or("")
-                                                            .chars()
-                                                            .take(60)
-                                                            .collect(),
-                                                    });
-                                                }
-                                                if icon_only_button(
-                                                    ui,
-                                                    p,
-                                                    UiIcon::Copy,
-                                                    18.5,
-                                                    Vec2::new(34.0, 32.0),
-                                                    None,
-                                                    p.bg_hover,
-                                                    "In Zwischenablage kopieren",
-                                                )
-                                                .clicked()
-                                                {
-                                                    action_copy = Some(note.content.clone());
-                                                }
-                                                if is_editing {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new("Abbrechen")
-                                                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
-                                                        )
-                                                        .clicked()
+                                                // Hover-Reveal: Aktions-Buttons nur bei Hover oder Editing sichtbar
+                                                let card_hovered = ui.rect_contains_pointer(card_hit_rect);
+                                                let show_actions = card_hovered || is_editing;
+                                                if show_actions {
+                                                    if icon_only_button(
+                                                        ui,
+                                                        p,
+                                                        UiIcon::Paperclip,
+                                                        17.5,
+                                                        Vec2::new(34.0, 32.0),
+                                                        None,
+                                                        p.bg_hover,
+                                                        "Bilder/PDFs/Dokumente anhängen",
+                                                    )
+                                                    .clicked()
                                                     {
-                                                        self.request_discard_note_edit();
+                                                        action_attach = Some(note.id);
                                                     }
-                                                } else if icon_button(
-                                                    ui,
-                                                    p,
-                                                    UiIcon::Edit,
-                                                    17.0,
-                                                    "Bearbeiten",
-                                                    false,
-                                                )
-                                                .clicked()
-                                                {
-                                                    self.begin_note_edit(note);
-                                                    self.open_editor_window(
-                                                        EditorWindowTarget::EditNote(note.id),
-                                                    );
+                                                    if icon_only_button(
+                                                        ui,
+                                                        p,
+                                                        UiIcon::Delete,
+                                                        18.5,
+                                                        Vec2::new(34.0, 32.0),
+                                                        Some(p.danger),
+                                                        p.danger_soft,
+                                                        "Notiz löschen",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        action_delete = Some(PendingNoteDelete {
+                                                            id: note.id,
+                                                            date_label: format!(
+                                                                "{} • {}",
+                                                                note.note_date.format("%d.%m.%Y"),
+                                                                note.note_time.format("%H:%M")
+                                                            ),
+                                                            preview: note
+                                                                .content
+                                                                .lines()
+                                                                .next()
+                                                                .unwrap_or("")
+                                                                .chars()
+                                                                .take(60)
+                                                                .collect(),
+                                                        });
+                                                    }
+                                                    if icon_only_button(
+                                                        ui,
+                                                        p,
+                                                        UiIcon::Copy,
+                                                        18.5,
+                                                        Vec2::new(34.0, 32.0),
+                                                        None,
+                                                        p.bg_hover,
+                                                        "In Zwischenablage kopieren",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        action_copy = Some(note.content.clone());
+                                                    }
+                                                    if is_editing {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new("Abbrechen")
+                                                                    .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.request_discard_note_edit();
+                                                        }
+                                                    } else if icon_button(
+                                                        ui,
+                                                        p,
+                                                        UiIcon::Edit,
+                                                        17.0,
+                                                        "Bearbeiten",
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.begin_note_edit(note);
+                                                        self.open_editor_window(
+                                                            EditorWindowTarget::EditNote(note.id),
+                                                        );
+                                                    }
                                                 }
                                             },
                                         );
@@ -4393,7 +4427,7 @@ impl MindGridApp {
                                         }
                                     });
                             }
-                            ui.add_space(10.0);
+                            ui.add_space(16.0);
                         }
                     });
 
@@ -7555,6 +7589,14 @@ impl MindGridApp {
         ui.add_space(6.0);
 
         for (version, entries) in [
+            (
+                "1.3.0",
+                &[
+                    "Neu: Moderneres UI — Segmented Control in der Kopfzeile für die Ansicht-Umschaltung (gleitendes Akzent-Highlight), Suche direkt in der Top-Bar (Strg+F), Symbolfilter als Dropdown in der Seitenleiste.",
+                    "Neu: Notizkarten mit farbigem Akzentbalken am linken Rand, Aktions-Buttons per Hover-Reveal (erst bei Mouseover sichtbar), mehr Abstand zwischen den Karten (16px).",
+                    "Fix: Einheitliches Corner-Radius (12px), größere Typografie im Tages-Header (28px), verbesserte Leer-Zustände für leere Tage.",
+                ][..],
+            ),
             (
                 "1.2.5",
                 &[
