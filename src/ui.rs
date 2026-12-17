@@ -7624,6 +7624,12 @@ impl MindGridApp {
 
         for (version, entries) in [
             (
+                "1.3.1",
+                &[
+                    "Fix: Segmented-Control-Buttons in der Kopfzeile reagierten nicht auf Klicks (doppeltes allocate_exact_size mit Breite 0).",
+                ][..],
+            ),
+            (
                 "1.3.0",
                 &[
                     "Neu: Moderneres UI — Segmented Control in der Kopfzeile für die Ansicht-Umschaltung (gleitendes Akzent-Highlight), Suche direkt in der Top-Bar (Strg+F), Symbolfilter als Dropdown in der Seitenleiste.",
