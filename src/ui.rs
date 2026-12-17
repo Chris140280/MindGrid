@@ -2694,7 +2694,7 @@ impl MindGridApp {
 
                     ui.separator();
 
-                    // Segmented Control für die Ansicht-Umschaltung
+                    // Dropdown-Menü für die Ansicht-Umschaltung
                     #[derive(Clone, Copy, PartialEq, Hash)]
                     enum ViewMode {
                         Notes,
@@ -2755,145 +2755,88 @@ impl MindGridApp {
                             "Lokales Terminal mit PowerShell",
                         ),
                     ];
-                    // Segmented container
-                    let seg_fill = p.bg_input;
-                    let seg_radius = CornerRadius::same(10);
-                    let seg_inner = Margin::same(3);
-                    let btn_h = 32.0_f32;
-                    Frame::new()
-                        .fill(seg_fill)
-                        .corner_radius(seg_radius)
-                        .inner_margin(seg_inner)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                                for (mode, icon, label, tooltip) in views {
-                                    let active = *mode == current_view;
-                                    // Auto-Breite bei nicht-schmalen Fenstern
-                                    let desired = if narrow {
-                                        36.0
-                                    } else {
-                                        let text_w = ui
-                                            .painter()
-                                            .layout_no_wrap(
-                                                label.to_string(),
-                                                FontId::proportional(13.5),
-                                                p.text_primary,
-                                            )
-                                            .size()
-                                            .x;
-                                        text_w + 28.0 + 16.0 // icon + padding
-                                    };
-                                    let (rect, _resp) = ui.allocate_exact_size(
-                                        Vec2::new(desired, btn_h),
-                                        Sense::hover(),
-                                    );
-                                    let fill = if active {
-                                        p.accent
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    let fg = if active { Color32::WHITE } else { p.text_muted };
-                                    let hover_fill = if active { p.accent } else { p.bg_hover };
-                                    let final_fill = if _resp.is_pointer_button_down_on() {
-                                        p.accent_soft
-                                    } else if _resp.hovered() && !active {
-                                        hover_fill
-                                    } else {
-                                        fill
-                                    };
-                                    ui.painter().rect(
-                                        rect,
-                                        CornerRadius::same(8),
-                                        final_fill,
-                                        Stroke::NONE,
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    let content_rect = rect.shrink(6.0);
-                                    ui.allocate_new_ui(
-                                        egui::UiBuilder::new().max_rect(content_rect),
-                                        |ui| {
-                                            ui.horizontal_centered(|ui| {
-                                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                                                draw_ui_icon(ui, 16.0, *icon, Some(fg));
-                                                if !narrow {
-                                                    ui.label(
-                                                        RichText::new(*label)
-                                                            .size(13.5)
-                                                            .strong()
-                                                            .color(fg),
-                                                    );
-                                                }
-                                            });
-                                        },
-                                    );
-                                    // interact NACH den Inhalten: so gewinnt die Button-Response
-                                    // den Hit-Test (egui: letzte Response auf einer Rect siegt)
-                                    let resp = ui
-                                        .interact(
-                                            rect,
-                                            ui.id().with(("seg_btn", mode)),
-                                            Sense::click(),
-                                        )
-                                        .on_hover_text(*tooltip);
-                                    if resp.clicked() {
-                                        match mode {
-                                            ViewMode::Notes => {
-                                                self.config.show_calendar = false;
-                                                self.config.show_wiki = false;
-                                                self.config.show_chat = false;
-                                                self.config.show_terminal = false;
-                                                self.config.show_mindmap = false;
-                                                self.save_config_with_status();
-                                            }
-                                            ViewMode::Calendar => {
-                                                self.config.show_calendar = true;
-                                                self.config.show_wiki = false;
-                                                self.config.show_chat = false;
-                                                self.config.show_terminal = false;
-                                                self.config.show_mindmap = false;
-                                                self.save_config_with_status();
-                                                let selected = self.selected_date;
-                                                self.select_date(selected);
-                                            }
-                                            ViewMode::Wiki => {
-                                                self.config.show_wiki = true;
-                                                self.config.show_calendar = false;
-                                                self.config.show_chat = false;
-                                                self.config.show_terminal = false;
-                                                self.config.show_mindmap = false;
-                                                self.save_config_with_status();
-                                                self.refresh_wiki();
-                                            }
-                                            ViewMode::Chat => {
-                                                self.config.show_chat = true;
-                                                self.config.show_calendar = false;
-                                                self.config.show_wiki = false;
-                                                self.config.show_terminal = false;
-                                                self.config.show_mindmap = false;
-                                                self.save_config_with_status();
-                                            }
-                                            ViewMode::Projects => {
-                                                self.config.show_mindmap = true;
-                                                self.config.show_calendar = false;
-                                                self.config.show_wiki = false;
-                                                self.config.show_chat = false;
-                                                self.config.show_terminal = false;
-                                                self.save_config_with_status();
-                                            }
-                                            ViewMode::Terminal => {
-                                                self.config.show_terminal = true;
-                                                self.config.show_calendar = false;
-                                                self.config.show_wiki = false;
-                                                self.config.show_chat = false;
-                                                self.config.show_mindmap = false;
-                                                self.save_config_with_status();
-                                            }
-                                        }
-                                    }
+                    let (cur_icon, cur_label) = views
+                        .iter()
+                        .find(|(m, ..)| *m == current_view)
+                        .map(|(_, i, l, _)| (*i, *l))
+                        .unwrap_or((UiIcon::SidebarOverview, "Notizen"));
+                    let mut selected_view: Option<ViewMode> = None;
+                    egui::ComboBox::from_id_salt("view_switcher")
+                        .selected_text(RichText::new(cur_label).size(13.5).strong())
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(200.0);
+                            for (mode, icon, label, tooltip) in views {
+                                let resp = ui
+                                    .horizontal(|ui| {
+                                        draw_ui_icon(ui, 16.0, *icon, None);
+                                        ui.selectable_label(*mode == current_view, *label)
+                                    })
+                                    .inner
+                                    .on_hover_text(*tooltip);
+                                if resp.clicked() {
+                                    selected_view = Some(*mode);
+                                    ui.close_menu();
                                 }
-                            });
+                            }
                         });
+                    // Reagiere auf Auswahl (außerhalb des Closures, damit self mutierbar)
+                    if let Some(mode) = selected_view {
+                        match mode {
+                            ViewMode::Notes => {
+                                self.config.show_calendar = false;
+                                self.config.show_wiki = false;
+                                self.config.show_chat = false;
+                                self.config.show_terminal = false;
+                                self.config.show_mindmap = false;
+                                self.save_config_with_status();
+                            }
+                            ViewMode::Calendar => {
+                                self.config.show_calendar = true;
+                                self.config.show_wiki = false;
+                                self.config.show_chat = false;
+                                self.config.show_terminal = false;
+                                self.config.show_mindmap = false;
+                                self.save_config_with_status();
+                                let selected = self.selected_date;
+                                self.select_date(selected);
+                            }
+                            ViewMode::Wiki => {
+                                self.config.show_wiki = true;
+                                self.config.show_calendar = false;
+                                self.config.show_chat = false;
+                                self.config.show_terminal = false;
+                                self.config.show_mindmap = false;
+                                self.save_config_with_status();
+                                self.refresh_wiki();
+                            }
+                            ViewMode::Chat => {
+                                self.config.show_chat = true;
+                                self.config.show_calendar = false;
+                                self.config.show_wiki = false;
+                                self.config.show_terminal = false;
+                                self.config.show_mindmap = false;
+                                self.save_config_with_status();
+                            }
+                            ViewMode::Projects => {
+                                self.config.show_mindmap = true;
+                                self.config.show_calendar = false;
+                                self.config.show_wiki = false;
+                                self.config.show_chat = false;
+                                self.config.show_terminal = false;
+                                self.save_config_with_status();
+                            }
+                            ViewMode::Terminal => {
+                                self.config.show_terminal = true;
+                                self.config.show_calendar = false;
+                                self.config.show_wiki = false;
+                                self.config.show_chat = false;
+                                self.config.show_mindmap = false;
+                                self.save_config_with_status();
+                            }
+                        }
+                    }
+                    // Icon des aktuellen Views neben dem Dropdown anzeigen
+                    draw_ui_icon(ui, 16.0, cur_icon, Some(p.text_muted));
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         // Suche in der Top-Bar (nur in Notizen-/Kalender-Ansicht)
@@ -7618,6 +7561,12 @@ impl MindGridApp {
         ui.add_space(6.0);
 
         for (version, entries) in [
+            (
+                "1.3.3",
+                &[
+                    "Neu: Ansicht-Umschaltung als Dropdown-Menü in der Top-Bar statt Segmented Control — kompakter, mit Icons und Tooltips pro Eintrag.",
+                ][..],
+            ),
             (
                 "1.3.2",
                 &[
