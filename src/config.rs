@@ -107,8 +107,7 @@ pub enum UpdateCheckMode {
 }
 
 impl UpdateCheckMode {
-    pub const ALL: &'static [UpdateCheckMode] =
-        &[UpdateCheckMode::Off, UpdateCheckMode::Startup];
+    pub const ALL: &'static [UpdateCheckMode] = &[UpdateCheckMode::Off, UpdateCheckMode::Startup];
 
     pub fn label(&self) -> &'static str {
         match self {
@@ -205,6 +204,42 @@ impl BackupConfig {
     }
 }
 
+/// Einstellungen für das Sichern von Backups in Google Drive (OAuth2, Scope
+/// `drive.file` — es werden nur Dateien verwendet, die MindGrid selbst erstellt).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GDriveConfig {
+    /// OAuth-Client-ID aus der Google Cloud Console (Anwendungstyp "Desktop-App").
+    #[serde(default)]
+    pub client_id: String,
+    /// OAuth-Client-Secret aus der Google Cloud Console.
+    #[serde(default)]
+    pub client_secret: String,
+    /// Refresh-Token nach erfolgreicher Anmeldung (leer = nicht verbunden).
+    #[serde(default)]
+    pub refresh_token: String,
+    /// Zwischengespeicherter Access-Token.
+    #[serde(default)]
+    pub access_token: String,
+    /// Ablaufzeitpunkt des Access-Tokens (Unix-Sekunden, 0 = ungültig).
+    #[serde(default)]
+    pub access_token_expires_at: u64,
+    /// Zeitpunkt des letzten erfolgreichen Drive-Backups (lokale Zeit, lesbar).
+    #[serde(default)]
+    pub last_backup: Option<String>,
+}
+
+impl GDriveConfig {
+    /// true, wenn eine Anmeldung vorliegt (Refresh-Token vorhanden).
+    pub fn is_connected(&self) -> bool {
+        !self.refresh_token.is_empty()
+    }
+
+    /// true, wenn Client-ID und Secret konfiguriert sind.
+    pub fn has_credentials(&self) -> bool {
+        !self.client_id.trim().is_empty() && !self.client_secret.trim().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_db_path")]
@@ -246,6 +281,9 @@ pub struct AppConfig {
     pub chat_last_host: String,
     #[serde(default)]
     pub backup: BackupConfig,
+    /// Sicherung von Backups in Google Drive.
+    #[serde(default)]
+    pub gdrive: GDriveConfig,
     /// Automatische Suche nach neuen Programm-Releases auf GitHub.
     #[serde(default)]
     pub update_check: UpdateCheckMode,
@@ -270,6 +308,7 @@ impl Default for AppConfig {
             chat_port: default_chat_port(),
             chat_last_host: String::new(),
             backup: BackupConfig::default(),
+            gdrive: GDriveConfig::default(),
             update_check: UpdateCheckMode::default(),
         }
     }
@@ -344,7 +383,9 @@ impl AppConfig {
                 // BOM entfernen (UTF-8/UTF-16), dann als UTF-8 dekodieren;
                 // UTF-16-Kodierung (z. B. von fremden Editoren) wird als
                 // Fallback gelesen, statt die Konfig als „fehlt“ zu behandeln.
-                let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).map(<[u8]>::to_vec)
+                let stripped = bytes
+                    .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                    .map(<[u8]>::to_vec)
                     .unwrap_or(bytes);
                 let text = if stripped.len() >= 2 && stripped[0] == 0xFF && stripped[1] == 0xFE {
                     let utf16: Vec<u16> = stripped[2..]

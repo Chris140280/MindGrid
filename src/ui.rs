@@ -17,6 +17,8 @@ use crate::config::{
     config_file_path, AppConfig, BackupSchedule, OverviewSort, SearchSort, UpdateCheckMode,
 };
 use crate::db::NoteDb;
+use crate::gdrive::{GDriveTokens, RemoteFile};
+use crate::gdrive_ui::GDriveTaskMsg;
 use crate::icons::{paint_symbol_icon, paint_ui_icon, UiIcon};
 use crate::markdown::{
     export_all_to_markdown, export_day_to_markdown, export_notes_to_zip_bytes, import_markdown,
@@ -27,8 +29,8 @@ use crate::models::{
     AttachmentKind, DaySummary, Note, SYMBOLS,
 };
 use crate::theme::{
-    apply_theme, AccentId, ThemeId, ThemePalette, BTN_MIN_SIZE, FONT_PANEL_HEADING,
-    FONT_TREE_ROW, FONT_TREE_ROW_SUB, RADIUS_BTN, RADIUS_BTN_SMALL,
+    apply_theme, AccentId, ThemeId, ThemePalette, BTN_MIN_SIZE, FONT_PANEL_HEADING, FONT_TREE_ROW,
+    FONT_TREE_ROW_SUB, RADIUS_BTN, RADIUS_BTN_SMALL,
 };
 use crate::update::{self, ReleaseInfo, UpdateError};
 
@@ -83,7 +85,15 @@ pub struct MindGridApp {
     // Letzter fehlgeschlagener automatischer Backup-Versuch (Retry-Drossel)
     backup_last_attempt: Option<Instant>,
     // Vom Benutzer ausgewähltes Backup-Archiv, das nach Bestätigung wiederhergestellt wird
-    backup_restore_path: Option<PathBuf>,
+    pub(crate) backup_restore_path: Option<PathBuf>,
+
+    // Google Drive (Logik und Tab siehe gdrive_ui.rs)
+    pub(crate) gdrive_auth_receiver:
+        Option<std::sync::mpsc::Receiver<Result<GDriveTokens, String>>>,
+    pub(crate) gdrive_task_receiver: Option<std::sync::mpsc::Receiver<GDriveTaskMsg>>,
+    pub(crate) gdrive_busy: bool,
+    pub(crate) gdrive_remote: Vec<RemoteFile>,
+    pub(crate) gdrive_remote_error: Option<String>,
 
     // Day delete confirmation (from left sidebar context menu)
     pending_day_delete: Option<(NaiveDate, usize)>,
@@ -173,8 +183,7 @@ pub struct MindGridApp {
 
     // Update-Prüfung (GitHub-Releases)
     update_checking: bool,
-    update_receiver:
-        Option<std::sync::mpsc::Receiver<Result<ReleaseInfo, UpdateError>>>,
+    update_receiver: Option<std::sync::mpsc::Receiver<Result<ReleaseInfo, UpdateError>>>,
     update_result: Option<Result<ReleaseInfo, UpdateError>>,
     show_update_dialog: bool,
     /// Läuft gerade der automatische Download des Setup-Installers?
@@ -344,6 +353,11 @@ impl MindGridApp {
             settings_error: None,
             backup_last_attempt: None,
             backup_restore_path: None,
+            gdrive_auth_receiver: None,
+            gdrive_task_receiver: None,
+            gdrive_busy: false,
+            gdrive_remote: Vec::new(),
+            gdrive_remote_error: None,
             pending_day_delete: None,
             pending_wiki_delete: None,
             note_attachments: HashMap::new(),
@@ -461,11 +475,9 @@ impl MindGridApp {
                     ctx.request_repaint_after(Duration::from_millis(500));
                     None
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(UpdateError::Http(
-                        "Update-Prüfung wurde unerwartet abgebrochen.".into(),
-                    )))
-                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(UpdateError::Http(
+                    "Update-Prüfung wurde unerwartet abgebrochen.".into(),
+                ))),
             },
             None => None,
         };
@@ -493,17 +505,15 @@ impl MindGridApp {
                         self.set_status(
                             format!(
                                 "MindGrid {} ist aktuell (neuestes Release: {}).",
-                                update::CURRENT_VERSION, release.version
+                                update::CURRENT_VERSION,
+                                release.version
                             ),
                             false,
                         );
                     }
                 }
                 Err(UpdateError::Http(msg)) => {
-                    self.set_status(
-                        format!("Update-Prüfung fehlgeschlagen: {msg}"),
-                        true,
-                    );
+                    self.set_status(format!("Update-Prüfung fehlgeschlagen: {msg}"), true);
                 }
                 Err(UpdateError::NoRelease) => {}
             }
@@ -1905,7 +1915,10 @@ impl MindGridApp {
                     confirm = true;
                 }
                 if ui
-                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(RADIUS_BTN)))
+                    .add(
+                        egui::Button::new("Abbrechen")
+                            .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                    )
                     .clicked()
                 {
                     cancel = true;
@@ -2116,10 +2129,8 @@ impl MindGridApp {
             confirm_modal_header(ui, p, "Änderungen verwerfen?", "Ungespeicherte Änderungen");
             ui.add_space(10.0);
             ui.label(
-                RichText::new(
-                    "Der Editor enthält ungespeicherte Änderungen. Was möchtest du tun?",
-                )
-                .color(p.text_primary),
+                RichText::new("Der Editor enthält ungespeicherte Änderungen. Was möchtest du tun?")
+                    .color(p.text_primary),
             );
             ui.add_space(16.0);
             ui.horizontal(|ui| {
@@ -2138,7 +2149,10 @@ impl MindGridApp {
                     discard = true;
                 }
                 if ui
-                    .add(egui::Button::new("Weiter bearbeiten").corner_radius(CornerRadius::same(RADIUS_BTN)))
+                    .add(
+                        egui::Button::new("Weiter bearbeiten")
+                            .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                    )
                     .clicked()
                 {
                     cancel = true;
@@ -2242,7 +2256,10 @@ impl MindGridApp {
                     confirm = true;
                 }
                 if ui
-                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(RADIUS_BTN)))
+                    .add(
+                        egui::Button::new("Abbrechen")
+                            .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                    )
                     .clicked()
                 {
                     cancel = true;
@@ -2475,6 +2492,10 @@ impl MindGridApp {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     self.set_status(format!("Automatisches Backup erstellt: {name}"), false);
+                    // Mit Google Drive verbunden? Dann das Archiv direkt mit hochladen.
+                    if self.config.gdrive.is_connected() {
+                        self.start_gdrive_upload(Some(path));
+                    }
                 }
                 Err(e) => {
                     self.backup_last_attempt = Some(Instant::now());
@@ -2615,14 +2636,8 @@ impl MindGridApp {
                 {
                     cancel = true;
                 }
-                if danger_icon_button(
-                    ui,
-                    p,
-                    UiIcon::Refresh,
-                    17.0,
-                    "Jetzt wiederherstellen",
-                )
-                .clicked()
+                if danger_icon_button(ui, p, UiIcon::Refresh, 17.0, "Jetzt wiederherstellen")
+                    .clicked()
                 {
                     restore = true;
                 }
@@ -2692,11 +2707,11 @@ impl MindGridApp {
                     )
                     .on_hover_text("Klassische Notiz-Ansicht mit Tagesliste")
                     .clicked()
-                    && (self.config.show_calendar
-                        || self.config.show_wiki
-                        || self.config.show_chat
-                        || self.config.show_terminal
-                        || self.config.show_mindmap)
+                        && (self.config.show_calendar
+                            || self.config.show_wiki
+                            || self.config.show_chat
+                            || self.config.show_terminal
+                            || self.config.show_mindmap)
                     {
                         self.config.show_calendar = false;
                         self.config.show_wiki = false;
@@ -2715,11 +2730,11 @@ impl MindGridApp {
                     )
                     .on_hover_text("Monatskalender mit Terminen und Notizen")
                     .clicked()
-                    && (!self.config.show_calendar
-                        || self.config.show_wiki
-                        || self.config.show_chat
-                        || self.config.show_terminal
-                        || self.config.show_mindmap)
+                        && (!self.config.show_calendar
+                            || self.config.show_wiki
+                            || self.config.show_chat
+                            || self.config.show_terminal
+                            || self.config.show_mindmap)
                     {
                         self.config.show_calendar = true;
                         self.config.show_wiki = false;
@@ -2730,22 +2745,13 @@ impl MindGridApp {
                         let selected = self.selected_date;
                         self.select_date(selected);
                     }
-                    if icon_button(
-                        ui,
-                        p,
-                        UiIcon::Book,
-                        18.0,
-                        "Wissen",
-                        self.config.show_wiki,
-                    )
-                    .on_hover_text(
-                        "Wissensdatenbank: Artikel mit Markdown und [[Wikilinks]]",
-                    )
-                    .clicked()
-                    && (!self.config.show_wiki
-                        || self.config.show_chat
-                        || self.config.show_terminal
-                        || self.config.show_mindmap)
+                    if icon_button(ui, p, UiIcon::Book, 18.0, "Wissen", self.config.show_wiki)
+                        .on_hover_text("Wissensdatenbank: Artikel mit Markdown und [[Wikilinks]]")
+                        .clicked()
+                        && (!self.config.show_wiki
+                            || self.config.show_chat
+                            || self.config.show_terminal
+                            || self.config.show_mindmap)
                     {
                         self.config.show_wiki = true;
                         self.config.show_calendar = false;
@@ -2763,11 +2769,9 @@ impl MindGridApp {
                         view_label("Chat"),
                         self.config.show_chat,
                     )
-                    .on_hover_text(
-                        "Team-Chat im lokalen Netzwerk: Kanäle, DMs, Emojis und Anhänge",
-                    )
+                    .on_hover_text("Team-Chat im lokalen Netzwerk: Kanäle, DMs, Emojis und Anhänge")
                     .clicked()
-                    && !self.config.show_chat
+                        && !self.config.show_chat
                     {
                         self.config.show_chat = true;
                         self.config.show_calendar = false;
@@ -2788,7 +2792,7 @@ impl MindGridApp {
                         "Gemeinsame Projekte: Mindmaps, die mehrere Nutzer gleichzeitig bearbeiten",
                     )
                     .clicked()
-                    && !self.config.show_mindmap
+                        && !self.config.show_mindmap
                     {
                         self.config.show_mindmap = true;
                         self.config.show_calendar = false;
@@ -2805,11 +2809,9 @@ impl MindGridApp {
                         view_label("Terminal"),
                         self.config.show_terminal,
                     )
-                    .on_hover_text(
-                        "Lokales Terminal: PowerShell mit VT-Emulation und Scrollback",
-                    )
+                    .on_hover_text("Lokales Terminal: PowerShell mit VT-Emulation und Scrollback")
                     .clicked()
-                    && !self.config.show_terminal
+                        && !self.config.show_terminal
                     {
                         self.config.show_terminal = true;
                         self.config.show_calendar = false;
@@ -2900,10 +2902,13 @@ impl MindGridApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             draw_ui_icon(ui, 17.0, UiIcon::Search, None);
+                            // Platz fuer Icon + Loeschen-Button + Abstaende reservieren,
+                            // damit die Zeile nie breiter als das Panel werden kann
+                            // (sonst springt das SidePanel auf die alte Breite zurueck).
                             let clear_reserve = if self.search_query.is_empty() {
                                 0.0
                             } else {
-                                28.0
+                                17.0 + 24.0 + 2.0 * ui.spacing().item_spacing.x
                             };
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.search_query)
@@ -2952,7 +2957,11 @@ impl MindGridApp {
                         } else {
                             Stroke::new(1.0_f32, p.border)
                         };
-                        let pill_text = if all_active { p.accent_text } else { p.text_muted };
+                        let pill_text = if all_active {
+                            p.accent_text
+                        } else {
+                            p.text_muted
+                        };
                         let btn = egui::Button::new(
                             RichText::new("Alle").size(12.0).strong().color(pill_text),
                         )
@@ -3028,14 +3037,20 @@ impl MindGridApp {
                     let hit_heading = if self.search_results.len() >= 200 {
                         format!("Treffer (200+, Limit erreicht){active_filter_desc}")
                     } else {
-                        format!("Treffer ({}){active_filter_desc}", self.search_results.len())
+                        format!(
+                            "Treffer ({}){active_filter_desc}",
+                            self.search_results.len()
+                        )
                     };
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(hit_heading)
-                                .size(12.5)
-                                .strong()
-                                .color(p.text_muted),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(hit_heading)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.text_muted),
+                            )
+                            .truncate(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             let mut sort_changed = false;
@@ -3095,8 +3110,7 @@ impl MindGridApp {
                                 });
                             }
                             for note in &self.search_results {
-                                let preview_line =
-                                    note.content.lines().next().unwrap_or("").trim();
+                                let preview_line = note.content.lines().next().unwrap_or("").trim();
                                 let term = self.search_query.trim();
                                 let preview = build_search_snippet(preview_line, term, 44);
                                 let is_sel = note.note_date == self.selected_date;
@@ -3205,7 +3219,13 @@ impl MindGridApp {
                                 self.select_date(prev);
                             }
                         }
-                        let jump_w = (ui.available_width() - 40.0).max(95.0);
+                        // Beide 32px-Buttons und die Abstaende mit einrechnen, sonst
+                        // wird die Zeile breiter als das Panel und das Resize springt zurueck.
+                        let jump_w = (ui.available_width()
+                            - 32.0
+                            - 32.0
+                            - 2.0 * ui.spacing().item_spacing.x)
+                            .max(95.0);
                         // Rote Umrandung bei ungültiger Eingabe (Inline-Feedback
                         // statt nur einer Statusleiste weit unten).
                         let invalid_now = self.date_jump_invalid;
@@ -3267,11 +3287,14 @@ impl MindGridApp {
                     let overview_newest_first =
                         self.config.overview_sort == OverviewSort::NewestFirst;
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Chronologische Übersicht")
-                                .size(12.5)
-                                .strong()
-                                .color(p.text_muted),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Chronologische Übersicht")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.text_muted),
+                            )
+                            .truncate(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             let sort_icon = if overview_newest_first {
@@ -3304,13 +3327,11 @@ impl MindGridApp {
                             }
                             if ui
                                 .add(
-                                    egui::Button::new(
-                                        RichText::new("Heute").size(12.0).strong(),
-                                    )
-                                    .fill(p.accent_soft)
-                                    .stroke(Stroke::new(1.0_f32, p.accent_border))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .min_size(Vec2::new(48.0, 24.0)),
+                                    egui::Button::new(RichText::new("Heute").size(12.0).strong())
+                                        .fill(p.accent_soft)
+                                        .stroke(Stroke::new(1.0_f32, p.accent_border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(48.0, 24.0)),
                                 )
                                 .on_hover_text("Zum heutigen Datum springen")
                                 .clicked()
@@ -3450,8 +3471,14 @@ impl MindGridApp {
                                                             None
                                                         };
                                                         let day_response = sidebar_tree_row(
-                                                            ui, p, &label, day.count, badge,
-                                                            is_sel, FONT_TREE_ROW_SUB, is_sel,
+                                                            ui,
+                                                            p,
+                                                            &label,
+                                                            day.count,
+                                                            badge,
+                                                            is_sel,
+                                                            FONT_TREE_ROW_SUB,
+                                                            is_sel,
                                                             29.0,
                                                         );
                                                         if day_response.clicked() {
@@ -4453,10 +4480,13 @@ impl MindGridApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             draw_ui_icon(ui, 17.0, UiIcon::Search, None);
+                            // Platz fuer Icon + Loeschen-Button + Abstaende reservieren,
+                            // damit die Zeile nie breiter als das Panel werden kann
+                            // (sonst springt das SidePanel auf die alte Breite zurueck).
                             let clear_reserve = if self.wiki_query.is_empty() {
                                 0.0
                             } else {
-                                28.0
+                                17.0 + 24.0 + 2.0 * ui.spacing().item_spacing.x
                             };
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.wiki_query)
@@ -5253,7 +5283,11 @@ impl MindGridApp {
             );
             for target in outgoing {
                 if ui
-                    .link(RichText::new(target.clone()).size(13.0).color(p.accent_text))
+                    .link(
+                        RichText::new(target.clone())
+                            .size(13.0)
+                            .color(p.accent_text),
+                    )
                     .clicked()
                 {
                     clicked_links.push(target);
@@ -5274,7 +5308,11 @@ impl MindGridApp {
             );
             for link in backlinks {
                 if ui
-                    .link(RichText::new(link.title.clone()).size(13.0).color(p.accent_text))
+                    .link(
+                        RichText::new(link.title.clone())
+                            .size(13.0)
+                            .color(p.accent_text),
+                    )
                     .clicked()
                 {
                     clicked_links.push(link.title);
@@ -5651,8 +5689,11 @@ impl MindGridApp {
                                     // Notizanzahl unten rechts
                                     let note_count = note_counts.get(&date).copied().unwrap_or(0);
                                     if note_count > 0 {
-                                        let pill_col =
-                                            if is_selected { p.accent_text } else { p.text_muted };
+                                        let pill_col = if is_selected {
+                                            p.accent_text
+                                        } else {
+                                            p.text_muted
+                                        };
                                         let galley = ui.painter().layout_no_wrap(
                                             format!("📝 {note_count}"),
                                             FontId::proportional(10.5),
@@ -5714,8 +5755,7 @@ impl MindGridApp {
                                             format!("{} — Keine Termine", date.format("%d.%m.%Y"))
                                         }
                                     };
-                                    let day_notes =
-                                        note_counts.get(&date).copied().unwrap_or(0);
+                                    let day_notes = note_counts.get(&date).copied().unwrap_or(0);
                                     if day_notes > 0 {
                                         tooltip.push_str(&format!("\n{day_notes} Notiz(en)"));
                                     }
@@ -5927,8 +5967,8 @@ impl MindGridApp {
                                                 )
                                                 .clicked()
                                                 {
-                                                    action_delete_appt = Some(
-                                                        PendingAppointmentDelete {
+                                                    action_delete_appt =
+                                                        Some(PendingAppointmentDelete {
                                                             id: appt.id,
                                                             label: format!(
                                                                 "{} • {} — {}",
@@ -5936,8 +5976,7 @@ impl MindGridApp {
                                                                 appt.start_time.format("%H:%M"),
                                                                 appt.title
                                                             ),
-                                                        },
-                                                    );
+                                                        });
                                                 }
                                                 if icon_only_button(
                                                     ui,
@@ -6168,7 +6207,10 @@ impl MindGridApp {
                     delete = true;
                 }
                 if ui
-                    .add(egui::Button::new("Abbrechen").corner_radius(CornerRadius::same(RADIUS_BTN)))
+                    .add(
+                        egui::Button::new("Abbrechen")
+                            .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                    )
                     .clicked()
                 {
                     close = true;
@@ -6186,10 +6228,7 @@ impl MindGridApp {
             if let Some(id) = id {
                 self.pending_appointment_delete = Some(PendingAppointmentDelete {
                     id,
-                    label: format!(
-                        "{} • {} — {}",
-                        draft.date_str, draft.start_str, draft.title
-                    ),
+                    label: format!("{} • {} — {}", draft.date_str, draft.start_str, draft.title),
                 });
             }
         } else if close || !open {
@@ -7043,6 +7082,7 @@ impl MindGridApp {
                 });
 
                     }
+                    SettingsTab::Drive => self.render_drive_tab(ui, p),
                     SettingsTab::ImportExport => {
                         ui.add_space(4.0);
                         ui.label(
@@ -7326,6 +7366,7 @@ enum SettingsTab {
     Database,
     Sync,
     Backup,
+    Drive,
     ImportExport,
     Design,
     Updates,
@@ -7336,13 +7377,13 @@ impl SettingsTab {
         (SettingsTab::Database, "Datenbank"),
         (SettingsTab::Sync, "Sync"),
         (SettingsTab::Backup, "Backup"),
+        (SettingsTab::Drive, "Google Drive"),
         (SettingsTab::ImportExport, "Import/Export"),
         (SettingsTab::Design, "Design"),
         (SettingsTab::Updates, "Updates"),
     ];
 }
 
-/// Reiter des Hilfe-Modals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelpTab {
     Topics,
@@ -7514,6 +7555,13 @@ impl MindGridApp {
         ui.add_space(6.0);
 
         for (version, entries) in [
+            (
+                "1.2.5",
+                &[
+                    "Neu: Backups lassen sich in Google Drive speichern (Einstellungen → Google Drive, OAuth2 mit Scope „drive.file“). Inkl. Hochladen, Liste, Herunterladen/Wiederherstellen und automatischem Upload nach dem zeitgesteuerten Backup.",
+                    "Fix: Das Panel „Übersicht & Suche“ (und die Wiki-Liste) ließ sich per Maus nicht schmaler ziehen und sprang auf die alte Breite zurück — die Datums-Jump-Leiste und die Suchbox forderten mehr Mindestbreite als das Panel hergab.",
+                ][..],
+            ),
             (
                 "1.2.3",
                 &[
@@ -7751,6 +7799,7 @@ impl eframe::App for MindGridApp {
         self.check_scheduled_backup();
         self.poll_image_decodes(ctx);
         self.poll_update_check(ctx);
+        self.poll_gdrive(ctx);
         self.poll_update_download(ctx);
         self.handle_global_shortcuts(ctx);
         self.run_search_debounce(ctx);
@@ -7816,7 +7865,7 @@ fn month_end(year: i32, month: u32) -> NaiveDate {
     };
     first_next
         .and_then(|d| d.pred_opt())
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, month, 28).unwrap())
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, month, 28).unwrap_or(NaiveDate::MIN))
 }
 
 /// Layoutet Text und kürzt ihn mit Auslassungspunkten, bis er in `max_width` passt.
@@ -7910,7 +7959,12 @@ fn confirm_modal_header(ui: &mut egui::Ui, p: &ThemePalette, title: &str, subtit
 }
 
 /// Button-Zeile eines Bestätigungs-Modals: Danger-Aktion, dann Abbrechen.
-fn confirm_modal_buttons(ui: &mut egui::Ui, p: &ThemePalette, confirm: &mut bool, cancel: &mut bool) {
+fn confirm_modal_buttons(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    confirm: &mut bool,
+    cancel: &mut bool,
+) {
     if danger_icon_button(ui, p, UiIcon::Delete, 17.5, "Endgültig löschen").clicked() {
         *confirm = true;
     }
@@ -7950,7 +8004,11 @@ fn custom_icon_button(
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
             true,
-            if label.is_empty() { "Schaltfläche" } else { label },
+            if label.is_empty() {
+                "Schaltfläche"
+            } else {
+                label
+            },
         )
     });
 
@@ -8011,7 +8069,11 @@ pub(crate) fn icon_button(
     } else {
         Stroke::new(1.0_f32, p.border)
     };
-    let color = if active { p.accent_text } else { p.text_primary };
+    let color = if active {
+        p.accent_text
+    } else {
+        p.text_primary
+    };
     custom_icon_button(
         ui,
         p,
@@ -8028,7 +8090,7 @@ pub(crate) fn icon_button(
     )
 }
 
-fn primary_icon_button(
+pub(crate) fn primary_icon_button(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     icon: UiIcon,
@@ -8258,7 +8320,11 @@ fn sidebar_tree_row(
             .rect_filled(indicator, CornerRadius::same(2), p.accent);
     }
 
-    let text_color = if selected { p.accent_text } else { p.text_primary };
+    let text_color = if selected {
+        p.accent_text
+    } else {
+        p.text_primary
+    };
     let font = if bold {
         FontId::proportional(font_size + 0.3)
     } else {
@@ -8284,9 +8350,9 @@ fn sidebar_tree_row(
         p.text_muted
     };
     let count_str = count.to_string();
-    let count_galley = ui
-        .painter()
-        .layout_no_wrap(count_str, FontId::proportional(11.5), count_text_color);
+    let count_galley =
+        ui.painter()
+            .layout_no_wrap(count_str, FontId::proportional(11.5), count_text_color);
     let pill_w = (count_galley.size().x + 12.0).max(22.0);
     let pill_h = 18.0;
     let pill_rect = egui::Rect::from_min_size(
@@ -8411,7 +8477,7 @@ fn render_inline_markdown(
 
         match next_is_bold {
             Some(true) => {
-                let b = next_bold.unwrap();
+                let Some(b) = next_bold else { break };
                 if b > 0 {
                     job.append(&rest[..b], 0.0, normal_fmt.clone());
                 }
@@ -8427,7 +8493,7 @@ fn render_inline_markdown(
                 rest = after;
             }
             Some(false) => {
-                let c = next_code.unwrap();
+                let Some(c) = next_code else { break };
                 if c > 0 {
                     job.append(&rest[..c], 0.0, normal_fmt.clone());
                 }
@@ -8865,9 +8931,10 @@ fn find_attachment_ref(text: &str) -> Option<(usize, usize, String, i64, bool)> 
         let before = &text[..abs - 2];
         // Gleiches Muster-Kriterium wie in strip_attachment_ref: die gefundene
         // Klammer darf kein weiteres `[`/`]` bis zum Link einschliessen.
-        let Some(open) = before.rfind('[').filter(|&o| {
-            !before[o + 1..].contains('[') && !before[o + 1..].contains(']')
-        }) else {
+        let Some(open) = before
+            .rfind('[')
+            .filter(|&o| !before[o + 1..].contains('[') && !before[o + 1..].contains(']'))
+        else {
             search_from = abs + MARKER.len();
             continue;
         };
@@ -9005,9 +9072,10 @@ fn strip_attachment_ref(content: &str, attachment_id: i64) -> String {
         // darf kein weiteres `[` oder `]` liegen. Andernfalls wuerde ein
         // Freitext-Klammer-Paar wie `Siehe [Kapitel 1] ... (attachment:5)`
         // den gesamten Artikelinhalt dazwischen abschneiden.
-        match before.rfind('[').filter(|&o| {
-            !before[o + 1..].contains('[') && !before[o + 1..].contains(']')
-        }) {
+        match before
+            .rfind('[')
+            .filter(|&o| !before[o + 1..].contains('[') && !before[o + 1..].contains(']'))
+        {
             Some(open) => {
                 // "!"-Präfix von Bildern mitsamt Klammer entfernen.
                 let cut = if open > 0 && before.as_bytes()[open - 1] == b'!' {
@@ -9368,7 +9436,11 @@ fn find_case_insensitive_range(hay: &str, needle: &str) -> Option<(usize, usize)
         return None;
     }
 
-    let start = hay.char_indices().nth(start_char).map(|(b, _)| b).unwrap_or(hay.len());
+    let start = hay
+        .char_indices()
+        .nth(start_char)
+        .map(|(b, _)| b)
+        .unwrap_or(hay.len());
     let end = hay
         .char_indices()
         .nth(end_char)
@@ -9421,7 +9493,8 @@ fn render_snippet_with_highlight(ui: &mut egui::Ui, preview: &str, term: &str, p
     ui.label(job);
 }
 
-fn sort_search_results(notes: &mut [Note], sort: SearchSort) {    match sort {
+fn sort_search_results(notes: &mut [Note], sort: SearchSort) {
+    match sort {
         SearchSort::DateDesc => notes.sort_by(|a, b| {
             (b.note_date, b.note_time, b.id).cmp(&(a.note_date, a.note_time, a.id))
         }),

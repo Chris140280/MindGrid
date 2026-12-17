@@ -4,13 +4,13 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Event, FontId, Frame, Key, Margin, Rect, Sense,
-    StrokeKind, Stroke, Vec2,
+    self, Align2, Color32, CornerRadius, Event, FontId, Frame, Key, Margin, Rect, Sense, Stroke,
+    StrokeKind, Vec2,
 };
 
 use crate::icons::UiIcon;
 use crate::terminal::{
-    TermCursorShape, TerminalBackend, TermCell, DEFAULT_BG, DEFAULT_FG, CURSOR_COLOR,
+    TermCell, TermCursorShape, TerminalBackend, CURSOR_COLOR, DEFAULT_BG, DEFAULT_FG,
 };
 use crate::theme::ThemePalette;
 use crate::ui::{icon_only_button, MindGridApp};
@@ -83,11 +83,7 @@ impl MindGridApp {
         }
 
         // Ausgabe verarbeiten, bevor der Snapshot gezogen wird.
-        let got_output = self
-            .terminal
-            .as_mut()
-            .map(|t| t.poll())
-            .unwrap_or(false);
+        let got_output = self.terminal.as_mut().map(|t| t.poll()).unwrap_or(false);
         if got_output {
             ctx.request_repaint();
         }
@@ -99,11 +95,7 @@ impl MindGridApp {
         };
 
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(DEFAULT_BG)
-                    .inner_margin(Margin::same(6)),
-            )
+            .frame(Frame::new().fill(DEFAULT_BG).inner_margin(Margin::same(6)))
             .show(ctx, |ui| {
                 // Symbolleiste
                 ui.horizontal(|ui| {
@@ -127,10 +119,8 @@ impl MindGridApp {
                     }
                     if ui
                         .add(
-                            egui::Button::new(
-                                egui::RichText::new("Neue Sitzung").size(11.0),
-                            )
-                            .min_size(Vec2::new(0.0, 22.0)),
+                            egui::Button::new(egui::RichText::new("Neue Sitzung").size(11.0))
+                                .min_size(Vec2::new(0.0, 22.0)),
                         )
                         .clicked()
                     {
@@ -149,24 +139,18 @@ impl MindGridApp {
                             .map(|t| (t.columns(), t.screen_lines()))
                             .unwrap_or((0, 0));
                         ui.label(
-                            egui::RichText::new(format!(
-                                "PowerShell · {cols}×{rows}"
-                            ))
-                            .size(11.0)
-                            .color(p.text_muted),
+                            egui::RichText::new(format!("PowerShell · {cols}×{rows}"))
+                                .size(11.0)
+                                .color(p.text_muted),
                         );
                     });
                 });
 
                 // Terminalfläche
                 let avail = ui.available_rect_before_wrap();
-                let rect = Rect::from_min_size(
-                    avail.min,
-                    Vec2::new(avail.width(), avail.height()),
-                );
+                let rect = Rect::from_min_size(avail.min, Vec2::new(avail.width(), avail.height()));
                 let response = ui.allocate_rect(rect, Sense::click());
-                let focused = response.has_focus()
-                    || ctx.memory(|m| m.focused().is_none());
+                let focused = response.has_focus() || ctx.memory(|m| m.focused().is_none());
                 if response.clicked() {
                     response.request_focus();
                 }
@@ -218,23 +202,12 @@ impl MindGridApp {
                     draw_grid(&painter, rect, &snapshot, cell);
                     let time = ctx.input(|i| i.time);
                     let blink_on = (time % 1.2) < 0.8;
-                    draw_cursor(
-                        &painter,
-                        rect,
-                        snapshot.cursor,
-                        cell,
-                        focused,
-                        blink_on,
-                    );
+                    draw_cursor(&painter, rect, snapshot.cursor, cell, focused, blink_on);
                 }
 
                 // Banner bei beendetem Prozess
                 if !running {
-                    painter.rect_filled(
-                        rect,
-                        0,
-                        Color32::from_black_alpha(150),
-                    );
+                    painter.rect_filled(rect, 0, Color32::from_black_alpha(150));
                     let label = match exit_code {
                         Some(code) => format!("Prozess beendet (Code {code})"),
                         None => "Prozess beendet".to_owned(),
@@ -252,9 +225,7 @@ impl MindGridApp {
                     );
                     let btn = ui.put(
                         btn_rect,
-                        egui::Button::new(
-                            egui::RichText::new("Neue Sitzung").size(12.0),
-                        ),
+                        egui::Button::new(egui::RichText::new("Neue Sitzung").size(12.0)),
                     );
                     if btn.clicked() {
                         self.terminal_shutdown();
@@ -319,7 +290,12 @@ fn paste_clipboard() -> String {
 }
 
 /// Zeichnet das Zellraster mit Stil-Zusammenfassung pro Zeile.
-fn draw_grid(painter: &egui::Painter, rect: Rect, snapshot: &crate::terminal::TerminalSnapshot, cell: Vec2) {
+fn draw_grid(
+    painter: &egui::Painter,
+    rect: Rect,
+    snapshot: &crate::terminal::TerminalSnapshot,
+    cell: Vec2,
+) {
     let font = FontId::monospace(TERMINAL_FONT_SIZE);
     let cols = snapshot.columns;
     for (row_idx, row) in snapshot.rows.iter().enumerate() {
@@ -402,10 +378,7 @@ fn draw_cursor(
             painter.rect_filled(line, 0, CURSOR_COLOR.gamma_multiply(0.8));
         }
         TermCursorShape::Beam => {
-            let line = Rect::from_min_size(
-                cell_rect.min,
-                Vec2::new(2.0, cell_rect.height()),
-            );
+            let line = Rect::from_min_size(cell_rect.min, Vec2::new(2.0, cell_rect.height()));
             painter.rect_filled(line, 0, CURSOR_COLOR.gamma_multiply(0.8));
         }
     }
@@ -431,7 +404,12 @@ fn collect_key_input(ctx: &egui::Context) -> Vec<Vec<u8>> {
                 let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
                 out.push(normalized.into_bytes());
             }
-            Event::Key { key, pressed: true, modifiers, .. } => {
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
                 if let Some(bytes) = key_input_bytes(key, modifiers) {
                     out.push(bytes);
                 }

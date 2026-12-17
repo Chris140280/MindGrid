@@ -292,3 +292,152 @@ fn editor_window_shrinks_and_stays_shrunk() {
         initial_height
     );
 }
+
+/// Regressionstest fuer das "Uebersicht & Suche"-SidePanel: egui speichert nach
+/// jedem Frame die Inhalts-Mindestbreite des Panels als neue Panelbreite. Ist ein
+/// Widget im Panel breiter als die Zielbreite, springt das Panel nach dem Loslassen
+/// der Maus auf die alte (breite) Position zurueck.
+///
+/// Hier wird das Panel inkl. Datums-Jump-Leiste simuliert und per Pointer-Events
+/// von 310 auf ~260 verschmalert. Danach darf die Breite nicht wieder auf >= 300
+/// zurueckspringen.
+fn run_left_panel_drag(jump_bar_reserves_buttons: bool) -> f32 {
+    let ctx = egui::Context::default();
+    let mut query = String::new();
+    let mut t = 0.0f64;
+    let mut width = 0.0f32;
+
+    for frame in 0..25i64 {
+        let mut events = Vec::new();
+        match frame {
+            5 => events.push(egui::Event::PointerMoved(egui::Pos2::new(310.0, 500.0))),
+            6 => {
+                events.push(egui::Event::PointerMoved(egui::Pos2::new(310.0, 500.0)));
+                events.push(egui::Event::PointerButton {
+                    pos: egui::Pos2::new(310.0, 500.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                });
+            }
+            7..=13 => {
+                let x = 305.0 - (frame - 7) as f32 * 8.0; // 305 .. 257
+                events.push(egui::Event::PointerMoved(egui::Pos2::new(x, 500.0)));
+            }
+            14 => {
+                events.push(egui::Event::PointerMoved(egui::Pos2::new(257.0, 500.0)));
+                events.push(egui::Event::PointerButton {
+                    pos: egui::Pos2::new(257.0, 500.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                });
+            }
+            _ => {}
+        }
+        let _ = ctx.run(frame_input(t, events), |ctx| {
+            egui::SidePanel::left("date_hierarchy_panel")
+                .resizable(true)
+                .default_width(310.0)
+                .min_width(250.0)
+                .max_width(460.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let _ =
+                            ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                        ui.label(egui::RichText::new("Übersicht & Suche").size(16.0).strong());
+                    });
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let _ = ui.allocate_exact_size(
+                                    egui::vec2(17.0, 17.0),
+                                    egui::Sense::hover(),
+                                );
+                                let _ = ui.add(
+                                    egui::TextEdit::singleline(&mut query)
+                                        .frame(false)
+                                        .hint_text("Notizen durchsuchen (Strg+F)...")
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Chronologische Übersicht")
+                                    .size(12.5)
+                                    .strong(),
+                            )
+                            .truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let _ = ui
+                                .allocate_exact_size(egui::vec2(28.0, 24.0), egui::Sense::click());
+                            let _ = ui.add(
+                                egui::Button::new(egui::RichText::new("Heute").size(12.0))
+                                    .min_size(egui::vec2(48.0, 24.0)),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let _ =
+                            ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                        let jump_w = if jump_bar_reserves_buttons {
+                            (ui.available_width() - 32.0 - 32.0 - 2.0 * ui.spacing().item_spacing.x)
+                                .max(95.0)
+                        } else {
+                            // Altes Muster: nur 40px reserviert, obwohl zwei
+                            // 32px-Buttons + Abstaende in der Zeile liegen.
+                            (ui.available_width() - 40.0).max(95.0)
+                        };
+                        let mut s = String::new();
+                        let _ = ui.add(
+                            egui::TextEdit::singleline(&mut s)
+                                .desired_width(jump_w)
+                                .hint_text("JJJJ-MM-TT"),
+                        );
+                        let _ =
+                            ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("date_tree_scroll")
+                        .show(ui, |ui| {
+                            let w = ui.available_width().max(100.0);
+                            let _ =
+                                ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+                        });
+                });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                width = ui.max_rect().min.x;
+            });
+        });
+        t += 0.05;
+    }
+    width
+}
+
+#[test]
+fn left_panel_resize_stays_narrow() {
+    let width = run_left_panel_drag(true);
+    assert!(
+        width < 300.0,
+        "Panel muss nach dem Verschmalern schmal bleiben, Breite={width}"
+    );
+}
+
+/// Dokumentiert das alte Verhalten: reserviert die Jump-Leiste nicht genug Platz,
+/// springt das Panel auf die alte Breite zurueck.
+#[test]
+fn left_panel_resize_old_pattern_snaps_back() {
+    let width = run_left_panel_drag(false);
+    assert!(
+        width >= 300.0,
+        "Altes Muster muss zurueckspringen, Breite={width}"
+    );
+}

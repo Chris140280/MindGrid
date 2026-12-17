@@ -6,13 +6,16 @@ mod chat_ui;
 mod code_editor;
 mod config;
 mod db;
+mod gdrive;
+mod gdrive_ui;
 mod icons;
 mod markdown;
 mod mindmap;
 mod models;
 #[cfg(test)]
 mod repro_tests;
-mod terminal;mod terminal_ui;
+mod terminal;
+mod terminal_ui;
 mod theme;
 mod ui;
 mod update;

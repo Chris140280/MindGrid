@@ -10,12 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
-use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term};
-use alacritty_terminal::vte::ansi::{
-    Color, CursorShape, NamedColor, Processor, Rgb,
-};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use eframe::egui::Color32;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
@@ -180,7 +178,11 @@ struct TermDims {
 
 impl TermDims {
     fn new(columns: usize, screen_lines: usize) -> Self {
-        Self { columns, screen_lines, history: SCROLLBACK_LINES }
+        Self {
+            columns,
+            screen_lines,
+            history: SCROLLBACK_LINES,
+        }
     }
 }
 
@@ -273,7 +275,11 @@ impl TerminalBackend {
             scrolling_history: SCROLLBACK_LINES,
             ..TermConfig::default()
         };
-        let term = Term::new(config, &TermDims::new(columns, screen_lines), alacritty_terminal::event::VoidListener);
+        let term = Term::new(
+            config,
+            &TermDims::new(columns, screen_lines),
+            alacritty_terminal::event::VoidListener,
+        );
 
         Ok(Self {
             term,
@@ -361,7 +367,11 @@ impl TerminalBackend {
 
         let mut rows = vec![
             vec![
-                TermCell { ch: ' ', fg: DEFAULT_FG, bg: DEFAULT_BG };
+                TermCell {
+                    ch: ' ',
+                    fg: DEFAULT_FG,
+                    bg: DEFAULT_BG
+                };
                 columns
             ];
             lines
@@ -413,7 +423,11 @@ impl TerminalBackend {
             }
         };
 
-        TerminalSnapshot { columns, rows, cursor }
+        TerminalSnapshot {
+            columns,
+            rows,
+            cursor,
+        }
     }
 
     /// Aktuelle Spaltenzahl des Grids.
@@ -440,7 +454,11 @@ impl TerminalBackend {
     /// Exit-Code der beendeten Shell (falls schon beendet).
     pub fn exit_status(&mut self) -> Option<i32> {
         if let Some(child) = &mut self.child {
-            child.try_wait().ok().flatten().map(|s| s.exit_code() as i32)
+            child
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(|s| s.exit_code() as i32)
         } else {
             None
         }
@@ -580,15 +598,28 @@ mod tests {
             let offset = content.display_offset;
             let columns = self.term.columns();
             let lines = self.term.screen_lines();
-            let mut rows = vec![vec![TermCell { ch: ' ', fg: DEFAULT_FG, bg: DEFAULT_BG }; columns]; lines];
+            let mut rows = vec![
+                vec![
+                    TermCell {
+                        ch: ' ',
+                        fg: DEFAULT_FG,
+                        bg: DEFAULT_BG
+                    };
+                    columns
+                ];
+                lines
+            ];
             for indexed in content.display_iter {
                 let row = indexed.point.line.0 + offset as i32;
                 if row >= 0 && row < lines as i32 {
                     let col = indexed.point.column.0;
                     if col < columns {
                         let cell = &indexed.cell;
-                        rows[row as usize][col] =
-                            TermCell { ch: cell.c, fg: DEFAULT_FG, bg: DEFAULT_BG };
+                        rows[row as usize][col] = TermCell {
+                            ch: cell.c,
+                            fg: DEFAULT_FG,
+                            bg: DEFAULT_BG,
+                        };
                     }
                 }
             }
@@ -632,7 +663,10 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
-        assert!(found, "Echo-Ausgabe der Shell wurde nicht im Grid empfangen");
+        assert!(
+            found,
+            "Echo-Ausgabe der Shell wurde nicht im Grid empfangen"
+        );
         assert!(backend.is_running() || backend.exit_status().is_some());
         backend.shutdown();
     }

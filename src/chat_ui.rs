@@ -2,15 +2,15 @@
 //! Eingabezeile mit Emoji-Picker und Anhangsversand.
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Rect,
-    RichText, ScrollArea, Sense, Stroke, Vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Rect, RichText,
+    ScrollArea, Sense, Stroke, Vec2,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use crate::chat::{
-    discover_hosts, start_server, ChatAttachment, ChatChannel, ChatClient, ChatMessage,
-    ChatTarget, ChatUser, ClientEvent, ClientMsg, EMOJI_CATEGORIES, MAX_PAYLOAD_BYTES,
+    discover_hosts, start_server, ChatAttachment, ChatChannel, ChatClient, ChatMessage, ChatTarget,
+    ChatUser, ClientEvent, ClientMsg, EMOJI_CATEGORIES, MAX_PAYLOAD_BYTES,
 };
 use crate::config::app_data_dir;
 use crate::icons::{paint_ui_icon, UiIcon};
@@ -162,8 +162,9 @@ impl MindGridApp {
                 self.chat_connect_to(addr);
             }
             Err(_) => {
-                self.chat_state.auth_error =
-                    Some("Ungültige Adresse — Format: IP:Port (z. B. 192.168.1.20:48765).".to_owned());
+                self.chat_state.auth_error = Some(
+                    "Ungültige Adresse — Format: IP:Port (z. B. 192.168.1.20:48765).".to_owned(),
+                );
             }
         }
     }
@@ -189,7 +190,8 @@ impl MindGridApp {
         let password = self.chat_state.password.clone();
         let display = self.chat_state.display_name.trim().to_owned();
         if username.is_empty() || password.is_empty() {
-            self.chat_state.auth_error = Some("Bitte Benutzername und Passwort eingeben.".to_owned());
+            self.chat_state.auth_error =
+                Some("Bitte Benutzername und Passwort eingeben.".to_owned());
             return;
         }
         let Some(client) = &self.chat_client else {
@@ -197,7 +199,11 @@ impl MindGridApp {
             return;
         };
         let msg = if self.chat_state.register_mode {
-            ClientMsg::Register { username, password, display }
+            ClientMsg::Register {
+                username,
+                password,
+                display,
+            }
         } else {
             ClientMsg::Login { username, password }
         };
@@ -268,8 +274,16 @@ impl MindGridApp {
             return;
         };
         let msg = match active {
-            ChatTarget::Channel(id) => ClientMsg::SendChannel { channel_id: id, body, attachment },
-            ChatTarget::Direct(_, other) => ClientMsg::SendDirect { to_user: other, body, attachment },
+            ChatTarget::Channel(id) => ClientMsg::SendChannel {
+                channel_id: id,
+                body,
+                attachment,
+            },
+            ChatTarget::Direct(_, other) => ClientMsg::SendDirect {
+                to_user: other,
+                body,
+                attachment,
+            },
         };
         if let Err(e) = client.send(&msg) {
             self.set_status(e.clone(), true);
@@ -321,9 +335,7 @@ impl MindGridApp {
         };
         match att.data() {
             Ok(data) => match std::fs::write(&path, &data) {
-                Ok(_) => {
-                    self.set_status(format!("Anhang gespeichert: {}", path.display()), false)
-                }
+                Ok(_) => self.set_status(format!("Anhang gespeichert: {}", path.display()), false),
                 Err(e) => {
                     self.set_status(format!("Anhang konnte nicht gespeichert werden: {e}"), true)
                 }
@@ -419,7 +431,11 @@ impl MindGridApp {
                         Some("Verbunden — bitte anmelden oder registrieren.".to_owned());
                 }
             }
-            ClientEvent::AuthOk { user_id, users, channels } => {
+            ClientEvent::AuthOk {
+                user_id,
+                users,
+                channels,
+            } => {
                 self.chat_state.mode = ChatMode::Connected;
                 self.chat_state.user_id = user_id;
                 self.chat_state.users = users;
@@ -434,7 +450,9 @@ impl MindGridApp {
                     let target = ChatTarget::Channel(first.id);
                     self.chat_state.active = Some(target);
                     if let Some(client) = &self.chat_client {
-                        let _ = client.send(&ClientMsg::LoadChannel { channel_id: first.id });
+                        let _ = client.send(&ClientMsg::LoadChannel {
+                            channel_id: first.id,
+                        });
                     }
                 }
             }
@@ -497,7 +515,11 @@ impl MindGridApp {
     pub fn render_chat_view(&mut self, ctx: &egui::Context, p: &ThemePalette) {
         if self.chat_state.mode == ChatMode::Connected {
             egui::SidePanel::left("chat_sidebar")
-                .frame(Frame::new().fill(p.bg_sidebar).inner_margin(Margin::same(10)))
+                .frame(
+                    Frame::new()
+                        .fill(p.bg_sidebar)
+                        .inner_margin(Margin::same(10)),
+                )
                 .show(ctx, |ui| {
                     self.render_chat_sidebar(ui, p);
                 });
@@ -885,8 +907,13 @@ impl MindGridApp {
         } else {
             Stroke::NONE
         };
-        ui.painter()
-            .rect(rect, CornerRadius::same(7), fill, stroke, egui::StrokeKind::Inside);
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(7),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
 
         // Icon links, Text dahinter, Unread-Zähler fett.
         let icon_rect =
@@ -949,11 +976,18 @@ impl MindGridApp {
                     draw_ui_icon(
                         ui,
                         16.0,
-                        if is_channel { UiIcon::Hash } else { UiIcon::User },
+                        if is_channel {
+                            UiIcon::Hash
+                        } else {
+                            UiIcon::User
+                        },
                         Some(p.text_muted),
                     );
                     ui.label(
-                        RichText::new(&title).size(15.0).strong().color(p.text_primary),
+                        RichText::new(&title)
+                            .size(15.0)
+                            .strong()
+                            .color(p.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let count = self.chat_state.messages.len();
@@ -1141,12 +1175,14 @@ impl MindGridApp {
                 ui.set_max_width((ui.available_width() * 0.7).max(260.0));
                 if !own {
                     ui.label(
-                        RichText::new(sender).size(11.5).strong().color(p.accent_text),
+                        RichText::new(sender)
+                            .size(11.5)
+                            .strong()
+                            .color(p.accent_text),
                     );
                 }
                 if !msg.body.is_empty() {
-                    let mut body_text =
-                        RichText::new(&msg.body).size(13.5).color(p.text_primary);
+                    let mut body_text = RichText::new(&msg.body).size(13.5).color(p.text_primary);
                     if own {
                         body_text = body_text.weak();
                     }
@@ -1172,9 +1208,7 @@ impl MindGridApp {
                         }
                     });
                 }
-                ui.label(
-                    RichText::new(time).size(10.5).color(p.text_muted).weak(),
-                );
+                ui.label(RichText::new(time).size(10.5).color(p.text_muted).weak());
             });
     }
 
@@ -1205,7 +1239,11 @@ impl MindGridApp {
                         let btn = ui
                             .add(
                                 egui::Button::new(RichText::new(cat.tab).size(16.0))
-                                    .fill(if active { p.accent_soft } else { Color32::TRANSPARENT })
+                                    .fill(if active {
+                                        p.accent_soft
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(Vec2::splat(28.0)),
                             )
@@ -1235,24 +1273,22 @@ impl MindGridApp {
 
                 // Emoji-Raster.
                 let emojis = EMOJI_CATEGORIES[self.chat_state.emoji_category].emojis;
-                ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-                            for emoji in emojis {
-                                let btn = ui.add(
-                                    egui::Button::new(RichText::new(*emoji).size(19.0))
-                                        .fill(Color32::TRANSPARENT)
-                                        .corner_radius(CornerRadius::same(5))
-                                        .min_size(Vec2::new(34.0, 30.0)),
-                                );
-                                if btn.clicked() {
-                                    insert = Some((*emoji).to_owned());
-                                }
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+                        for emoji in emojis {
+                            let btn = ui.add(
+                                egui::Button::new(RichText::new(*emoji).size(19.0))
+                                    .fill(Color32::TRANSPARENT)
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(Vec2::new(34.0, 30.0)),
+                            );
+                            if btn.clicked() {
+                                insert = Some((*emoji).to_owned());
                             }
-                        });
+                        }
                     });
+                });
             });
         if let Some(emoji) = insert {
             self.chat_state.input.push_str(&emoji);

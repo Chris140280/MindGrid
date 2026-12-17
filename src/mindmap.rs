@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::icons::UiIcon;
 use crate::models::{MindmapNode, MindmapPresence, Project};
-use crate::theme::{RADIUS_BTN, ThemePalette};
+use crate::theme::{ThemePalette, RADIUS_BTN};
 use crate::ui::{icon_button, icon_only_button, MindGridApp};
 
 /// Heartbeat-Intervall (Präsenz + Live-Neuladen der Knoten).
@@ -39,15 +39,7 @@ const NEW_SIBLING_OFFSET: Vec2 = Vec2::new(0.0, 80.0);
 
 /// Feste Knoten-Farben (Hex); leer = Theme-Akzentfarbe.
 pub const NODE_COLORS: &[&str] = &[
-    "",
-    "#4f46e5",
-    "#059669",
-    "#d97706",
-    "#e11d48",
-    "#0284c7",
-    "#7c3aed",
-    "#db2777",
-    "#65a30d",
+    "", "#4f46e5", "#059669", "#d97706", "#e11d48", "#0284c7", "#7c3aed", "#db2777", "#65a30d",
     "#78716c",
 ];
 
@@ -692,31 +684,35 @@ impl MindGridApp {
                     let projects = self.mindmap.projects.clone();
                     for project in &projects {
                         let active = self.mindmap.active_project == Some(project.id);
-                        let fill = if active { p.accent_soft } else { Color32::TRANSPARENT };
+                        let fill = if active {
+                            p.accent_soft
+                        } else {
+                            Color32::TRANSPARENT
+                        };
                         let frame = Frame::new()
                             .fill(fill)
                             .corner_radius(CornerRadius::same(9))
                             .inner_margin(Margin::symmetric(10, 8));
                         let resp = frame.show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.label(
-                                RichText::new(&project.name)
-                                    .strong()
-                                    .size(14.5)
-                                    .color(if active { p.accent_text } else { p.text_primary }),
-                            );
+                            ui.label(RichText::new(&project.name).strong().size(14.5).color(
+                                if active {
+                                    p.accent_text
+                                } else {
+                                    p.text_primary
+                                },
+                            ));
                             let creator = if project.created_by.is_empty() {
                                 String::new()
                             } else {
                                 format!("von {}", project.created_by)
                             };
                             if !creator.is_empty() {
-                                ui.label(
-                                    RichText::new(creator).size(12.0).color(p.text_muted),
-                                );
+                                ui.label(RichText::new(creator).size(12.0).color(p.text_muted));
                             }
                         });
-                        let row = resp.response
+                        let row = resp
+                            .response
                             .interact(Sense::click())
                             .on_hover_text("Projekt öffnen");
                         if row.clicked() && self.mindmap.active_project != Some(project.id) {
@@ -748,9 +744,9 @@ impl MindGridApp {
                         let is_me = presence.client_id == self.mindmap.client_id;
                         let color = presence_color(&presence.user_name);
                         ui.horizontal(|ui| {
-                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(rect.center(), 5.0, color);
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 5.0, color);
                             ui.label(
                                 RichText::new(format!(
                                     "{}{}",
@@ -855,13 +851,19 @@ impl MindGridApp {
                                 self.mindmap.needs_initial_center = true;
                                 self.mindmap_center_on_content(ui.available_size());
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("{:>3.0}%", self.mindmap.zoom * 100.0))
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:>3.0}%",
+                                            self.mindmap.zoom * 100.0
+                                        ))
                                         .size(12.0)
                                         .color(p.text_muted),
-                                );
-                            });
+                                    );
+                                },
+                            );
                         });
                     });
 
@@ -876,9 +878,16 @@ impl MindGridApp {
                     .show_inside(ui, |ui| {
                         ui.horizontal(|ui| {
                             let has_selection = self.mindmap.selected_node.is_some();
-                            if icon_button(ui, p, UiIcon::PlusNew, 16.5, "Unterknoten", has_selection)
-                                .on_hover_text("Unterknoten am ausgewählten Knoten anlegen (Tab)")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                p,
+                                UiIcon::PlusNew,
+                                16.5,
+                                "Unterknoten",
+                                has_selection,
+                            )
+                            .on_hover_text("Unterknoten am ausgewählten Knoten anlegen (Tab)")
+                            .clicked()
                             {
                                 self.mindmap_add_child();
                             }
@@ -888,9 +897,16 @@ impl MindGridApp {
                             {
                                 self.mindmap_add_sibling();
                             }
-                            if icon_button(ui, p, UiIcon::Delete, 16.5, "Knoten löschen", has_selection)
-                                .on_hover_text("Knoten samt Unterknoten löschen (Entf)")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                p,
+                                UiIcon::Delete,
+                                16.5,
+                                "Knoten löschen",
+                                has_selection,
+                            )
+                            .on_hover_text("Knoten samt Unterknoten löschen (Entf)")
+                            .clicked()
                             {
                                 self.mindmap_request_delete_selected();
                             }
@@ -920,7 +936,11 @@ impl MindGridApp {
                                 if resp.clicked() {
                                     self.mindmap_set_node_color(hex);
                                 }
-                                let label = if hex.is_empty() { "Akzentfarbe (Theme)" } else { hex };
+                                let label = if hex.is_empty() {
+                                    "Akzentfarbe (Theme)"
+                                } else {
+                                    hex
+                                };
                                 resp.on_hover_text(label);
                             }
                         });
@@ -961,8 +981,8 @@ impl MindGridApp {
     ) {
         let to_screen = |world: Pos2, pan: Vec2, zoom: f32| -> Pos2 {
             Pos2::new(
-                canvas_rect.left() + (world.x as f32) * zoom + pan.x,
-                canvas_rect.top() + (world.y as f32) * zoom + pan.y,
+                canvas_rect.left() + world.x * zoom + pan.x,
+                canvas_rect.top() + world.y * zoom + pan.y,
             )
         };
 
@@ -999,7 +1019,11 @@ impl MindGridApp {
             let text_color = p.text_primary;
             let galley = ui.ctx().fonts(|f| {
                 f.layout(
-                    if node.text.is_empty() { " ".to_string() } else { node.text.clone() },
+                    if node.text.is_empty() {
+                        " ".to_string()
+                    } else {
+                        node.text.clone()
+                    },
                     font,
                     text_color,
                     NODE_MAX_TEXT_WIDTH,
@@ -1040,7 +1064,7 @@ impl MindGridApp {
             let points: Vec<Pos2> = (0..=16)
                 .map(|i| {
                     let t = i as f32 / 16.0;
-                    let a = Pos2::new(
+                    Pos2::new(
                         (1.0 - t) * (1.0 - t) * (1.0 - t) * from.x
                             + 3.0 * (1.0 - t) * (1.0 - t) * t * mid_x
                             + 3.0 * (1.0 - t) * t * t * mid_x
@@ -1049,8 +1073,7 @@ impl MindGridApp {
                             + 3.0 * (1.0 - t) * (1.0 - t) * t * from.y
                             + 3.0 * (1.0 - t) * t * t * to.y
                             + t * t * t * to.y,
-                    );
-                    a
+                    )
                 })
                 .collect();
             let edge_color = if node.color.is_empty() {
@@ -1097,7 +1120,11 @@ impl MindGridApp {
             let font = FontId::proportional(14.0);
             let galley = ui.ctx().fonts(|f| {
                 f.layout(
-                    if node.text.is_empty() { " ".to_string() } else { node.text.clone() },
+                    if node.text.is_empty() {
+                        " ".to_string()
+                    } else {
+                        node.text.clone()
+                    },
                     font,
                     text_color,
                     NODE_MAX_TEXT_WIDTH,
@@ -1161,10 +1188,8 @@ impl MindGridApp {
                         (pos.x - canvas_rect.left() - pan.x) / zoom,
                         (pos.y - canvas_rect.top() - pan.y) / zoom,
                     );
-                    self.mindmap.drag_grab = Vec2::new(
-                        world.x - node.pos_x as f32,
-                        world.y - node.pos_y as f32,
-                    );
+                    self.mindmap.drag_grab =
+                        Vec2::new(world.x - node.pos_x as f32, world.y - node.pos_y as f32);
                 }
             }
             if node_resp.dragged() && self.mindmap.dragging_node == Some(node.id) {
@@ -1173,12 +1198,7 @@ impl MindGridApp {
                         (pos.x - canvas_rect.left() - pan.x) / zoom - self.mindmap.drag_grab.x;
                     let world_y =
                         (pos.y - canvas_rect.top() - pan.y) / zoom - self.mindmap.drag_grab.y;
-                    if let Some(n) = self
-                        .mindmap
-                        .nodes
-                        .iter_mut()
-                        .find(|n| n.id == node.id)
-                    {
+                    if let Some(n) = self.mindmap.nodes.iter_mut().find(|n| n.id == node.id) {
                         n.pos_x = world_x as f64;
                         n.pos_y = world_y as f64;
                     }
@@ -1227,7 +1247,10 @@ impl MindGridApp {
 
         // Tastenkürzel (nur wenn gerade kein Textfeld aktiv ist).
         let wants_keyboard = ui.ctx().wants_keyboard_input();
-        if !wants_keyboard && self.mindmap.editing_node.is_none() && self.mindmap.selected_node.is_some() {
+        if !wants_keyboard
+            && self.mindmap.editing_node.is_none()
+            && self.mindmap.selected_node.is_some()
+        {
             let (tab, enter, del) = ui.input(|i| {
                 (
                     i.key_pressed(Key::Tab),
@@ -1376,47 +1399,48 @@ impl MindGridApp {
         if let Some((id, name)) = self.mindmap.pending_project_delete.clone() {
             let mut confirm = false;
             let mut cancel = false;
-            let modal = egui::Modal::new(egui::Id::new("mindmap_project_delete_confirm")).show(ctx, |ui| {
-                ui.set_width(390.0);
-                ui.label(
-                    RichText::new("Projekt löschen")
-                        .strong()
-                        .size(17.0)
-                        .color(p.text_primary),
-                );
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(format!(
+            let modal =
+                egui::Modal::new(egui::Id::new("mindmap_project_delete_confirm")).show(ctx, |ui| {
+                    ui.set_width(390.0);
+                    ui.label(
+                        RichText::new("Projekt löschen")
+                            .strong()
+                            .size(17.0)
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!(
                         "Soll das Projekt „{name}“ mitsamt der gesamten Mindmap wirklich gelöscht \
                          werden? Alle Nutzer verlieren den Zugang, die Daten werden entfernt."
                     ))
-                    .color(p.text_primary),
-                );
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Endgültig löschen").color(Color32::WHITE),
-                            )
-                            .fill(p.danger)
-                            .corner_radius(CornerRadius::same(RADIUS_BTN)),
-                        )
-                        .clicked()
-                    {
-                        confirm = true;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new("Abbrechen")
+                        .color(p.text_primary),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Endgültig löschen").color(Color32::WHITE),
+                                )
+                                .fill(p.danger)
                                 .corner_radius(CornerRadius::same(RADIUS_BTN)),
-                        )
-                        .clicked()
-                    {
-                        cancel = true;
-                    }
+                            )
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new("Abbrechen")
+                                    .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
                 });
-            });
             if confirm {
                 self.mindmap.pending_project_delete = None;
                 self.mindmap_delete_project_by_id(id);
@@ -1439,10 +1463,12 @@ impl MindGridApp {
                 );
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("Das Projekt und seine Mindmap werden in der gemeinsamen \
-                         Datenbank angelegt und stehen allen Nutzern sofort zur Verfügung.")
-                        .size(12.5)
-                        .color(p.text_muted),
+                    RichText::new(
+                        "Das Projekt und seine Mindmap werden in der gemeinsamen \
+                         Datenbank angelegt und stehen allen Nutzern sofort zur Verfügung.",
+                    )
+                    .size(12.5)
+                    .color(p.text_muted),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -1468,11 +1494,9 @@ impl MindGridApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new("Anlegen").color(Color32::WHITE),
-                            )
-                            .fill(p.accent)
-                            .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                            egui::Button::new(RichText::new("Anlegen").color(Color32::WHITE))
+                                .fill(p.accent)
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
                         )
                         .clicked()
                     {
@@ -1557,7 +1581,6 @@ impl MindGridApp {
             }
         }
     }
-
 }
 
 #[cfg(test)]
@@ -1567,7 +1590,10 @@ mod tests {
     #[test]
     fn parse_node_color_handles_valid_and_invalid() {
         let accent = Color32::from_rgb(1, 2, 3);
-        assert_eq!(parse_node_color("#4f46e5", accent), Color32::from_rgb(0x4f, 0x46, 0xe5));
+        assert_eq!(
+            parse_node_color("#4f46e5", accent),
+            Color32::from_rgb(0x4f, 0x46, 0xe5)
+        );
         assert_eq!(parse_node_color("", accent), accent);
         assert_eq!(parse_node_color("#xyz", accent), accent);
         assert_eq!(parse_node_color("#12345", accent), accent);

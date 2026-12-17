@@ -274,7 +274,9 @@ fn restore_db_entry<R: Read + std::io::Seek>(
             let bak = target.with_extension("pre-restore.bak");
             let _ = fs::rename(&bak, target);
         }
-        return Err(format!("Datenbank konnte nicht wiederhergestellt werden: {e}"));
+        return Err(format!(
+            "Datenbank konnte nicht wiederhergestellt werden: {e}"
+        ));
     }
     Ok(())
 }

@@ -69,7 +69,8 @@ impl ChatAttachment {
     }
 
     pub fn data(&self) -> Result<Vec<u8>, String> {
-        B64.decode(&self.data_b64).map_err(|e| format!("Anhang ist beschädigt: {e}"))
+        B64.decode(&self.data_b64)
+            .map_err(|e| format!("Anhang ist beschädigt: {e}"))
     }
 
     pub fn size_bytes(&self) -> usize {
@@ -122,26 +123,63 @@ pub struct ChatMessage {
 pub enum ClientMsg {
     /// Protokoll-Handshake vor Login/Register.
     Hello,
-    Login { username: String, password: String },
-    Register { username: String, password: String, display: String },
-    SendChannel { channel_id: i64, body: String, attachment: Option<ChatAttachment> },
-    SendDirect { to_user: i64, body: String, attachment: Option<ChatAttachment> },
-    LoadChannel { channel_id: i64 },
-    LoadDirect { other_user: i64 },
-    CreateChannel { name: String },
+    Login {
+        username: String,
+        password: String,
+    },
+    Register {
+        username: String,
+        password: String,
+        display: String,
+    },
+    SendChannel {
+        channel_id: i64,
+        body: String,
+        attachment: Option<ChatAttachment>,
+    },
+    SendDirect {
+        to_user: i64,
+        body: String,
+        attachment: Option<ChatAttachment>,
+    },
+    LoadChannel {
+        channel_id: i64,
+    },
+    LoadDirect {
+        other_user: i64,
+    },
+    CreateChannel {
+        name: String,
+    },
 }
 
 /// Nachricht vom Host an den Client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMsg {
-    HelloOk { protocol: u32 },
-    AuthOk { user_id: i64, users: Vec<ChatUser>, channels: Vec<ChatChannel> },
-    AuthError { reason: String },
+    HelloOk {
+        protocol: u32,
+    },
+    AuthOk {
+        user_id: i64,
+        users: Vec<ChatUser>,
+        channels: Vec<ChatChannel>,
+    },
+    AuthError {
+        reason: String,
+    },
     Message(ChatMessage),
-    History { target: ChatTarget, messages: Vec<ChatMessage> },
+    History {
+        target: ChatTarget,
+        messages: Vec<ChatMessage>,
+    },
     ChannelCreated(ChatChannel),
-    UserOnline { user_id: i64, online: bool },
-    Error { reason: String },
+    UserOnline {
+        user_id: i64,
+        online: bool,
+    },
+    Error {
+        reason: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -177,8 +215,7 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
 /// Erzeugt 16 zufällige Salt-Bytes aus dem Betriebssystem-Generator.
 pub fn random_salt() -> [u8; 16] {
     let mut salt = [0u8; 16];
-    getrandom::getrandom(&mut salt)
-        .unwrap_or_else(|_| panic!("OS-Zufallsquelle nicht verfügbar"));
+    getrandom::getrandom(&mut salt).unwrap_or_else(|_| panic!("OS-Zufallsquelle nicht verfügbar"));
     salt
 }
 
@@ -255,7 +292,12 @@ impl ChatStore {
     }
 
     /// Registriert einen neuen Benutzer; schlägt bei doppeltem Namen fehl.
-    pub fn register_user(&self, username: &str, password: &str, display: &str) -> Result<i64, String> {
+    pub fn register_user(
+        &self,
+        username: &str,
+        password: &str,
+        display: &str,
+    ) -> Result<i64, String> {
         let username = username.trim();
         let display = display.trim();
         if username.is_empty() || username.len() > 32 {
@@ -264,7 +306,11 @@ impl ChatStore {
         if password.len() < 4 {
             return Err("Passwort muss mindestens 4 Zeichen lang sein.".to_owned());
         }
-        let display = if display.is_empty() { username } else { display };
+        let display = if display.is_empty() {
+            username
+        } else {
+            display
+        };
         if display.len() > 48 {
             return Err("Anzeigename darf höchstens 48 Zeichen lang sein.".to_owned());
         }
@@ -310,7 +356,9 @@ impl ChatStore {
     pub fn list_users(&self) -> Result<Vec<ChatUser>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, username, display FROM chat_users ORDER BY username COLLATE NOCASE")
+            .prepare(
+                "SELECT id, username, display FROM chat_users ORDER BY username COLLATE NOCASE",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -322,7 +370,8 @@ impl ChatStore {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     /// Neuen Kanal anlegen (idempotent bei gleichem Namen).
@@ -331,13 +380,23 @@ impl ChatStore {
         if name.is_empty() || name.len() > 40 {
             return Err("Kanalname muss 1–40 Zeichen lang sein.".to_owned());
         }
-        if let Some(existing) = self.list_channels()?.into_iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+        if let Some(existing) = self
+            .list_channels()?
+            .into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+        {
             return Ok(existing);
         }
         self.conn
-            .execute("INSERT INTO chat_channels (name) VALUES (?1)", rusqlite::params![name])
+            .execute(
+                "INSERT INTO chat_channels (name) VALUES (?1)",
+                rusqlite::params![name],
+            )
             .map_err(|e| format!("Kanal konnte nicht angelegt werden: {e}"))?;
-        Ok(ChatChannel { id: self.conn.last_insert_rowid(), name: name.to_owned() })
+        Ok(ChatChannel {
+            id: self.conn.last_insert_rowid(),
+            name: name.to_owned(),
+        })
     }
 
     /// Alle Kanäle.
@@ -348,10 +407,14 @@ impl ChatStore {
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
-                Ok(ChatChannel { id: r.get(0)?, name: r.get(1)? })
+                Ok(ChatChannel {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     /// Nachricht speichern (Anhang als BLOB); liefert (ID, Zeitstempel) zurück.
@@ -399,13 +462,20 @@ impl ChatStore {
     }
 
     /// Nachrichten eines Ziels laden (aufsteigend nach ID).
-    pub fn list_messages(&self, target: ChatTarget, since_id: i64) -> Result<Vec<ChatMessage>, String> {
+    pub fn list_messages(
+        &self,
+        target: ChatTarget,
+        since_id: i64,
+    ) -> Result<Vec<ChatMessage>, String> {
         let sql = "SELECT id, sender_id, body, att_name, att_data, created_at
                    FROM chat_messages WHERE key_match AND id > ?2 ORDER BY id LIMIT 500"
-            .replace("key_match", match target {
-                ChatTarget::Channel(_) => "channel_id = ?1",
-                ChatTarget::Direct(_, _) => "dm_pair = ?1",
-            });
+            .replace(
+                "key_match",
+                match target {
+                    ChatTarget::Channel(_) => "channel_id = ?1",
+                    ChatTarget::Direct(_, _) => "dm_pair = ?1",
+                },
+            );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let query: Vec<Box<dyn rusqlite::types::ToSql>> = match target {
             ChatTarget::Channel(id) => vec![Box::new(id), Box::new(since_id)],
@@ -414,20 +484,24 @@ impl ChatStore {
             }
         };
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(query.iter().map(|b| b.as_ref())), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<Vec<u8>>>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            })
+            .query_map(
+                rusqlite::params_from_iter(query.iter().map(|b| b.as_ref())),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<Vec<u8>>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, sender_id, body, att_name, att_data, created_at) = row.map_err(|e| e.to_string())?;
+            let (id, sender_id, body, att_name, att_data, created_at) =
+                row.map_err(|e| e.to_string())?;
             let attachment = match (att_name, att_data) {
                 (Some(name), Some(data)) => Some(ChatAttachment {
                     name,
@@ -527,7 +601,9 @@ pub fn start_server(port: u16, db_path: &Path) -> Result<ChatServerHandle, Strin
             // Discovery-Responder stoppen — sonst läuft er ohne Server weiter
             // und blockiert einen erneuten Startversuch in derselben Sitzung.
             shutdown.store(true, Ordering::SeqCst);
-            return Err(format!("Chat-Port {port} konnte nicht geöffnet werden: {e}"));
+            return Err(format!(
+                "Chat-Port {port} konnte nicht geöffnet werden: {e}"
+            ));
         }
     };
     listener
@@ -604,9 +680,7 @@ fn spawn_client(
                 line.clear();
                 // Lese-Limit: ohne `take` würde eine Zeile ohne Newline
                 // beliebig viel RAM binden (DoS).
-                let mut limited = reader
-                    .by_ref()
-                    .take(MAX_PAYLOAD_BYTES as u64 + 1);
+                let mut limited = reader.by_ref().take(MAX_PAYLOAD_BYTES as u64 + 1);
                 match limited.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
@@ -642,7 +716,6 @@ thread_local! {
     static CURRENT_USER: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
-
 fn lock_err(_: std::sync::PoisonError<std::sync::MutexGuard<'_, ServerShared>>) -> String {
     "Server-Zustand gesperrt".to_owned()
 }
@@ -656,7 +729,10 @@ fn cleanup_session(shared: &Arc<Mutex<ServerShared>>, addr: SocketAddr, user_id:
             // Verbindung dieselbe Session übernommen, bleibt sie bestehen.
             let owns_session = matches!(sh.sessions.get(&uid), Some((_, owner)) if *owner == addr);
             if owns_session && sh.sessions.remove(&uid).is_some() {
-                let note = ServerMsg::UserOnline { user_id: uid, online: false };
+                let note = ServerMsg::UserOnline {
+                    user_id: uid,
+                    online: false,
+                };
                 broadcast(&sh.sessions, &note);
             }
         }
@@ -674,11 +750,7 @@ fn broadcast(sessions: &HashMap<i64, (Sender<String>, SocketAddr)>, msg: &Server
 }
 
 /// Versendet eine ServerMsg an eine bestimmte Session.
-fn send_to(
-    sessions: &HashMap<i64, (Sender<String>, SocketAddr)>,
-    user_id: i64,
-    msg: &ServerMsg,
-) {
+fn send_to(sessions: &HashMap<i64, (Sender<String>, SocketAddr)>, user_id: i64, msg: &ServerMsg) {
     if let Some((tx, _)) = sessions.get(&user_id) {
         if let Ok(line) = serde_json::to_string(msg) {
             let _ = tx.send(format!("{line}\n"));
@@ -703,17 +775,20 @@ fn handle_client_line(
         ClientMsg::Hello => {
             if let Some(tx) = sh.pending.get(&addr) {
                 let _ = tx.send(
-                    serde_json::to_string(&ServerMsg::HelloOk { protocol: PROTOCOL_VERSION })
-                        .unwrap_or_default()
+                    serde_json::to_string(&ServerMsg::HelloOk {
+                        protocol: PROTOCOL_VERSION,
+                    })
+                    .unwrap_or_default()
                         + "\n",
                 );
             }
             Ok(None)
         }
         ClientMsg::Login { username, password } => {
-            let result = sh.store.verify_login(&username, &password).and_then(|uid| {
-                finish_auth(sh, addr, uid)
-            });
+            let result = sh
+                .store
+                .verify_login(&username, &password)
+                .and_then(|uid| finish_auth(sh, addr, uid));
             match result {
                 Ok(uid) => {
                     CURRENT_USER.with(|c| c.set(Some(uid)));
@@ -725,7 +800,11 @@ fn handle_client_line(
                 }
             }
         }
-        ClientMsg::Register { username, password, display } => {
+        ClientMsg::Register {
+            username,
+            password,
+            display,
+        } => {
             let result = sh
                 .store
                 .register_user(&username, &password, &display)
@@ -741,7 +820,11 @@ fn handle_client_line(
                 }
             }
         }
-        ClientMsg::SendChannel { channel_id, body, attachment } => {
+        ClientMsg::SendChannel {
+            channel_id,
+            body,
+            attachment,
+        } => {
             let Some(uid) = authenticated else {
                 return Err("Nicht angemeldet".to_owned());
             };
@@ -754,15 +837,23 @@ fn handle_client_line(
                 .iter()
                 .any(|c| c.id == channel_id)
             {
-                send_to(&sh.sessions, uid, &ServerMsg::Error {
-                    reason: format!("Kanal {channel_id} existiert nicht."),
-                });
+                send_to(
+                    &sh.sessions,
+                    uid,
+                    &ServerMsg::Error {
+                        reason: format!("Kanal {channel_id} existiert nicht."),
+                    },
+                );
                 return Ok(Some(uid));
             }
             store_and_push(sh, ChatTarget::Channel(channel_id), uid, body, attachment)?;
             Ok(Some(uid))
         }
-        ClientMsg::SendDirect { to_user, body, attachment } => {
+        ClientMsg::SendDirect {
+            to_user,
+            body,
+            attachment,
+        } => {
             let Some(uid) = authenticated else {
                 return Err("Nicht angemeldet".to_owned());
             };
@@ -778,10 +869,14 @@ fn handle_client_line(
                 .store
                 .list_messages(ChatTarget::Channel(channel_id), 0)
                 .unwrap_or_default();
-            send_to(&sh.sessions, uid, &ServerMsg::History {
-                target: ChatTarget::Channel(channel_id),
-                messages,
-            });
+            send_to(
+                &sh.sessions,
+                uid,
+                &ServerMsg::History {
+                    target: ChatTarget::Channel(channel_id),
+                    messages,
+                },
+            );
             Ok(Some(uid))
         }
         ClientMsg::LoadDirect { other_user } => {
@@ -823,7 +918,11 @@ fn send_pending(sh: &ServerShared, addr: SocketAddr, msg: &ServerMsg) {
 fn finish_auth(sh: &mut ServerShared, addr: SocketAddr, uid: i64) -> Result<i64, String> {
     let users = sh.store.list_users()?;
     let channels = sh.store.list_channels()?;
-    let auth = ServerMsg::AuthOk { user_id: uid, users, channels };
+    let auth = ServerMsg::AuthOk {
+        user_id: uid,
+        users,
+        channels,
+    };
     // Pending-Session in die echte Session überführen.
     if let Some(tx) = sh.pending.remove(&addr) {
         if let Ok(line) = serde_json::to_string(&auth) {
@@ -847,7 +946,13 @@ fn finish_auth(sh: &mut ServerShared, addr: SocketAddr, uid: i64) -> Result<i64,
         }
     }
     // Andere über den neuen Online-Status informieren.
-    broadcast(&sh.sessions, &ServerMsg::UserOnline { user_id: uid, online: true });
+    broadcast(
+        &sh.sessions,
+        &ServerMsg::UserOnline {
+            user_id: uid,
+            online: true,
+        },
+    );
     Ok(uid)
 }
 
@@ -863,7 +968,14 @@ fn store_and_push(
     let (id, created_at) = sh
         .store
         .insert_message(target, uid, &body, attachment.as_ref())?;
-    let message = ChatMessage { id, target, sender_id: uid, body, attachment, created_at };
+    let message = ChatMessage {
+        id,
+        target,
+        sender_id: uid,
+        body,
+        attachment,
+        created_at,
+    };
     match &message.target {
         ChatTarget::Channel(_) => broadcast(&sh.sessions, &ServerMsg::Message(message)),
         ChatTarget::Direct(a, b) => {
@@ -884,12 +996,22 @@ fn store_and_push(
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     Connected,
-    AuthOk { user_id: i64, users: Vec<ChatUser>, channels: Vec<ChatChannel> },
+    AuthOk {
+        user_id: i64,
+        users: Vec<ChatUser>,
+        channels: Vec<ChatChannel>,
+    },
     AuthError(String),
     Message(ChatMessage),
-    History { target: ChatTarget, messages: Vec<ChatMessage> },
+    History {
+        target: ChatTarget,
+        messages: Vec<ChatMessage>,
+    },
     ChannelCreated(ChatChannel),
-    UserOnline { user_id: i64, online: bool },
+    UserOnline {
+        user_id: i64,
+        online: bool,
+    },
     Disconnected(String),
     Error(String),
 }
@@ -956,9 +1078,7 @@ impl ChatClient {
                     }
                     line.clear();
                     // Lese-Limit gegen überlange Zeilen ohne Newline (DoS).
-                    let mut limited = reader
-                        .by_ref()
-                        .take(MAX_PAYLOAD_BYTES as u64 + 1);
+                    let mut limited = reader.by_ref().take(MAX_PAYLOAD_BYTES as u64 + 1);
                     match limited.read_line(&mut line) {
                         Ok(0) => {
                             let _ = reader_event_tx.send(ClientEvent::Disconnected(
@@ -985,8 +1105,9 @@ impl ChatClient {
                                     }
                                 }
                                 Err(_) => {
-                                    let _ = reader_event_tx
-                                        .send(ClientEvent::Error("Ungültige Serverantwort.".to_owned()));
+                                    let _ = reader_event_tx.send(ClientEvent::Error(
+                                        "Ungültige Serverantwort.".to_owned(),
+                                    ));
                                 }
                             }
                         }
@@ -1027,7 +1148,15 @@ impl Drop for ChatClient {
 fn server_msg_to_event(msg: ServerMsg) -> Option<ClientEvent> {
     Some(match msg {
         ServerMsg::HelloOk { .. } => ClientEvent::Connected,
-        ServerMsg::AuthOk { user_id, users, channels } => ClientEvent::AuthOk { user_id, users, channels },
+        ServerMsg::AuthOk {
+            user_id,
+            users,
+            channels,
+        } => ClientEvent::AuthOk {
+            user_id,
+            users,
+            channels,
+        },
         ServerMsg::AuthError { reason } => ClientEvent::AuthError(reason),
         ServerMsg::Message(m) => ClientEvent::Message(m),
         ServerMsg::History { target, messages } => ClientEvent::History { target, messages },
@@ -1076,10 +1205,7 @@ pub fn discover_hosts(timeout: Duration) -> Vec<String> {
     };
     let _ = socket.set_broadcast(true);
     let _ = socket.set_read_timeout(Some(Duration::from_millis(150)));
-    let addrs = [
-        "255.255.255.255",
-        "127.0.0.255",
-    ];
+    let addrs = ["255.255.255.255", "127.0.0.255"];
     for a in addrs {
         let _ = socket.send_to(DISCOVERY_QUERY.as_bytes(), (a, DISCOVERY_PORT));
     }
@@ -1090,7 +1216,10 @@ pub fn discover_hosts(timeout: Duration) -> Vec<String> {
         match socket.recv_from(&mut buf) {
             Ok((n, src)) => {
                 let text = String::from_utf8_lossy(&buf[..n]);
-                if let Some(port_str) = text.strip_prefix(DISCOVERY_REPLY_PREFIX).and_then(|s| s.strip_prefix(':')) {
+                if let Some(port_str) = text
+                    .strip_prefix(DISCOVERY_REPLY_PREFIX)
+                    .and_then(|s| s.strip_prefix(':'))
+                {
                     if let Ok(port) = port_str.trim().parse::<u16>() {
                         let ip: IpAddr = src.ip();
                         let entry = format!("{}:{}", ip, port);
@@ -1124,83 +1253,258 @@ pub const EMOJI_CATEGORIES: &[EmojiCategory] = &[
         name: "Smileys",
         tab: "\u{1f600}",
         emojis: &[
-            "\u{1f600}", "\u{1f602}", "\u{1f604}", "\u{1f60a}", "\u{1f60d}", "\u{1f618}",
-            "\u{1f62d}", "\u{1f621}", "\u{1f631}", "\u{1f633}", "\u{1f60f}", "\u{1f612}",
-            "\u{1f634}", "\u{1f971}", "\u{1f914}", "\u{1f910}", "\u{1f92d}", "\u{1f92a}",
-            "\u{1f920}", "\u{1f973}", "\u{1f976}", "\u{1f60e}", "\u{1f929}", "\u{1f641}",
-            "\u{1f62c}", "\u{1f615}", "\u{1f62a}", "\u{1f635}", "\u{1f922}", "\u{1f975}",
-            "\u{1f605}", "\u{1f623}", "\u{1f62b}", "\u{1f97a}", "\u{1f636}", "\u{1f610}",
+            "\u{1f600}",
+            "\u{1f602}",
+            "\u{1f604}",
+            "\u{1f60a}",
+            "\u{1f60d}",
+            "\u{1f618}",
+            "\u{1f62d}",
+            "\u{1f621}",
+            "\u{1f631}",
+            "\u{1f633}",
+            "\u{1f60f}",
+            "\u{1f612}",
+            "\u{1f634}",
+            "\u{1f971}",
+            "\u{1f914}",
+            "\u{1f910}",
+            "\u{1f92d}",
+            "\u{1f92a}",
+            "\u{1f920}",
+            "\u{1f973}",
+            "\u{1f976}",
+            "\u{1f60e}",
+            "\u{1f929}",
+            "\u{1f641}",
+            "\u{1f62c}",
+            "\u{1f615}",
+            "\u{1f62a}",
+            "\u{1f635}",
+            "\u{1f922}",
+            "\u{1f975}",
+            "\u{1f605}",
+            "\u{1f623}",
+            "\u{1f62b}",
+            "\u{1f97a}",
+            "\u{1f636}",
+            "\u{1f610}",
         ],
     },
     EmojiCategory {
         name: "Gesten",
         tab: "\u{1f44d}",
         emojis: &[
-            "\u{1f44d}", "\u{1f44e}", "\u{1f44b}", "\u{1f44f}", "\u{1f64c}", "\u{1f64f}",
-            "\u{1f44c}", "\u{1f91d}", "\u{1f4aa}", "\u{1f91e}", "\u{1f446}", "\u{1f448}",
-            "\u{1f449}", "\u{1f447}", "\u{261d}", "\u{270c}", "\u{1f918}", "\u{1f919}",
-            "\u{1f444}", "\u{1f445}", "\u{1f9be}", "\u{1f9b5}", "\u{1f9b6}", "\u{1f440}",
+            "\u{1f44d}",
+            "\u{1f44e}",
+            "\u{1f44b}",
+            "\u{1f44f}",
+            "\u{1f64c}",
+            "\u{1f64f}",
+            "\u{1f44c}",
+            "\u{1f91d}",
+            "\u{1f4aa}",
+            "\u{1f91e}",
+            "\u{1f446}",
+            "\u{1f448}",
+            "\u{1f449}",
+            "\u{1f447}",
+            "\u{261d}",
+            "\u{270c}",
+            "\u{1f918}",
+            "\u{1f919}",
+            "\u{1f444}",
+            "\u{1f445}",
+            "\u{1f9be}",
+            "\u{1f9b5}",
+            "\u{1f9b6}",
+            "\u{1f440}",
         ],
     },
     EmojiCategory {
         name: "Tiere",
         tab: "\u{1f436}",
         emojis: &[
-            "\u{1f436}", "\u{1f431}", "\u{1f43c}", "\u{1f98a}", "\u{1f984}", "\u{1f42f}",
-            "\u{1f43b}", "\u{1f437}", "\u{1f430}", "\u{1f43f}", "\u{1f427}", "\u{1f981}",
-            "\u{1f42d}", "\u{1f438}", "\u{1f419}", "\u{1f41d}", "\u{1f98b}", "\u{1f42c}",
-            "\u{1f433}", "\u{1f40d}", "\u{1f426}", "\u{1f423}", "\u{1f42e}", "\u{1f98c}",
+            "\u{1f436}",
+            "\u{1f431}",
+            "\u{1f43c}",
+            "\u{1f98a}",
+            "\u{1f984}",
+            "\u{1f42f}",
+            "\u{1f43b}",
+            "\u{1f437}",
+            "\u{1f430}",
+            "\u{1f43f}",
+            "\u{1f427}",
+            "\u{1f981}",
+            "\u{1f42d}",
+            "\u{1f438}",
+            "\u{1f419}",
+            "\u{1f41d}",
+            "\u{1f98b}",
+            "\u{1f42c}",
+            "\u{1f433}",
+            "\u{1f40d}",
+            "\u{1f426}",
+            "\u{1f423}",
+            "\u{1f42e}",
+            "\u{1f98c}",
         ],
     },
     EmojiCategory {
         name: "Essen",
         tab: "\u{1f354}",
         emojis: &[
-            "\u{1f354}", "\u{1f355}", "\u{1f32d}", "\u{1f35f}", "\u{1f37f}", "\u{1f95b}",
-            "\u{1f95f}", "\u{1f35c}", "\u{1f35d}", "\u{1f37d}", "\u{2615}", "\u{1f37a}",
-            "\u{1f942}", "\u{1f95a}", "\u{1f953}", "\u{1f35e}", "\u{1f950}", "\u{1f955}",
-            "\u{1f34e}", "\u{1f34c}", "\u{1f34a}", "\u{1f345}", "\u{1f951}", "\u{1f353}",
-            "\u{1f382}", "\u{1f36b}", "\u{1f366}", "\u{1f369}", "\u{1f9c1}", "\u{1f36d}",
+            "\u{1f354}",
+            "\u{1f355}",
+            "\u{1f32d}",
+            "\u{1f35f}",
+            "\u{1f37f}",
+            "\u{1f95b}",
+            "\u{1f95f}",
+            "\u{1f35c}",
+            "\u{1f35d}",
+            "\u{1f37d}",
+            "\u{2615}",
+            "\u{1f37a}",
+            "\u{1f942}",
+            "\u{1f95a}",
+            "\u{1f953}",
+            "\u{1f35e}",
+            "\u{1f950}",
+            "\u{1f955}",
+            "\u{1f34e}",
+            "\u{1f34c}",
+            "\u{1f34a}",
+            "\u{1f345}",
+            "\u{1f951}",
+            "\u{1f353}",
+            "\u{1f382}",
+            "\u{1f36b}",
+            "\u{1f366}",
+            "\u{1f369}",
+            "\u{1f9c1}",
+            "\u{1f36d}",
         ],
     },
     EmojiCategory {
         name: "Aktivität",
         tab: "\u{26bd}",
         emojis: &[
-            "\u{26bd}", "\u{1f3c0}", "\u{1f3c8}", "\u{1f3be}", "\u{1f3af}", "\u{1f3ae}",
-            "\u{1f3a8}", "\u{1f3b5}", "\u{1f3b6}", "\u{1f3a7}", "\u{1f3bb}", "\u{1f3b8}",
-            "\u{1f3a5}", "\u{1f3a9}", "\u{1f3c6}", "\u{1f3cb}", "\u{1f6b4}", "\u{26f8}",
-            "\u{1f3ca}", "\u{26f9}", "\u{1f938}", "\u{1f939}", "\u{1f9d8}", "\u{1f6b5}",
+            "\u{26bd}",
+            "\u{1f3c0}",
+            "\u{1f3c8}",
+            "\u{1f3be}",
+            "\u{1f3af}",
+            "\u{1f3ae}",
+            "\u{1f3a8}",
+            "\u{1f3b5}",
+            "\u{1f3b6}",
+            "\u{1f3a7}",
+            "\u{1f3bb}",
+            "\u{1f3b8}",
+            "\u{1f3a5}",
+            "\u{1f3a9}",
+            "\u{1f3c6}",
+            "\u{1f3cb}",
+            "\u{1f6b4}",
+            "\u{26f8}",
+            "\u{1f3ca}",
+            "\u{26f9}",
+            "\u{1f938}",
+            "\u{1f939}",
+            "\u{1f9d8}",
+            "\u{1f6b5}",
         ],
     },
     EmojiCategory {
         name: "Reisen",
         tab: "\u{1f680}",
         emojis: &[
-            "\u{1f680}", "\u{2708}", "\u{1f697}", "\u{1f68c}", "\u{1f682}", "\u{26f5}",
-            "\u{1f3d4}", "\u{1f5fa}", "\u{1f5fc}", "\u{1f30d}", "\u{1f31e}", "\u{1f319}",
-            "\u{2b50}", "\u{1f320}", "\u{26c5}", "\u{1f327}", "\u{2744}", "\u{1f326}",
-            "\u{1f3dd}", "\u{1f3d6}", "\u{1f307}", "\u{1f304}", "\u{1f3d3}", "\u{1f3d9}",
+            "\u{1f680}",
+            "\u{2708}",
+            "\u{1f697}",
+            "\u{1f68c}",
+            "\u{1f682}",
+            "\u{26f5}",
+            "\u{1f3d4}",
+            "\u{1f5fa}",
+            "\u{1f5fc}",
+            "\u{1f30d}",
+            "\u{1f31e}",
+            "\u{1f319}",
+            "\u{2b50}",
+            "\u{1f320}",
+            "\u{26c5}",
+            "\u{1f327}",
+            "\u{2744}",
+            "\u{1f326}",
+            "\u{1f3dd}",
+            "\u{1f3d6}",
+            "\u{1f307}",
+            "\u{1f304}",
+            "\u{1f3d3}",
+            "\u{1f3d9}",
         ],
     },
     EmojiCategory {
         name: "Objekte",
         tab: "\u{1f4bb}",
         emojis: &[
-            "\u{1f4bb}", "\u{1f4a1}", "\u{1f4bc}", "\u{1f4da}", "\u{1f4d6}", "\u{270f}",
-            "\u{1f4cb}", "\u{1f4c5}", "\u{23f0}", "\u{1f511}", "\u{1f512}", "\u{1f527}",
-            "\u{1f6e0}", "\u{1f529}", "\u{1f48a}", "\u{1f489}", "\u{1f4b0}", "\u{1f4b8}",
-            "\u{1f3e0}", "\u{1f3e2}", "\u{1f6bf}", "\u{1f6cb}", "\u{1f5a8}", "\u{1f4de}",
+            "\u{1f4bb}",
+            "\u{1f4a1}",
+            "\u{1f4bc}",
+            "\u{1f4da}",
+            "\u{1f4d6}",
+            "\u{270f}",
+            "\u{1f4cb}",
+            "\u{1f4c5}",
+            "\u{23f0}",
+            "\u{1f511}",
+            "\u{1f512}",
+            "\u{1f527}",
+            "\u{1f6e0}",
+            "\u{1f529}",
+            "\u{1f48a}",
+            "\u{1f489}",
+            "\u{1f4b0}",
+            "\u{1f4b8}",
+            "\u{1f3e0}",
+            "\u{1f3e2}",
+            "\u{1f6bf}",
+            "\u{1f6cb}",
+            "\u{1f5a8}",
+            "\u{1f4de}",
         ],
     },
     EmojiCategory {
         name: "Symbole",
         tab: "\u{2764}",
         emojis: &[
-            "\u{2764}", "\u{1f9e1}", "\u{1f49b}", "\u{1f49a}", "\u{1f499}", "\u{1f49c}",
-            "\u{1f5a4}", "\u{1f494}", "\u{1f4af}", "\u{1f525}", "\u{2728}", "\u{1f31f}",
-            "\u{26a1}", "\u{1f4a5}", "\u{1f4a8}", "\u{1f4a2}", "\u{1f4a9}", "\u{1f6d1}",
-            "\u{26a0}", "\u{2705}", "\u{274c}", "\u{2753}", "\u{1f51d}", "\u{1f504}",
+            "\u{2764}",
+            "\u{1f9e1}",
+            "\u{1f49b}",
+            "\u{1f49a}",
+            "\u{1f499}",
+            "\u{1f49c}",
+            "\u{1f5a4}",
+            "\u{1f494}",
+            "\u{1f4af}",
+            "\u{1f525}",
+            "\u{2728}",
+            "\u{1f31f}",
+            "\u{26a1}",
+            "\u{1f4a5}",
+            "\u{1f4a8}",
+            "\u{1f4a2}",
+            "\u{1f4a9}",
+            "\u{1f6d1}",
+            "\u{26a0}",
+            "\u{2705}",
+            "\u{274c}",
+            "\u{2753}",
+            "\u{1f51d}",
+            "\u{1f504}",
         ],
     },
 ];
@@ -1227,7 +1531,11 @@ mod tests {
         assert!(!verify_password("falsch", &stored));
         // Ein anderes Salt (neuer Benutzer) muss einen anderen Hash ergeben.
         let salt2 = random_salt();
-        assert_ne!(salt.as_slice(), salt2.as_slice(), "Salte dürfen nicht identisch sein");
+        assert_ne!(
+            salt.as_slice(),
+            salt2.as_slice(),
+            "Salte dürfen nicht identisch sein"
+        );
         assert_ne!(hash_password("geheim", &salt2), stored);
     }
 
@@ -1249,7 +1557,10 @@ mod tests {
 
         assert!(store.register_user("  anna  ", "pass", "Anna M.").is_ok());
         assert!(store.register_user("anna", "pass", "Doppelt").is_err());
-        assert!(store.register_user("bob", "abc", "").is_err(), "Passwort zu kurz");
+        assert!(
+            store.register_user("bob", "abc", "").is_err(),
+            "Passwort zu kurz"
+        );
         assert!(store.register_user("bob", "passwort", "").is_ok());
 
         let anna_id = store.verify_login("ANNA", "pass").unwrap();
@@ -1262,9 +1573,20 @@ mod tests {
 
         let ch_id = channels[0].id;
         let att = ChatAttachment::from_bytes("daten.txt".into(), b"Hallo".as_slice());
-        store.insert_message(ChatTarget::Channel(ch_id), anna_id, "Hallo Team", Some(&att)).unwrap();
-        store.insert_message(ChatTarget::Channel(ch_id), anna_id, "Zweite", None).unwrap();
-        store.insert_message(ChatTarget::direct(anna_id, 2), anna_id, "Psst", None).unwrap();
+        store
+            .insert_message(
+                ChatTarget::Channel(ch_id),
+                anna_id,
+                "Hallo Team",
+                Some(&att),
+            )
+            .unwrap();
+        store
+            .insert_message(ChatTarget::Channel(ch_id), anna_id, "Zweite", None)
+            .unwrap();
+        store
+            .insert_message(ChatTarget::direct(anna_id, 2), anna_id, "Psst", None)
+            .unwrap();
         assert_eq!(store.message_count().unwrap(), 3);
 
         let history = store.list_messages(ChatTarget::Channel(ch_id), 0).unwrap();
@@ -1275,13 +1597,23 @@ mod tests {
         assert_eq!(att.data().unwrap(), b"Hallo".to_vec());
 
         let since = history[0].id;
-        assert_eq!(store.list_messages(ChatTarget::Channel(ch_id), since).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_messages(ChatTarget::Channel(ch_id), since)
+                .unwrap()
+                .len(),
+            1
+        );
 
-        let dm = store.list_messages(ChatTarget::direct(anna_id, 2), 0).unwrap();
+        let dm = store
+            .list_messages(ChatTarget::direct(anna_id, 2), 0)
+            .unwrap();
         assert_eq!(dm.len(), 1);
         assert_eq!(dm[0].body, "Psst");
 
-        assert!(store.insert_message(ChatTarget::Channel(ch_id), anna_id, "   ", None).is_err());
+        assert!(store
+            .insert_message(ChatTarget::Channel(ch_id), anna_id, "   ", None)
+            .is_err());
     }
 
     #[test]
@@ -1295,10 +1627,25 @@ mod tests {
     #[test]
     fn test_protocol_serialization_roundtrip() {
         let msgs = vec![
-            ClientMsg::Login { username: "anna".into(), password: "pass".into() },
-            ClientMsg::Register { username: "anna".into(), password: "pass".into(), display: "Anna".into() },
-            ClientMsg::SendChannel { channel_id: 1, body: "Hi".into(), attachment: None },
-            ClientMsg::SendDirect { to_user: 2, body: "Hey".into(), attachment: Some(ChatAttachment::from_bytes("a.txt".into(), b"x")) },
+            ClientMsg::Login {
+                username: "anna".into(),
+                password: "pass".into(),
+            },
+            ClientMsg::Register {
+                username: "anna".into(),
+                password: "pass".into(),
+                display: "Anna".into(),
+            },
+            ClientMsg::SendChannel {
+                channel_id: 1,
+                body: "Hi".into(),
+                attachment: None,
+            },
+            ClientMsg::SendDirect {
+                to_user: 2,
+                body: "Hey".into(),
+                attachment: Some(ChatAttachment::from_bytes("a.txt".into(), b"x")),
+            },
             ClientMsg::LoadChannel { channel_id: 1 },
             ClientMsg::LoadDirect { other_user: 2 },
             ClientMsg::CreateChannel { name: "Neu".into() },
@@ -1398,7 +1745,10 @@ mod tests {
             |e| matches!(e, ClientEvent::AuthOk { .. }),
             std::time::Duration::from_secs(5),
         );
-        let ClientEvent::AuthOk { user_id, channels, .. } = ev else {
+        let ClientEvent::AuthOk {
+            user_id, channels, ..
+        } = ev
+        else {
             panic!("AuthOk erwartet");
         };
         assert_eq!(user_id, 1);
@@ -1428,9 +1778,7 @@ mod tests {
         }
 
         // Verlauf laden.
-        client
-            .send(&ClientMsg::LoadChannel { channel_id })
-            .unwrap();
+        client.send(&ClientMsg::LoadChannel { channel_id }).unwrap();
         match wait_event(
             &client,
             |e| matches!(e, ClientEvent::History { .. }),

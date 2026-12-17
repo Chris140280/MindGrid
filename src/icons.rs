@@ -10,9 +10,7 @@
 //! identisch zur früheren handgezeichneten Variante; Farb-Überschreibungen
 //! über `tint_override` funktionieren unverändert.
 
-use eframe::egui::{
-    Align2, Color32, FontData, FontFamily, FontId, FontDefinitions, Painter, Rect,
-};
+use eframe::egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Rect};
 
 /// Name der Icon-Font-Familie in egui.
 pub const ICON_FONT_FAMILY: &str = "lucide";
@@ -80,45 +78,45 @@ pub enum UiIcon {
 /// Lucide-Codepoint je UI-Icon.
 fn ui_glyph(icon: UiIcon) -> char {
     match icon {
-        UiIcon::BrandSpark => '\u{e416}', // sparkles
-        UiIcon::Today => '\u{e063}',      // calendar
-        UiIcon::CalendarDays => '\u{e2b9}', // calendar-days
-        UiIcon::Import => '\u{e22f}',     // import
-        UiIcon::ExportDay => '\u{e601}',  // upload
-        UiIcon::ExportAll => '\u{e0cf}',  // files
-        UiIcon::ExportZip => '\u{e30d}',  // file-archive
-        UiIcon::Refresh => '\u{e145}',    // refresh-cw
-        UiIcon::Settings => '\u{e154}',   // settings
+        UiIcon::BrandSpark => '\u{e416}',      // sparkles
+        UiIcon::Today => '\u{e063}',           // calendar
+        UiIcon::CalendarDays => '\u{e2b9}',    // calendar-days
+        UiIcon::Import => '\u{e22f}',          // import
+        UiIcon::ExportDay => '\u{e601}',       // upload
+        UiIcon::ExportAll => '\u{e0cf}',       // files
+        UiIcon::ExportZip => '\u{e30d}',       // file-archive
+        UiIcon::Refresh => '\u{e145}',         // refresh-cw
+        UiIcon::Settings => '\u{e154}',        // settings
         UiIcon::SidebarOverview => '\u{e59c}', // notebook-text
-        UiIcon::Search => '\u{e151}',     // search
-        UiIcon::Clear => '\u{e1b2}',      // x
-        UiIcon::PrevDay => '\u{e06e}',    // chevron-left
-        UiIcon::NextDay => '\u{e06f}',    // chevron-right
-        UiIcon::SortDesc => '\u{e047}',   // arrow-down-wide-narrow
-        UiIcon::SortAsc => '\u{e04c}',    // arrow-up-narrow-wide
-        UiIcon::Clock => '\u{e087}',      // clock
-        UiIcon::Save => '\u{e14d}',       // save
-        UiIcon::Edit => '\u{e1f9}',       // pencil
-        UiIcon::Copy => '\u{e09e}',       // copy
-        UiIcon::Paste => '\u{e3ec}',      // clipboard-paste
-        UiIcon::Paperclip => '\u{e12d}',  // paperclip
-        UiIcon::Document => '\u{e0cc}',   // file-text
-        UiIcon::Picture => '\u{e0f6}',    // image
-        UiIcon::OpenExternal => '\u{e0b9}', // external-link
-        UiIcon::Delete => '\u{e18e}',     // trash-2
-        UiIcon::FolderOpen => '\u{e247}', // folder-open
-        UiIcon::PlusNew => '\u{e13d}',    // plus
-        UiIcon::Check => '\u{e06c}',      // check
-        UiIcon::Database => '\u{e0ad}',   // database
-        UiIcon::User => '\u{e19f}',       // user
-        UiIcon::Book => '\u{e05f}',       // book-open
-        UiIcon::Help => '\u{e602}',       // circle-question-mark
-        UiIcon::MessageCircle => '\u{e11a}', // message-circle
-        UiIcon::Send => '\u{e156}',       // send
-        UiIcon::Hash => '\u{e0f3}',       // hash
-        UiIcon::Smile => '\u{e168}',      // smile
-        UiIcon::Users => '\u{e1a4}',      // users
-        UiIcon::Terminal => '\u{e20a}',   // square-terminal
+        UiIcon::Search => '\u{e151}',          // search
+        UiIcon::Clear => '\u{e1b2}',           // x
+        UiIcon::PrevDay => '\u{e06e}',         // chevron-left
+        UiIcon::NextDay => '\u{e06f}',         // chevron-right
+        UiIcon::SortDesc => '\u{e047}',        // arrow-down-wide-narrow
+        UiIcon::SortAsc => '\u{e04c}',         // arrow-up-narrow-wide
+        UiIcon::Clock => '\u{e087}',           // clock
+        UiIcon::Save => '\u{e14d}',            // save
+        UiIcon::Edit => '\u{e1f9}',            // pencil
+        UiIcon::Copy => '\u{e09e}',            // copy
+        UiIcon::Paste => '\u{e3ec}',           // clipboard-paste
+        UiIcon::Paperclip => '\u{e12d}',       // paperclip
+        UiIcon::Document => '\u{e0cc}',        // file-text
+        UiIcon::Picture => '\u{e0f6}',         // image
+        UiIcon::OpenExternal => '\u{e0b9}',    // external-link
+        UiIcon::Delete => '\u{e18e}',          // trash-2
+        UiIcon::FolderOpen => '\u{e247}',      // folder-open
+        UiIcon::PlusNew => '\u{e13d}',         // plus
+        UiIcon::Check => '\u{e06c}',           // check
+        UiIcon::Database => '\u{e0ad}',        // database
+        UiIcon::User => '\u{e19f}',            // user
+        UiIcon::Book => '\u{e05f}',            // book-open
+        UiIcon::Help => '\u{e602}',            // circle-question-mark
+        UiIcon::MessageCircle => '\u{e11a}',   // message-circle
+        UiIcon::Send => '\u{e156}',            // send
+        UiIcon::Hash => '\u{e0f3}',            // hash
+        UiIcon::Smile => '\u{e168}',           // smile
+        UiIcon::Users => '\u{e1a4}',           // users
+        UiIcon::Terminal => '\u{e20a}',        // square-terminal
     }
 }
 
@@ -127,17 +125,22 @@ fn ui_glyph(icon: UiIcon) -> char {
 fn ui_default_color(icon: UiIcon) -> Color32 {
     match icon {
         UiIcon::BrandSpark | UiIcon::Check => Color32::WHITE,
-        UiIcon::Today | UiIcon::ExportDay | UiIcon::Save | UiIcon::Picture
+        UiIcon::Today
+        | UiIcon::ExportDay
+        | UiIcon::Save
+        | UiIcon::Picture
         | UiIcon::OpenExternal => Color32::from_rgb(59, 130, 246),
         UiIcon::CalendarDays => Color32::from_rgb(245, 158, 11),
         UiIcon::Import | UiIcon::PlusNew => Color32::from_rgb(16, 185, 129),
         UiIcon::ExportAll | UiIcon::User | UiIcon::Help => Color32::from_rgb(99, 102, 241),
-        UiIcon::ExportZip | UiIcon::SidebarOverview | UiIcon::FolderOpen
-        | UiIcon::Edit => Color32::from_rgb(217, 119, 6),
+        UiIcon::ExportZip | UiIcon::SidebarOverview | UiIcon::FolderOpen | UiIcon::Edit => {
+            Color32::from_rgb(217, 119, 6)
+        }
         UiIcon::Refresh | UiIcon::Clock | UiIcon::Database => Color32::from_rgb(14, 165, 233),
         UiIcon::Settings | UiIcon::Document => Color32::from_rgb(148, 163, 184),
-        UiIcon::Search | UiIcon::SortDesc | UiIcon::SortAsc | UiIcon::Paperclip
-        | UiIcon::Book => Color32::from_rgb(100, 116, 139),
+        UiIcon::Search | UiIcon::SortDesc | UiIcon::SortAsc | UiIcon::Paperclip | UiIcon::Book => {
+            Color32::from_rgb(100, 116, 139)
+        }
         UiIcon::Clear => Color32::from_rgb(148, 163, 184),
         UiIcon::PrevDay | UiIcon::NextDay => Color32::from_rgb(96, 165, 250),
         UiIcon::Copy => Color32::from_rgb(2, 132, 199),
@@ -183,12 +186,7 @@ pub fn paint_symbol_icon(painter: &Painter, rect: Rect, symbol: &str) {
 }
 
 /// Paints a modern colored UI icon for toolbars, sidebars, buttons, and modals.
-pub fn paint_ui_icon(
-    painter: &Painter,
-    rect: Rect,
-    icon: UiIcon,
-    tint_override: Option<Color32>,
-) {
+pub fn paint_ui_icon(painter: &Painter, rect: Rect, icon: UiIcon, tint_override: Option<Color32>) {
     let color = tint_override.unwrap_or_else(|| ui_default_color(icon));
     draw_glyph(painter, rect, ui_glyph(icon), color);
 }

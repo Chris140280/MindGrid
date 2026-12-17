@@ -10,8 +10,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 /// API-Endpunkt für das neueste stabile Release.
-const RELEASES_API: &str =
-    "https://api.github.com/repos/Chris140280/MindGrid/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/Chris140280/MindGrid/releases/latest";
 
 /// HTTP-Timeout für die Abfrage.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -78,9 +77,7 @@ pub struct GhAsset {
 }
 
 /// Wählt aus den Release-Assets das Setup-Installationspaket aus.
-pub fn select_setup_asset(
-    assets: &[GhAsset],
-) -> Option<(String, u64)> {
+pub fn select_setup_asset(assets: &[GhAsset]) -> Option<(String, u64)> {
     assets
         .iter()
         .find(|a| a.name == SETUP_ASSET_NAME)
@@ -155,7 +152,9 @@ pub fn download_file(
     events: mpsc::Sender<DownloadEvent>,
 ) -> Result<u64, UpdateError> {
     let result = (|events: &mpsc::Sender<DownloadEvent>| -> Result<u64, UpdateError> {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(60))
+            .build();
         let response = agent
             .get(url)
             .set("User-Agent", "MindGrid-Update-Download")
@@ -192,7 +191,9 @@ pub fn download_file(
             .map_err(|e| UpdateError::Http(format!("Schreibfehler beim Download: {e}")))?;
         Ok(downloaded)
     })(&events);
-    let _ = events.send(DownloadEvent::Finished(result.clone().map_err(|e| e.to_string())));
+    let _ = events.send(DownloadEvent::Finished(
+        result.clone().map_err(|e| e.to_string()),
+    ));
     result
 }
 

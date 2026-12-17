@@ -1321,7 +1321,9 @@ impl NoteDb {
         if affected == 0 {
             let exists = self
                 .conn
-                .query_row("SELECT 1 FROM projects WHERE id = ?1", params![id], |_| Ok(()))
+                .query_row("SELECT 1 FROM projects WHERE id = ?1", params![id], |_| {
+                    Ok(())
+                })
                 .is_ok();
             return Err(Self::update_conflict_error(exists, "Projekt"));
         }
@@ -1369,6 +1371,7 @@ impl NoteDb {
     }
 
     /// Fügt einen Knoten hinzu und liefert die neue ID.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_node(
         &mut self,
         project_id: i64,
@@ -1411,7 +1414,11 @@ impl NoteDb {
         if affected == 0 {
             let exists = self
                 .conn
-                .query_row("SELECT 1 FROM mindmap_nodes WHERE id = ?1", params![id], |_| Ok(()))
+                .query_row(
+                    "SELECT 1 FROM mindmap_nodes WHERE id = ?1",
+                    params![id],
+                    |_| Ok(()),
+                )
                 .is_ok();
             return Err(Self::update_conflict_error(exists, "Knoten"));
         }
@@ -2289,7 +2296,15 @@ mod tests {
 
         // Kindknoten anlegen, Text mit optimistischer Sperre ändern
         let child_id = db
-            .insert_node(project_id, Some(root.id), "Kind", "#059669", 10.0, 20.0, "user2")
+            .insert_node(
+                project_id,
+                Some(root.id),
+                "Kind",
+                "#059669",
+                10.0,
+                20.0,
+                "user2",
+            )
             .expect("insert node");
         let child = &db.get_nodes_for_project(project_id).unwrap()[1];
         assert_eq!(child.parent_id, Some(root.id));
@@ -2299,10 +2314,13 @@ mod tests {
         db.update_node(child_id, "Umbenannt", "#059669", Some(&stale))
             .expect("update with lock");
         // Erneuter Versuch mit altem Zeitstempel → Konflikt
-        assert!(db.update_node(child_id, "Nochmal", "", Some(&stale)).is_err());
+        assert!(db
+            .update_node(child_id, "Nochmal", "", Some(&stale))
+            .is_err());
 
         // Position speichern
-        db.update_node_position(child_id, -5.5, 42.25).expect("position");
+        db.update_node_position(child_id, -5.5, 42.25)
+            .expect("position");
         let nodes = db.get_nodes_for_project(project_id).unwrap();
         let child = nodes.iter().find(|n| n.id == child_id).unwrap();
         assert!((child.pos_x - (-5.5)).abs() < f64::EPSILON);
