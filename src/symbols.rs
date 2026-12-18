@@ -18,8 +18,9 @@ use crate::models::SYMBOLS;
 
 /// Die wählbaren Symbol-Sets. `Modern` ist das bisherige Verhalten
 /// (farbige Vektor-Glyphen aus dem Icon-Font, siehe `icons.rs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SymbolSetId {
+    #[default]
     Modern,
     Emoji,
     Outline,
@@ -55,12 +56,6 @@ impl SymbolSetId {
     /// true = wird über SVG-Dateien gerendert (Textur-Cache in diesem Modul).
     pub fn is_svg(self) -> bool {
         !matches!(self, SymbolSetId::Modern | SymbolSetId::Emoji)
-    }
-}
-
-impl Default for SymbolSetId {
-    fn default() -> Self {
-        SymbolSetId::Modern
     }
 }
 
@@ -132,9 +127,11 @@ pub fn active_symbol_set() -> SymbolSetId {
     *ACTIVE_SET.read().unwrap()
 }
 
+/// Cache-Schlüssel: (Set, Slot, Farbe, Größe).
+type TexKey = (SymbolSetId, usize, Color32, u32);
+
 /// Textur-Cache: (Set, Slot, Farbe, Größe) -> Textur.
-static TEX_CACHE: OnceLock<Mutex<HashMap<(SymbolSetId, usize, Color32, u32), TextureHandle>>> =
-    OnceLock::new();
+static TEX_CACHE: OnceLock<Mutex<HashMap<TexKey, TextureHandle>>> = OnceLock::new();
 
 /// Rendert das Symbol eines Slots als Textur (vektorbasiert, daher in jeder
 /// Größe scharf). Ergebnis wird gecacht. `None` bei Nicht-SVG-Sets.
