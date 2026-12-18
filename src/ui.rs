@@ -2138,13 +2138,11 @@ impl MindGridApp {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Speichern")
-                                .strong()
-                                .color(p.text_on_accent),
+                            RichText::new("Speichern").strong().color(p.text_on_accent),
                         )
                         .fill(p.accent)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(RADIUS_BTN)),
                     )
                     .clicked()
                 {
