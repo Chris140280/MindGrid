@@ -152,6 +152,14 @@ pub struct ThemePalette {
     /// bei hellen Themes so weit abgedunkelt, dass der Kontrast >= 4.5:1
     /// bleibt (WCAG AA). Für Flächen (Badges, Balken) weiterhin `accent`.
     pub accent_text: Color32,
+    /// Text-/Icon-Farbe auf vollflächigem `accent` (Buttons, Badges):
+    /// Weiß oder Schwarz, je nachdem welcher Kontrast auf `accent` höher
+    /// ist — bei hellen Akzenten (z. B. Bernstein, Limette) Schwarz.
+    pub text_on_accent: Color32,
+    /// Text-/Icon-Farbe auf vollflächigem `danger` (Löschen-Buttons).
+    pub text_on_danger: Color32,
+    /// Text-/Icon-Farbe auf vollflächigem `success` (z. B. Checkbox-Haken).
+    pub text_on_success: Color32,
     pub accent_soft: Color32,
     pub accent_border: Color32,
     pub danger: Color32,
@@ -195,6 +203,18 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Wählt Weiß oder Schwarz — je nachdem, welche Textfarbe auf der
+/// farbigen Fläche `bg` den höheren WCAG-Kontrast erreicht. Für Text und
+/// Icons auf Akzent-/Danger-/Success-Flächen, damit helle Akzentfarben auf
+/// hellen Themes nicht zu weißem Text auf heller Fläche führen.
+pub fn contrasting_text_color(bg: Color32) -> Color32 {
+    if contrast_ratio(Color32::WHITE, bg) >= contrast_ratio(Color32::BLACK, bg) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
 /// Hellt eine Farbe Richtung Weiß auf (für dunkle Themes).
 fn lighten(c: Color32, amount: f32) -> Color32 {
     let mix = |v: u8| (v as f32 + (255.0 - v as f32) * amount).round() as u8;
@@ -207,13 +227,19 @@ fn darken(c: Color32, amount: f32) -> Color32 {
     Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
 }
 
-/// Liefert eine Variante von `accent`, die auf `background` mindestens
-/// `min_contrast` (WCAG AA für Fließtext: 4.5:1) erreicht. Dunkle Hintergründe
-/// werden durch Aufhellen gelöst, helle durch Abdunkeln.
-fn accent_for_contrast(accent: Color32, background: Color32, is_dark: bool) -> Color32 {
-    let mut color = accent;
+/// Liefert eine Variante von `color`, die auf `background` mindestens
+/// `min_contrast` erreicht (WCAG AA für Fließtext: 4.5:1, für Icons/Grafiken
+/// genügen 3:1). Dunkle Hintergründe werden durch Aufhellen gelöst, helle
+/// durch Abdunkeln.
+pub fn adjust_for_contrast(
+    color: Color32,
+    background: Color32,
+    is_dark: bool,
+    min_contrast: f32,
+) -> Color32 {
+    let mut color = color;
     for _ in 0..40 {
-        if contrast_ratio(color, background) >= 4.5 {
+        if contrast_ratio(color, background) >= min_contrast {
             return color;
         }
         color = if is_dark {
@@ -223,6 +249,23 @@ fn accent_for_contrast(accent: Color32, background: Color32, is_dark: bool) -> C
         };
     }
     color
+}
+
+/// Wie `adjust_for_contrast` mit WCAG-AA-Fließtextkontrast (4.5:1).
+fn accent_for_contrast(accent: Color32, background: Color32, is_dark: bool) -> Color32 {
+    adjust_for_contrast(accent, background, is_dark, 4.5)
+}
+
+/// Context-Key, unter dem `apply_theme` die aktive Palette im egui-Context
+/// ablegt, damit UI-Code ohne Paletten-Parameter theme-aware Farben wählen
+/// kann (z. B. Default-Icon-Farben in icons.rs).
+fn palette_ctx_id() -> egui::Id {
+    egui::Id::new("mindgrid_theme_palette")
+}
+
+/// Liest die von `apply_theme` hinterlegte aktive Palette aus dem egui-Context.
+pub fn palette_from_ctx(ctx: &egui::Context) -> Option<ThemePalette> {
+    ctx.data_mut(|d| d.get_temp(palette_ctx_id()))
 }
 
 /// Farbtabellen-Eintrag je Theme. Alle Farben als RGBA (unmultiplied), sodass
@@ -715,6 +758,9 @@ pub fn palette(theme: ThemeId, accent: AccentId) -> ThemePalette {
         text_muted: rgba(c.text_muted),
         accent: acc,
         accent_text: accent_for_contrast(acc, rgba(c.bg_card), c.is_dark),
+        text_on_accent: contrasting_text_color(acc),
+        text_on_danger: contrasting_text_color(danger),
+        text_on_success: contrasting_text_color(success),
         accent_soft: with_alpha(acc, c.accent_soft_alpha),
         accent_border: with_alpha(acc, c.accent_border_alpha),
         danger,
@@ -732,6 +778,7 @@ pub fn palette(theme: ThemeId, accent: AccentId) -> ThemePalette {
 
 pub fn apply_theme(ctx: &egui::Context, theme: ThemeId, accent: AccentId) -> ThemePalette {
     let p = palette(theme, accent);
+    ctx.data_mut(|d| d.insert_temp(palette_ctx_id(), p));
     let mut visuals = if p.is_dark {
         egui::Visuals::dark()
     } else {
@@ -768,7 +815,7 @@ pub fn apply_theme(ctx: &egui::Context, theme: ThemeId, accent: AccentId) -> The
     visuals.widgets.active.bg_fill = p.accent;
     visuals.widgets.active.weak_bg_fill = p.accent;
     visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, p.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, p.text_on_accent);
     visuals.widgets.active.corner_radius = CornerRadius::same(9);
 
     visuals.widgets.open.bg_fill = p.bg_hover;
@@ -852,6 +899,46 @@ mod tests {
                     "{theme:?}/{accent:?}: accent_text auf bg_card nur {accent_text:.2}:1"
                 );
             }
+        }
+    }
+
+    /// text_on_accent/danger/success müssen auf der jeweiligen Vollfläche
+    /// (accent/danger/success) WCAG-AA-Kontrast (4.5:1) erreichen — auch bei
+    /// hellen Akzenten auf hellen Themes.
+    #[test]
+    fn text_on_solid_fills_meet_wcag_contrast() {
+        for theme in ThemeId::ALL {
+            for accent in AccentId::ALL {
+                let p = palette(*theme, *accent);
+                for (fg, bg, name) in [
+                    (p.text_on_accent, p.accent, "text_on_accent"),
+                    (p.text_on_danger, p.danger, "text_on_danger"),
+                    (p.text_on_success, p.success, "text_on_success"),
+                ] {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme:?}/{accent:?}: {name} auf Vollfläche nur {ratio:.2}:1"
+                    );
+                    assert!(fg == Color32::WHITE || fg == Color32::BLACK);
+                }
+            }
+        }
+    }
+
+    /// adjust_for_contrast muss den Mindestkontrast erreichen (Icons 3:1,
+    /// Text 4.5:1) — auch Weiß auf Weiß (helles Theme) wird abgedunkelt.
+    #[test]
+    fn adjust_for_contrast_meets_minimum() {
+        for theme in ThemeId::ALL {
+            let p = palette(*theme, AccentId::Indigo);
+            let white_on_card = adjust_for_contrast(Color32::WHITE, p.bg_card, p.is_dark, 3.0);
+            assert!(contrast_ratio(white_on_card, p.bg_card) >= 3.0);
+            let text = adjust_for_contrast(Color32::WHITE, p.bg_card, p.is_dark, 4.5);
+            assert!(contrast_ratio(text, p.bg_card) >= 4.5);
+            // Bereits kontrastreiche Farbe bleibt unverändert.
+            let dark_text = adjust_for_contrast(p.text_primary, p.bg_card, p.is_dark, 3.0);
+            assert_eq!(dark_text, p.text_primary);
         }
     }
 

@@ -8,9 +8,15 @@
 //!
 //! Die öffentliche API (UiIcon, paint_ui_icon, paint_symbol_icon) ist
 //! identisch zur früheren handgezeichneten Variante; Farb-Überschreibungen
-//! über `tint_override` funktionieren unverändert.
+//! über `tint_override` funktionieren unverändert. Ohne `tint_override`
+//! werden die Default-Farben theme-abhängig aus der aktiven Palette
+//! (siehe `theme::apply_theme`) kontrastoptimiert.
 
 use eframe::egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Rect};
+
+use crate::theme::{
+    adjust_for_contrast, palette, palette_from_ctx, AccentId, ThemeId, ThemePalette,
+};
 
 /// Name der Icon-Font-Familie in egui.
 pub const ICON_FONT_FAMILY: &str = "lucide";
@@ -32,7 +38,7 @@ pub fn add_icon_font(fonts: &mut FontDefinitions) {
         .push("lucide".to_owned());
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiIcon {
     BrandSpark,
     Today,
@@ -73,6 +79,51 @@ pub enum UiIcon {
     Smile,
     Users,
     Terminal,
+}
+
+impl UiIcon {
+    #[cfg(test)]
+    pub const ALL: &'static [UiIcon] = &[
+        UiIcon::BrandSpark,
+        UiIcon::Today,
+        UiIcon::CalendarDays,
+        UiIcon::Import,
+        UiIcon::ExportDay,
+        UiIcon::ExportAll,
+        UiIcon::ExportZip,
+        UiIcon::Refresh,
+        UiIcon::Settings,
+        UiIcon::SidebarOverview,
+        UiIcon::Search,
+        UiIcon::Clear,
+        UiIcon::PrevDay,
+        UiIcon::NextDay,
+        UiIcon::SortDesc,
+        UiIcon::SortAsc,
+        UiIcon::Clock,
+        UiIcon::Save,
+        UiIcon::Edit,
+        UiIcon::Copy,
+        UiIcon::Paste,
+        UiIcon::Paperclip,
+        UiIcon::Document,
+        UiIcon::Picture,
+        UiIcon::OpenExternal,
+        UiIcon::Delete,
+        UiIcon::FolderOpen,
+        UiIcon::PlusNew,
+        UiIcon::Check,
+        UiIcon::Database,
+        UiIcon::User,
+        UiIcon::Book,
+        UiIcon::Help,
+        UiIcon::MessageCircle,
+        UiIcon::Send,
+        UiIcon::Hash,
+        UiIcon::Smile,
+        UiIcon::Users,
+        UiIcon::Terminal,
+    ];
 }
 
 /// Lucide-Codepoint je UI-Icon.
@@ -121,8 +172,17 @@ fn ui_glyph(icon: UiIcon) -> char {
 }
 
 /// Bisherige Farb-Identität je Icon (aus den handgezeichneten Varianten
-/// übernommen), damit die Oberfläche ihren Charakter behält.
-fn ui_default_color(icon: UiIcon) -> Color32 {
+/// übernommen), damit die Oberfläche ihren Charakter behält. Die Farbe wird
+/// anschließend theme-abhängig auf WCAG-Nicht-Text-Kontrast (3:1) gegen den
+/// Kartengrund gebracht — auf hellen Themes werden helle Töne (z. B. Grau,
+/// Bernstein) abgedunkelt, auf dunklen ggf. aufgehellt.
+fn ui_default_color(icon: UiIcon, p: &ThemePalette) -> Color32 {
+    let base = ui_base_color(icon);
+    adjust_for_contrast(base, p.bg_card, p.is_dark, 3.0)
+}
+
+/// Rohe Farb-Identität je Icon vor der Theme-Anpassung.
+fn ui_base_color(icon: UiIcon) -> Color32 {
     match icon {
         UiIcon::BrandSpark | UiIcon::Check => Color32::WHITE,
         UiIcon::Today
@@ -209,11 +269,61 @@ pub fn paint_symbol_icon(painter: &Painter, rect: Rect, symbol: &str, tint: Colo
         "🎯" => ('\u{e180}', Color32::from_rgb(239, 68, 68)),  // target
         _ => ('\u{e59a}', Color32::from_rgb(59, 130, 246)),    // notebook-pen
     };
+    // Theme-abhängig auf Kontrast gegen den Kartengrund bringen (helles
+    // Theme → abdunkeln), damit Symbole auf hellen Notizen lesbar bleiben.
+    let color = match palette_from_ctx(painter.ctx()) {
+        Some(p) => adjust_for_contrast(color, p.bg_card, p.is_dark, 3.0),
+        None => color,
+    };
     draw_glyph(painter, rect, glyph, color);
 }
 
 /// Paints a modern colored UI icon for toolbars, sidebars, buttons, and modals.
+/// Ohne `tint_override` wird die theme-abhängige Default-Farbe aus der
+/// aktiven Palette (im egui-Context von `apply_theme` hinterlegt) verwendet.
 pub fn paint_ui_icon(painter: &Painter, rect: Rect, icon: UiIcon, tint_override: Option<Color32>) {
-    let color = tint_override.unwrap_or_else(|| ui_default_color(icon));
+    let color = match tint_override {
+        Some(c) => c,
+        None => {
+            let p = palette_from_ctx(painter.ctx())
+                .unwrap_or_else(|| palette(ThemeId::Dark, AccentId::Indigo));
+            ui_default_color(icon, &p)
+        }
+    };
     draw_glyph(painter, rect, ui_glyph(icon), color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{contrast_ratio, ThemeId};
+
+    /// Default-Farben aller UI-Icons müssen auf dem Kartengrund jedes Themes
+    /// mindestens WCAG-Nicht-Text-Kontrast (3:1) erreichen — auch auf hellen
+    /// Themes, wo frühere Fixwerte (z. B. Grau 148,163,184 auf Weiß) durch-
+    /// schimmerten.
+    #[test]
+    fn default_icon_colors_meet_non_text_contrast_on_all_themes() {
+        for theme in ThemeId::ALL {
+            let p = palette(*theme, AccentId::Indigo);
+            for icon in UiIcon::ALL {
+                let c = ui_default_color(*icon, &p);
+                let ratio = contrast_ratio(c, p.bg_card);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme:?}: {icon:?} auf bg_card nur {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    /// UiIcon::ALL muss jede Variante genau einmal enthalten.
+    #[test]
+    fn icon_all_covers_every_variant() {
+        assert_eq!(UiIcon::ALL.len(), 39);
+        let mut seen = std::collections::HashSet::new();
+        for icon in UiIcon::ALL {
+            assert!(seen.insert(*icon), "doppelte Variante: {icon:?}");
+        }
+    }
 }

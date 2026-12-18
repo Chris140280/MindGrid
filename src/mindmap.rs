@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::icons::UiIcon;
 use crate::models::{MindmapNode, MindmapPresence, Project};
-use crate::theme::{ThemePalette, RADIUS_BTN};
+use crate::theme::{contrasting_text_color, ThemePalette, RADIUS_BTN};
 use crate::ui::{icon_button, icon_only_button, render_markdown_preview_colored, MindGridApp};
 
 /// Heartbeat-Intervall (Präsenz + Live-Neuladen der Knoten).
@@ -46,16 +46,14 @@ pub const NODE_COLORS: &[&str] = &[
 ];
 
 /// Hex-Farbe (`#rrggbb`) in eine egui-Farbe umwandeln; Fehler → Akzentfarbe.
-/// Textfarben für einen Knoten: auf gefärbten Knoten weiß, sonst Theme-Farben.
+/// Textfarben für einen Knoten: auf gefärbten Knoten kontrastreiche
+/// Schwarz-/Weiß-Variante der Knotenfarbe, sonst Theme-Farben.
 fn node_text_colors(node: &MindmapNode, p: &ThemePalette) -> (Color32, Color32, Color32) {
     if node.color.is_empty() {
         (p.text_primary, p.text_muted, p.accent_text)
     } else {
-        (
-            Color32::WHITE,
-            Color32::WHITE.gamma_multiply(0.8),
-            Color32::WHITE,
-        )
+        let fg = contrasting_text_color(parse_node_color(&node.color, p.accent));
+        (fg, fg.gamma_multiply(0.8), fg)
     }
 }
 
@@ -1210,7 +1208,7 @@ impl MindGridApp {
                         Align2::CENTER_CENTER,
                         initial,
                         FontId::proportional(9.0),
-                        Color32::WHITE,
+                        contrasting_text_color(color),
                     );
                 }
             }
@@ -1418,7 +1416,7 @@ impl MindGridApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Endgültig löschen").color(Color32::WHITE),
+                                RichText::new("Endgültig löschen").color(p.text_on_danger),
                             )
                             .fill(p.danger)
                             .corner_radius(CornerRadius::same(RADIUS_BTN)),
@@ -1472,7 +1470,7 @@ impl MindGridApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Endgültig löschen").color(Color32::WHITE),
+                                    RichText::new("Endgültig löschen").color(p.text_on_danger),
                                 )
                                 .fill(p.danger)
                                 .corner_radius(CornerRadius::same(RADIUS_BTN)),
@@ -1545,7 +1543,7 @@ impl MindGridApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Anlegen").color(Color32::WHITE))
+                            egui::Button::new(RichText::new("Anlegen").color(p.text_on_accent))
                                 .fill(p.accent)
                                 .corner_radius(CornerRadius::same(RADIUS_BTN)),
                         )
@@ -1606,7 +1604,7 @@ impl MindGridApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Speichern").color(Color32::WHITE))
+                            egui::Button::new(RichText::new("Speichern").color(p.text_on_accent))
                                 .fill(p.accent)
                                 .corner_radius(CornerRadius::same(RADIUS_BTN)),
                         )

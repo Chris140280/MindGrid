@@ -2137,8 +2137,12 @@ impl MindGridApp {
             ui.horizontal(|ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Speichern").strong())
-                            .fill(p.accent)
+                        egui::Button::new(
+                            RichText::new("Speichern")
+                                .strong()
+                                .color(p.text_on_accent),
+                        )
+                        .fill(p.accent)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(RADIUS_BTN)),
                     )
@@ -2675,7 +2679,7 @@ impl MindGridApp {
                         .corner_radius(CornerRadius::same(9))
                         .inner_margin(Margin::same(6))
                         .show(ui, |ui| {
-                            draw_ui_icon(ui, 20.0, UiIcon::BrandSpark, Some(Color32::WHITE));
+                            draw_ui_icon(ui, 20.0, UiIcon::BrandSpark, Some(p.text_on_accent));
                         });
                     ui.label(
                         RichText::new("MindGrid")
@@ -3599,7 +3603,7 @@ impl MindGridApp {
                     } else {
                         format!("{} Einträge", self.day_notes.len())
                     };
-                    render_pill(ui, &count_text, 13.0, p.accent, p.accent_soft, Some(p.accent_border));
+                    render_pill(ui, &count_text, 13.0, p.accent_text, p.accent_soft, Some(p.accent_border));
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let (sort_icon, sort_label) = if self.config.sort_newest_first {
@@ -4743,7 +4747,7 @@ impl MindGridApp {
                         RichText::new("Speichern")
                             .size(14.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(p.text_on_accent),
                     )
                     .fill(p.accent)
                     .corner_radius(CornerRadius::same(8))
@@ -5064,7 +5068,7 @@ impl MindGridApp {
                                                 egui::pos2(0.0, 0.0),
                                                 egui::pos2(1.0, 1.0),
                                             ),
-                                            Color32::WHITE,
+                                            p.accent_text,
                                         );
                                         let _ = size;
                                     }
@@ -5497,7 +5501,7 @@ impl MindGridApp {
                         RichText::new("Neuer Artikel")
                             .size(14.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(p.text_on_accent),
                     )
                     .fill(p.accent)
                     .corner_radius(CornerRadius::same(8))
@@ -5684,7 +5688,7 @@ impl MindGridApp {
                                     let day_galley = ui.painter().layout_no_wrap(
                                         date.day().to_string(),
                                         FontId::proportional(14.0),
-                                        if is_today { Color32::WHITE } else { day_col },
+                                        if is_today { p.text_on_accent } else { day_col },
                                     );
                                     if is_today {
                                         let badge_w = day_galley.size().x + 12.0;
@@ -5703,7 +5707,7 @@ impl MindGridApp {
                                                 badge.center().y - day_galley.size().y * 0.5,
                                             ),
                                             day_galley,
-                                            Color32::WHITE,
+                                            p.text_on_accent,
                                         );
                                     } else {
                                         ui.painter().galley(
@@ -6626,7 +6630,7 @@ impl MindGridApp {
                             let (col, bg) = if is_err {
                                 (p.danger, p.danger_soft)
                             } else {
-                                (p.accent, p.accent_soft)
+                                (p.accent_text, p.accent_soft)
                             };
                             render_pill(ui, &msg, 12.0, col, bg, None);
                             if is_err
@@ -8266,13 +8270,13 @@ pub(crate) fn primary_icon_button(
         p,
         icon,
         icon_size,
-        Some(Color32::WHITE),
+        Some(p.text_on_accent),
         label,
         p.accent,
         p.accent,
         Stroke::NONE,
-        Stroke::new(1.2_f32, Color32::WHITE),
-        Color32::WHITE,
+        Stroke::new(1.2_f32, p.text_on_accent),
+        p.text_on_accent,
         10,
     )
 }
@@ -8289,13 +8293,13 @@ fn danger_icon_button(
         p,
         icon,
         icon_size,
-        Some(Color32::WHITE),
+        Some(p.text_on_danger),
         label,
         p.danger,
         p.danger,
         Stroke::NONE,
-        Stroke::new(1.2_f32, Color32::WHITE),
-        Color32::WHITE,
+        Stroke::new(1.2_f32, p.text_on_danger),
+        p.text_on_danger,
         9,
     )
 }
@@ -8543,7 +8547,7 @@ fn sidebar_tree_row(
         let b_galley = ui.painter().layout_no_wrap(
             badge_text.to_string(),
             FontId::proportional(11.0),
-            Color32::WHITE,
+            p.text_on_accent,
         );
         let b_w = b_galley.size().x + 10.0;
         let b_rect = egui::Rect::from_min_size(
@@ -8558,7 +8562,7 @@ fn sidebar_tree_row(
                 b_rect.center().y - b_galley.size().y * 0.5,
             ),
             b_galley,
-            Color32::WHITE,
+            p.text_on_accent,
         );
     }
 
@@ -8833,7 +8837,7 @@ fn render_markdown_preview_impl(
                     ui.painter(),
                     box_rect.shrink(2.0),
                     UiIcon::Check,
-                    Some(Color32::WHITE),
+                    Some(p.text_on_success),
                 );
                 if interactive {
                     resp.widget_info(|| {
