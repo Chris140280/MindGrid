@@ -8565,11 +8565,45 @@ fn render_code_block(ui: &mut egui::Ui, code: &str, p: &ThemePalette) {
 
 /// Markdown-Preview inkl. klickbarer Todo-Checkboxen (`interactive = true`).
 /// Gibt die Indizes der angeklickten `[ ]`/`[x]`-Zeilen zurück.
-fn render_markdown_preview(
+pub(crate) fn render_markdown_preview(
     ui: &mut egui::Ui,
     content: &str,
     p: &ThemePalette,
     interactive: bool,
+) -> Vec<usize> {
+    render_markdown_preview_impl(
+        ui,
+        content,
+        p,
+        interactive,
+        p.text_primary,
+        p.text_muted,
+        p.accent_text,
+    )
+}
+
+/// Wie `render_markdown_preview`, aber mit eigenen Textfarben — z. B. weißer
+/// Text auf gefärbten Mindmap-Knoten.
+pub(crate) fn render_markdown_preview_colored(
+    ui: &mut egui::Ui,
+    content: &str,
+    p: &ThemePalette,
+    interactive: bool,
+    text: Color32,
+    muted: Color32,
+    accent_text: Color32,
+) -> Vec<usize> {
+    render_markdown_preview_impl(ui, content, p, interactive, text, muted, accent_text)
+}
+
+fn render_markdown_preview_impl(
+    ui: &mut egui::Ui,
+    content: &str,
+    p: &ThemePalette,
+    interactive: bool,
+    text: Color32,
+    muted: Color32,
+    accent_text: Color32,
 ) -> Vec<usize> {
     let body_size = ui.style().text_styles[&egui::TextStyle::Body].size;
     let mut in_code_block = false;
@@ -8596,11 +8630,11 @@ fn render_markdown_preview(
         if trimmed.trim() == "---" {
             ui.separator();
         } else if let Some(h1) = trimmed.strip_prefix("# ") {
-            ui.label(RichText::new(h1).size(18.5).strong().color(p.text_primary));
+            ui.label(RichText::new(h1).size(18.5).strong().color(text));
         } else if let Some(h2) = trimmed.strip_prefix("## ") {
-            ui.label(RichText::new(h2).size(16.0).strong().color(p.text_primary));
+            ui.label(RichText::new(h2).size(16.0).strong().color(text));
         } else if let Some(h3) = trimmed.strip_prefix("### ") {
-            ui.label(RichText::new(h3).size(14.5).strong().color(p.accent_text));
+            ui.label(RichText::new(h3).size(14.5).strong().color(accent_text));
         } else if let Some(todo) = trimmed
             .strip_prefix("- [ ] ")
             .or_else(|| trimmed.strip_prefix("[ ] "))
@@ -8642,7 +8676,7 @@ fn render_markdown_preview(
                     "",
                     todo,
                     p,
-                    p.text_primary,
+                    text,
                     body_size,
                     false,
                     &egui::FontFamily::Proportional,
@@ -8688,7 +8722,7 @@ fn render_markdown_preview(
                     "",
                     done,
                     p,
-                    p.text_muted,
+                    muted,
                     body_size,
                     true,
                     &egui::FontFamily::Proportional,
@@ -8703,7 +8737,7 @@ fn render_markdown_preview(
                 "•  ",
                 item,
                 p,
-                p.text_primary,
+                text,
                 body_size,
                 false,
                 &egui::FontFamily::Proportional,
@@ -8714,7 +8748,7 @@ fn render_markdown_preview(
                 "",
                 line,
                 p,
-                p.text_primary,
+                text,
                 body_size,
                 false,
                 &egui::FontFamily::Proportional,

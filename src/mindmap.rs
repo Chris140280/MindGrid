@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crate::icons::UiIcon;
 use crate::models::{MindmapNode, MindmapPresence, Project};
 use crate::theme::{ThemePalette, RADIUS_BTN};
-use crate::ui::{icon_button, icon_only_button, MindGridApp};
+use crate::ui::{icon_button, icon_only_button, render_markdown_preview_colored, MindGridApp};
 
 /// Heartbeat-Intervall (Präsenz + Live-Neuladen der Knoten).
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -33,6 +33,8 @@ const MAX_ZOOM: f32 = 2.5;
 const NODE_MIN_WIDTH: f32 = 90.0;
 const NODE_MAX_TEXT_WIDTH: f32 = 230.0;
 const NODE_PADDING: Vec2 = Vec2::new(16.0, 11.0);
+/// Schriftgröße des Knoten-Textes (etwas kompakter als der Notiz-Body).
+const NODE_FONT_SIZE: f32 = 13.0;
 /// Abstand beim Anlegen neuer Kindknoten.
 const NEW_CHILD_OFFSET: Vec2 = Vec2::new(300.0, 0.0);
 const NEW_SIBLING_OFFSET: Vec2 = Vec2::new(0.0, 80.0);
@@ -44,6 +46,45 @@ pub const NODE_COLORS: &[&str] = &[
 ];
 
 /// Hex-Farbe (`#rrggbb`) in eine egui-Farbe umwandeln; Fehler → Akzentfarbe.
+/// Textfarben für einen Knoten: auf gefärbten Knoten weiß, sonst Theme-Farben.
+fn node_text_colors(node: &MindmapNode, p: &ThemePalette) -> (Color32, Color32, Color32) {
+    if node.color.is_empty() {
+        (p.text_primary, p.text_muted, p.accent_text)
+    } else {
+        (
+            Color32::WHITE,
+            Color32::WHITE.gamma_multiply(0.8),
+            Color32::WHITE,
+        )
+    }
+}
+
+/// Rendert den Markdown-Inhalt eines Knotens in ein Child-UI. Der Knotentext
+/// wird etwas kompakter gesetzt als der Notiz-Body.
+fn render_node_markdown(
+    ui: &mut egui::Ui,
+    text: &str,
+    p: &ThemePalette,
+    text_color: Color32,
+    muted: Color32,
+    accent_text: Color32,
+) {
+    ui.set_max_width(NODE_MAX_TEXT_WIDTH);
+    ui.style_mut().text_styles.insert(
+        egui::TextStyle::Body,
+        FontId::new(NODE_FONT_SIZE, egui::FontFamily::Proportional),
+    );
+    render_markdown_preview_colored(
+        ui,
+        if text.is_empty() { " " } else { text },
+        p,
+        false,
+        text_color,
+        muted,
+        accent_text,
+    );
+}
+
 fn parse_node_color(hex: &str, accent: Color32) -> Color32 {
     let hex = hex.trim();
     // Slicing nur für reines ASCII — `len()` zählt Bytes, und der Wert kommt
@@ -1013,29 +1054,30 @@ impl MindGridApp {
         let pan = self.mindmap.pan;
 
         // --- Layout-Pass: Knotenrechtecke berechnen (Weltkoordinaten).
+        // Die Größe ergibt sich aus dem gerenderten Markdown-Inhalt; der
+        // Inhalt wird hier gemessen und im Zeichen-Pass erneut gezeichnet
+        // (dort malt das Knoten-Rechteck darüber).
         let mut rects: HashMap<i64, Rect> = HashMap::new();
+        let mut content_sizes: HashMap<i64, Vec2> = HashMap::new();
         for node in &self.mindmap.nodes {
-            let font = FontId::proportional(14.0);
-            let text_color = p.text_primary;
-            let galley = ui.ctx().fonts(|f| {
-                f.layout(
-                    if node.text.is_empty() {
-                        " ".to_string()
-                    } else {
-                        node.text.clone()
-                    },
-                    font,
-                    text_color,
-                    NODE_MAX_TEXT_WIDTH,
-                )
-            });
-            let size = Vec2::new(
-                galley.size().x + NODE_PADDING.x * 2.0,
-                galley.size().y + NODE_PADDING.y * 2.0,
-            )
-            .max(Vec2::new(NODE_MIN_WIDTH, 34.0));
-            let center_world = Pos2::new(node.pos_x as f32, node.pos_y as f32);
-            let center_screen = to_screen(center_world, pan, zoom);
+            let (text, muted, accent_text) = node_text_colors(node, p);
+            let center_screen =
+                to_screen(Pos2::new(node.pos_x as f32, node.pos_y as f32), pan, zoom);
+            let mut content = Vec2::new(1.0, 1.0);
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(
+                        center_screen,
+                        Vec2::new(NODE_MAX_TEXT_WIDTH, 4000.0),
+                    ))
+                    .sense(Sense::hover()),
+                |ui| {
+                    render_node_markdown(ui, &node.text, p, text, muted, accent_text);
+                    content = ui.min_rect().size();
+                },
+            );
+            let size = (content + NODE_PADDING * 2.0).max(Vec2::new(NODE_MIN_WIDTH, 34.0));
+            content_sizes.insert(node.id, content);
             rects.insert(node.id, Rect::from_center_size(center_screen, size));
         }
         self.mindmap.node_rects = rects.clone();
@@ -1111,33 +1153,22 @@ impl MindGridApp {
                 egui::StrokeKind::Inside,
             );
 
-            // Textfarbe: bei gefärbten Knoten weiß, sonst Textfarbe des Themes.
-            let text_color = if node.color.is_empty() {
-                p.text_primary
-            } else {
-                Color32::WHITE
-            };
-            let font = FontId::proportional(14.0);
-            let galley = ui.ctx().fonts(|f| {
-                f.layout(
-                    if node.text.is_empty() {
-                        " ".to_string()
-                    } else {
-                        node.text.clone()
-                    },
-                    font,
-                    text_color,
-                    NODE_MAX_TEXT_WIDTH,
-                )
-            });
-            painter.galley(
-                Pos2::new(
+            // Markdown-Inhalt des Knotens (Größe aus dem Layout-Pass).
+            if let Some(content) = content_sizes.get(&node.id) {
+                let (text, muted, accent_text) = node_text_colors(node, p);
+                let text_origin = Pos2::new(
                     rect.left() + NODE_PADDING.x,
-                    rect.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                text_color,
-            );
+                    rect.center().y - content.y * 0.5,
+                );
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(text_origin, *content))
+                        .sense(Sense::hover()),
+                    |ui| {
+                        render_node_markdown(ui, &node.text, p, text, muted, accent_text);
+                    },
+                );
+            }
 
             // Bearbeitungspunkt für Knoten, die andere Nutzer offen haben.
             for presence in &self.mindmap.presence {

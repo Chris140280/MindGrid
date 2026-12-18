@@ -15,6 +15,14 @@ pub enum ThemeId {
     SolarizedLight,
     Transparent,
     TransparentLight,
+    GruvboxDark,
+    GruvboxLight,
+    SolarizedDark,
+    OneDark,
+    Monokai,
+    RosePine,
+    Everforest,
+    GitHubLight,
 }
 
 impl ThemeId {
@@ -29,6 +37,14 @@ impl ThemeId {
         ThemeId::SolarizedLight,
         ThemeId::Transparent,
         ThemeId::TransparentLight,
+        ThemeId::GruvboxDark,
+        ThemeId::GruvboxLight,
+        ThemeId::SolarizedDark,
+        ThemeId::OneDark,
+        ThemeId::Monokai,
+        ThemeId::RosePine,
+        ThemeId::Everforest,
+        ThemeId::GitHubLight,
     ];
 
     pub fn label(self) -> &'static str {
@@ -43,6 +59,14 @@ impl ThemeId {
             ThemeId::SolarizedLight => "Solarized Light",
             ThemeId::Transparent => "Transparent (Dunkel)",
             ThemeId::TransparentLight => "Transparent (Hell)",
+            ThemeId::GruvboxDark => "Gruvbox (Dunkel)",
+            ThemeId::GruvboxLight => "Gruvbox (Hell)",
+            ThemeId::SolarizedDark => "Solarized Dark",
+            ThemeId::OneDark => "One Dark",
+            ThemeId::Monokai => "Monokai",
+            ThemeId::RosePine => "Rosé Pine",
+            ThemeId::Everforest => "Everforest",
+            ThemeId::GitHubLight => "GitHub (Hell)",
         }
     }
 }
@@ -54,6 +78,12 @@ pub enum AccentId {
     Amber,
     Rose,
     Sky,
+    Teal,
+    Orange,
+    Fuchsia,
+    Lime,
+    Red,
+    Cyan,
 }
 
 impl AccentId {
@@ -63,6 +93,12 @@ impl AccentId {
         AccentId::Amber,
         AccentId::Rose,
         AccentId::Sky,
+        AccentId::Teal,
+        AccentId::Orange,
+        AccentId::Fuchsia,
+        AccentId::Lime,
+        AccentId::Red,
+        AccentId::Cyan,
     ];
 
     pub fn label(self) -> &'static str {
@@ -72,6 +108,12 @@ impl AccentId {
             AccentId::Amber => "Bernstein",
             AccentId::Rose => "Rose",
             AccentId::Sky => "Himmelblau",
+            AccentId::Teal => "Teal",
+            AccentId::Orange => "Orange",
+            AccentId::Fuchsia => "Fuchsia",
+            AccentId::Lime => "Limette",
+            AccentId::Red => "Rot",
+            AccentId::Cyan => "Cyan",
         }
     }
 
@@ -82,6 +124,12 @@ impl AccentId {
             AccentId::Amber => Color32::from_rgb(245, 158, 11),
             AccentId::Rose => Color32::from_rgb(244, 63, 94),
             AccentId::Sky => Color32::from_rgb(14, 165, 233),
+            AccentId::Teal => Color32::from_rgb(20, 184, 166),
+            AccentId::Orange => Color32::from_rgb(249, 115, 22),
+            AccentId::Fuchsia => Color32::from_rgb(217, 70, 239),
+            AccentId::Lime => Color32::from_rgb(132, 204, 22),
+            AccentId::Red => Color32::from_rgb(239, 68, 68),
+            AccentId::Cyan => Color32::from_rgb(6, 182, 212),
         }
     }
 }
@@ -216,10 +264,18 @@ fn theme_table_index(theme: ThemeId) -> usize {
         ThemeId::SolarizedLight => 7,
         ThemeId::Transparent => 8,
         ThemeId::TransparentLight => 9,
+        ThemeId::GruvboxDark => 10,
+        ThemeId::GruvboxLight => 11,
+        ThemeId::SolarizedDark => 12,
+        ThemeId::OneDark => 13,
+        ThemeId::Monokai => 14,
+        ThemeId::RosePine => 15,
+        ThemeId::Everforest => 16,
+        ThemeId::GitHubLight => 17,
     }
 }
 
-const THEME_COLORS: [ThemeColors; 10] = [
+const THEME_COLORS: [ThemeColors; 18] = [
     // Dark
     ThemeColors {
         is_dark: true,
@@ -453,6 +509,190 @@ const THEME_COLORS: [ThemeColors; 10] = [
         shadow_blur: 14,
         shadow_alpha: 28,
     },
+    // Gruvbox Dark
+    ThemeColors {
+        is_dark: true,
+        bg_main: [40, 40, 40, 255],
+        bg_sidebar: [50, 48, 47, 255],
+        bg_card: [60, 56, 54, 255],
+        bg_elevated: [80, 73, 69, 255],
+        bg_input: [29, 32, 33, 255],
+        bg_hover: [102, 92, 84, 255],
+        border: [124, 111, 100, 255],
+        border_subtle: [80, 73, 69, 255],
+        text_primary: [235, 219, 178, 255],
+        text_muted: [168, 153, 132, 255],
+        danger: [251, 73, 52, 255],
+        success: [184, 187, 38, 255],
+        accent_soft_alpha: 42,
+        accent_border_alpha: 130,
+        danger_soft_alpha: 36,
+        success_soft_alpha: 32,
+        shadow_offset: [0, 6],
+        shadow_blur: 18,
+        shadow_alpha: 75,
+    },
+    // Gruvbox Light
+    ThemeColors {
+        is_dark: false,
+        bg_main: [251, 241, 199, 255],
+        bg_sidebar: [242, 229, 188, 255],
+        bg_card: [255, 248, 225, 255],
+        bg_elevated: [255, 253, 244, 255],
+        bg_input: [237, 224, 189, 255],
+        bg_hover: [229, 213, 168, 255],
+        border: [213, 196, 161, 255],
+        border_subtle: [232, 220, 189, 255],
+        text_primary: [60, 56, 54, 255],
+        text_muted: [107, 95, 82, 255],
+        danger: [204, 36, 29, 255],
+        success: [152, 151, 26, 255],
+        accent_soft_alpha: 28,
+        accent_border_alpha: 110,
+        danger_soft_alpha: 26,
+        success_soft_alpha: 26,
+        shadow_offset: [0, 4],
+        shadow_blur: 14,
+        shadow_alpha: 18,
+    },
+    // Solarized Dark
+    ThemeColors {
+        is_dark: true,
+        bg_main: [0, 43, 54, 255],
+        bg_sidebar: [7, 54, 66, 255],
+        bg_card: [11, 58, 71, 255],
+        bg_elevated: [17, 75, 95, 255],
+        bg_input: [0, 33, 42, 255],
+        bg_hover: [21, 94, 117, 255],
+        border: [58, 125, 140, 255],
+        border_subtle: [29, 82, 96, 255],
+        text_primary: [131, 148, 150, 255],
+        text_muted: [147, 161, 161, 255],
+        danger: [220, 50, 47, 255],
+        success: [133, 153, 0, 255],
+        accent_soft_alpha: 44,
+        accent_border_alpha: 130,
+        danger_soft_alpha: 36,
+        success_soft_alpha: 32,
+        shadow_offset: [0, 6],
+        shadow_blur: 18,
+        shadow_alpha: 70,
+    },
+    // One Dark
+    ThemeColors {
+        is_dark: true,
+        bg_main: [40, 44, 52, 255],
+        bg_sidebar: [33, 37, 43, 255],
+        bg_card: [46, 50, 60, 255],
+        bg_elevated: [58, 63, 75, 255],
+        bg_input: [27, 31, 36, 255],
+        bg_hover: [75, 82, 99, 255],
+        border: [92, 99, 112, 255],
+        border_subtle: [75, 82, 99, 255],
+        text_primary: [171, 178, 191, 255],
+        text_muted: [157, 165, 180, 255],
+        danger: [224, 108, 117, 255],
+        success: [152, 195, 121, 255],
+        accent_soft_alpha: 42,
+        accent_border_alpha: 130,
+        danger_soft_alpha: 36,
+        success_soft_alpha: 32,
+        shadow_offset: [0, 6],
+        shadow_blur: 18,
+        shadow_alpha: 75,
+    },
+    // Monokai
+    ThemeColors {
+        is_dark: true,
+        bg_main: [39, 40, 34, 255],
+        bg_sidebar: [46, 47, 41, 255],
+        bg_card: [56, 56, 48, 255],
+        bg_elevated: [73, 73, 63, 255],
+        bg_input: [30, 31, 26, 255],
+        bg_hover: [90, 91, 77, 255],
+        border: [117, 113, 94, 255],
+        border_subtle: [90, 91, 77, 255],
+        text_primary: [248, 248, 242, 255],
+        text_muted: [166, 166, 141, 255],
+        danger: [249, 38, 114, 255],
+        success: [166, 226, 46, 255],
+        accent_soft_alpha: 44,
+        accent_border_alpha: 135,
+        danger_soft_alpha: 38,
+        success_soft_alpha: 34,
+        shadow_offset: [0, 6],
+        shadow_blur: 18,
+        shadow_alpha: 75,
+    },
+    // Rosé Pine
+    ThemeColors {
+        is_dark: true,
+        bg_main: [25, 23, 36, 255],
+        bg_sidebar: [31, 29, 46, 255],
+        bg_card: [38, 35, 58, 255],
+        bg_elevated: [50, 47, 71, 255],
+        bg_input: [20, 18, 31, 255],
+        bg_hover: [64, 61, 92, 255],
+        border: [82, 79, 114, 255],
+        border_subtle: [64, 61, 92, 255],
+        text_primary: [224, 222, 244, 255],
+        text_muted: [144, 140, 170, 255],
+        danger: [235, 111, 146, 255],
+        success: [156, 207, 216, 255],
+        accent_soft_alpha: 44,
+        accent_border_alpha: 130,
+        danger_soft_alpha: 36,
+        success_soft_alpha: 32,
+        shadow_offset: [0, 6],
+        shadow_blur: 18,
+        shadow_alpha: 70,
+    },
+    // Everforest
+    ThemeColors {
+        is_dark: true,
+        bg_main: [45, 53, 59, 255],
+        bg_sidebar: [52, 63, 68, 255],
+        bg_card: [61, 72, 77, 255],
+        bg_elevated: [74, 85, 91, 255],
+        bg_input: [39, 46, 51, 255],
+        bg_hover: [86, 99, 90, 255],
+        border: [122, 132, 120, 255],
+        border_subtle: [86, 99, 90, 255],
+        text_primary: [211, 198, 170, 255],
+        text_muted: [167, 176, 171, 255],
+        danger: [230, 126, 128, 255],
+        success: [167, 192, 128, 255],
+        accent_soft_alpha: 44,
+        accent_border_alpha: 130,
+        danger_soft_alpha: 36,
+        success_soft_alpha: 32,
+        shadow_offset: [0, 6],
+        shadow_blur: 16,
+        shadow_alpha: 65,
+    },
+    // GitHub Light
+    ThemeColors {
+        is_dark: false,
+        bg_main: [246, 248, 250, 255],
+        bg_sidebar: [255, 255, 255, 255],
+        bg_card: [255, 255, 255, 255],
+        bg_elevated: [255, 255, 255, 255],
+        bg_input: [240, 242, 245, 255],
+        bg_hover: [234, 238, 242, 255],
+        border: [209, 217, 224, 255],
+        border_subtle: [227, 232, 238, 255],
+        text_primary: [31, 35, 40, 255],
+        text_muted: [89, 99, 110, 255],
+        danger: [209, 36, 47, 255],
+        success: [26, 127, 55, 255],
+        accent_soft_alpha: 28,
+        accent_border_alpha: 110,
+        danger_soft_alpha: 26,
+        success_soft_alpha: 26,
+        shadow_offset: [0, 4],
+        shadow_blur: 14,
+        shadow_alpha: 18,
+    },
 ];
 
 pub fn palette(theme: ThemeId, accent: AccentId) -> ThemePalette {
@@ -582,7 +822,7 @@ mod tests {
     #[test]
     fn table_index_covers_all_themes() {
         assert_eq!(THEME_COLORS.len(), ThemeId::ALL.len());
-        let mut seen = [false; 10];
+        let mut seen = vec![false; THEME_COLORS.len()];
         for theme in ThemeId::ALL {
             let idx = theme_table_index(*theme);
             assert!(idx < THEME_COLORS.len());
