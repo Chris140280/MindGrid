@@ -164,8 +164,35 @@ fn draw_glyph(painter: &Painter, rect: Rect, glyph: char, color: Color32) {
     );
 }
 
-/// Paints a modern multi-colored vector icon for any of the 12 MindGrid note symbols.
-pub fn paint_symbol_icon(painter: &Painter, rect: Rect, symbol: &str) {
+/// Paints a note symbol according to the active symbol set (`symbols.rs`):
+/// Modern = colored Lucide glyphs, Emoji = system emoji font, Outline/Filled
+/// = embedded SVG icons tinted with `tint` (sharp at any size).
+pub fn paint_symbol_icon(painter: &Painter, rect: Rect, symbol: &str, tint: Color32) {
+    use crate::symbols::{active_symbol_set, symbol_texture, SymbolSetId};
+    let set = active_symbol_set();
+    if set.is_svg() {
+        let px = (rect.width().min(rect.height()).max(8.0) * 2.0).round() as u32;
+        if let Some(tex) = symbol_texture(painter.ctx(), set, symbol, tint, px) {
+            painter.image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(eframe::egui::pos2(0.0, 0.0), eframe::egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            return;
+        }
+    }
+    if set == SymbolSetId::Emoji {
+        let side = rect.width().min(rect.height());
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            symbol.trim_end_matches('\u{fe0f}').to_string(),
+            FontId::new(side * 0.9, FontFamily::Proportional),
+            Color32::WHITE,
+        );
+        return;
+    }
     // Variation Selector U+FE0F optional: "⚠" und "⚠️" sind dasselbe Symbol.
     let (glyph, color) = match symbol.trim_end_matches('\u{fe0f}') {
         "📝" => ('\u{e59a}', Color32::from_rgb(59, 130, 246)), // notebook-pen

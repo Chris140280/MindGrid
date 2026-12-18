@@ -14,6 +14,7 @@ mod mindmap;
 mod models;
 #[cfg(test)]
 mod repro_tests;
+mod symbols;
 mod terminal;
 mod terminal_ui;
 mod theme;

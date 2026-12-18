@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::symbols::SymbolSetId;
 use crate::theme::{AccentId, ThemeId};
 
 /// Sortierrichtung der chronologischen Übersicht (Jahr → Monat → Tag).
@@ -248,6 +249,9 @@ pub struct AppConfig {
     pub theme: ThemeId,
     #[serde(default = "default_accent")]
     pub accent: AccentId,
+    /// Darstellung der Notiz-Symbole (Emoji oder Vektor-Set).
+    #[serde(default)]
+    pub symbol_set: SymbolSetId,
     #[serde(default)]
     pub sort_newest_first: bool,
     #[serde(default)]
@@ -295,6 +299,7 @@ impl Default for AppConfig {
             db_path: default_db_path(),
             theme: default_theme(),
             accent: default_accent(),
+            symbol_set: SymbolSetId::default(),
             sort_newest_first: false,
             overview_sort: OverviewSort::default(),
             search_sort: SearchSort::default(),

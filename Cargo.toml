@@ -1,6 +1,6 @@
 [package]
 name = "mindgrid"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 authors = ["CHFDev (Christian Franke)"]
 description = "MindGrid – Modernes Open-Source-Notizprogramm für Windows 11 (x64) mit täglichen Notizen, Datums-Hierarchie, Theming, Symbolen, Markdown-Import/Export und Netzlaufwerk-SQLite-Datenbank."
@@ -24,6 +24,9 @@ getrandom = "0.2"
 base64 = "0.22"
 alacritty_terminal = "0.25"
 portable-pty = "0.8"
+resvg = "0.45"
+usvg = "0.45"
+tiny-skia = "0.11"
 
 [profile.release]
 opt-level = 3

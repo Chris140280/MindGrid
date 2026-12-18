@@ -28,6 +28,7 @@ use crate::models::{
     german_month_name, german_weekday_name, Appointment, Article, ArticleSummary, Attachment,
     AttachmentKind, DaySummary, Note, SYMBOLS,
 };
+use crate::symbols::SymbolSetId;
 use crate::theme::{
     apply_theme, AccentId, ThemeId, ThemePalette, BTN_MIN_SIZE, FONT_PANEL_HEADING, FONT_TREE_ROW,
     FONT_TREE_ROW_SUB, RADIUS_BTN, RADIUS_BTN_SMALL,
@@ -2959,11 +2960,18 @@ impl MindGridApp {
 
                 // Symbolfilter als Dropdown
                 let mut filter_changed = false;
+                let svg_set = crate::symbols::active_symbol_set().is_svg();
                 let current_label = self
                     .symbol_filter
                     .as_deref()
                     .and_then(|icon| SYMBOLS.iter().find(|s| s.icon == icon))
-                    .map(|s| format!("{} {}", s.icon, s.label))
+                    .map(|s| {
+                        if svg_set {
+                            s.label.to_string()
+                        } else {
+                            format!("{} {}", s.icon, s.label)
+                        }
+                    })
                     .unwrap_or_else(|| "Alle Symbole".to_string());
                 Frame::new()
                     .fill(p.bg_input)
@@ -2985,13 +2993,44 @@ impl MindGridApp {
                                 ui.separator();
                                 for sym in SYMBOLS {
                                     let active = self.symbol_filter.as_deref() == Some(sym.icon);
-                                    if ui
-                                        .selectable_label(
-                                            active,
-                                            format!("{} {}", sym.icon, sym.label),
-                                        )
-                                        .clicked()
-                                    {
+                                    // Zeile mit vertikal zentriertem Symbol + Label:
+                                    // Symbol und Text als ein String würden über eine
+                                    // gemeinsame Baseline laufen und versetzt wirken.
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 24.0),
+                                        Sense::click(),
+                                    );
+                                    if active {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(6),
+                                            p.accent_soft,
+                                        );
+                                    } else if response.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(6),
+                                            p.bg_hover,
+                                        );
+                                    }
+                                    ui.allocate_new_ui(
+                                        egui::UiBuilder::new()
+                                            .max_rect(rect.shrink2(Vec2::new(8.0, 0.0)))
+                                            .layout(egui::Layout::left_to_right(
+                                                egui::Align::Center,
+                                            ))
+                                            .sense(Sense::hover()),
+                                        |ui| {
+                                            draw_inline_symbol(ui, p, sym.icon, 14.0);
+                                            ui.add_space(8.0);
+                                            let mut label = RichText::new(sym.label).size(13.5);
+                                            if active {
+                                                label = label.strong().color(p.accent_text);
+                                            }
+                                            ui.label(label);
+                                        },
+                                    );
+                                    if response.clicked() {
                                         if active {
                                             self.symbol_filter = None;
                                         } else {
@@ -3123,7 +3162,7 @@ impl MindGridApp {
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.horizontal(|ui| {
-                                            draw_symbol_icon(ui, 24.0, &note.symbol);
+                                            draw_symbol_icon(ui, p, 24.0, &note.symbol);
                                             ui.vertical(|ui| {
                                                 ui.label(
                                                     RichText::new(format!(
@@ -3628,7 +3667,7 @@ impl MindGridApp {
                                 .inner_margin(Margin::symmetric(10, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        draw_symbol_icon(ui, 21.0, &self.new_symbol);
+                                        draw_symbol_icon(ui, p, 21.0, &self.new_symbol);
                                         ui.label(
                                             RichText::new(symbol_label(&self.new_symbol))
                                                 .size(13.0)
@@ -3857,7 +3896,7 @@ impl MindGridApp {
                                             .corner_radius(CornerRadius::same(20))
                                             .inner_margin(Margin::same(18))
                                             .show(ui, |ui| {
-                                                draw_symbol_icon(ui, 48.0, "📝");
+                                                draw_symbol_icon(ui, p, 48.0, "📝");
                                             });
                                         ui.add_space(16.0);
                                         ui.label(
@@ -3924,7 +3963,7 @@ impl MindGridApp {
                                             badge_rect.center(),
                                             Vec2::splat(23.0),
                                         );
-                                        paint_symbol_icon(ui.painter(), icon_rect, &note.symbol);
+                                        paint_symbol_icon(ui.painter(), icon_rect, &note.symbol, p.accent_text);
 
                                         ui.add_space(6.0);
 
@@ -4985,16 +5024,53 @@ impl MindGridApp {
                         .spacing([4.0, 4.0])
                         .show(ui, |ui| {
                             for sym in SYMBOLS {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(sym.icon).size(16.0))
-                                            .fill(p.bg_card)
-                                            .corner_radius(CornerRadius::same(6))
-                                            .min_size(egui::vec2(30.0, 28.0)),
+                                let set = crate::symbols::active_symbol_set();
+                                let tex = if set.is_svg() {
+                                    crate::symbols::symbol_texture(
+                                        ui.ctx(),
+                                        set,
+                                        sym.icon,
+                                        p.accent_text,
+                                        32,
                                     )
-                                    .on_hover_text(sym.label)
-                                    .clicked()
-                                {
+                                } else {
+                                    None
+                                };
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(30.0, 28.0),
+                                    Sense::click(),
+                                );
+                                let fill = if resp.hovered() {
+                                    p.bg_hover
+                                } else {
+                                    p.bg_card
+                                };
+                                ui.painter().rect(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    fill,
+                                    Stroke::new(1.0_f32, p.border_subtle),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let icon_rect =
+                                    Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+                                match tex {
+                                    Some(t) => {
+                                        let size = t.size();
+                                        ui.painter().image(
+                                            t.id(),
+                                            icon_rect,
+                                            Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                        let _ = size;
+                                    }
+                                    None => paint_symbol_icon(ui.painter(), icon_rect, sym.icon, p.accent_text),
+                                }
+                                if resp.on_hover_text(sym.label).clicked() {
                                     insert_symbol = Some(sym.icon);
                                 }
                             }
@@ -6051,7 +6127,7 @@ impl MindGridApp {
                                 .inner_margin(Margin::same(12))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        draw_symbol_icon(ui, 18.0, &note.symbol);
+                                        draw_symbol_icon(ui, p, 18.0, &note.symbol);
                                         ui.label(
                                             RichText::new(
                                                 note.note_time.format("%H:%M").to_string(),
@@ -7213,6 +7289,33 @@ impl MindGridApp {
                                 }
                             }
                         });
+                        ui.add_space(10.0);
+                        ui.label("Symbol-Set:");
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("settings_symbol_set_combo")
+                                .selected_text(self.config.symbol_set.label())
+                                .width(180.0)
+                                .show_ui(ui, |ui| {
+                                    for &s in SymbolSetId::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.config.symbol_set,
+                                                s,
+                                                s.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            crate::symbols::set_active_symbol_set(s);
+                                            design_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.add_space(10.0);
+                            for sym in SYMBOLS.iter().take(3) {
+                                draw_symbol_icon(ui, p, 18.0, sym.icon);
+                            }
+                        });
                         if design_changed {
                             self.save_config_with_status();
                         }
@@ -7837,6 +7940,7 @@ impl eframe::App for MindGridApp {
         self.handle_global_shortcuts(ctx);
         self.run_search_debounce(ctx);
         let p = apply_theme(ctx, self.config.theme, self.config.accent);
+        crate::symbols::set_active_symbol_set(self.config.symbol_set);
 
         self.render_top_bar(ctx, &p);
         self.render_status_bar(ctx, &p);
@@ -7941,9 +8045,36 @@ pub(crate) fn draw_ui_icon(ui: &mut egui::Ui, size: f32, icon: UiIcon, tint: Opt
     paint_ui_icon(ui.painter(), rect, icon, tint);
 }
 
-fn draw_symbol_icon(ui: &mut egui::Ui, size: f32, symbol: &str) {
+fn draw_symbol_icon(ui: &mut egui::Ui, p: &ThemePalette, size: f32, symbol: &str) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    paint_symbol_icon(ui.painter(), rect, symbol);
+    paint_symbol_icon(ui.painter(), rect, symbol, p.accent_text);
+}
+
+/// Zeichnet ein Notiz-Symbol inline in einer Zeile, passend zum aktiven
+/// Symbol-Set (Modern = Lucide-Glyph, Emoji = Text, Outline/Filled = SVG).
+fn draw_inline_symbol(ui: &mut egui::Ui, p: &ThemePalette, symbol: &str, size: f32) {
+    let set = crate::symbols::active_symbol_set();
+    if set.is_svg() {
+        let px = (size * 2.0).round().max(8.0) as u32;
+        if let Some(tex) = crate::symbols::symbol_texture(ui.ctx(), set, symbol, p.accent_text, px)
+        {
+            let tsize = tex.size();
+            ui.add(
+                egui::Image::new(egui::load::SizedTexture::new(
+                    tex.id(),
+                    egui::vec2(tsize[0] as f32, tsize[1] as f32),
+                ))
+                .fit_to_exact_size(Vec2::splat(size)),
+            );
+            return;
+        }
+    }
+    if set == crate::symbols::SymbolSetId::Modern {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        paint_symbol_icon(ui.painter(), r, symbol, p.accent_text);
+    } else {
+        ui.label(RichText::new(symbol).size(size));
+    }
 }
 
 fn with_alpha_color(c: Color32, a: u8) -> Color32 {
@@ -8242,7 +8373,7 @@ fn symbol_tile(
         egui::StrokeKind::Inside,
     );
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
-    paint_symbol_icon(ui.painter(), icon_rect, icon);
+    paint_symbol_icon(ui.painter(), icon_rect, icon, p.accent_text);
     resp.on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }

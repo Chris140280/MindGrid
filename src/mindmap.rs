@@ -158,6 +158,9 @@ pub struct MindmapState {
     pub edit_request_focus: bool,
     /// Bildschirmrechtecke der Knoten des letzten Frames (Hit-Test/Overlay).
     pub node_rects: HashMap<i64, Rect>,
+    /// Cache für die gemessene Markdown-Inhaltsgröße der Knoten,
+    /// Schlüssel = (Knoten-ID, Text) — spart das doppelte Rendern pro Frame.
+    pub node_content_cache: HashMap<(i64, String), Vec2>,
     pub pending_node_delete: Option<(i64, usize)>,
     pub pending_project_delete: Option<(i64, String)>,
     pub show_new_project: bool,
@@ -191,6 +194,7 @@ impl Default for MindmapState {
             edit_updated_at: String::new(),
             edit_request_focus: false,
             node_rects: HashMap::new(),
+            node_content_cache: HashMap::new(),
             pending_node_delete: None,
             pending_project_delete: None,
             show_new_project: false,
@@ -313,6 +317,8 @@ impl MindGridApp {
                     }
                 }
                 self.mindmap.nodes = nodes;
+                // Texte kommen neu aus der DB — Mess-Cache verwerfen.
+                self.mindmap.node_content_cache.clear();
                 if self.mindmap.needs_initial_center {
                     self.mindmap.needs_initial_center = false;
                     self.mindmap_center_on_content(Vec2::new(800.0, 600.0));
@@ -1063,19 +1069,33 @@ impl MindGridApp {
             let (text, muted, accent_text) = node_text_colors(node, p);
             let center_screen =
                 to_screen(Pos2::new(node.pos_x as f32, node.pos_y as f32), pan, zoom);
-            let mut content = Vec2::new(1.0, 1.0);
-            ui.allocate_new_ui(
-                egui::UiBuilder::new()
-                    .max_rect(Rect::from_min_size(
-                        center_screen,
-                        Vec2::new(NODE_MAX_TEXT_WIDTH, 4000.0),
-                    ))
-                    .sense(Sense::hover()),
-                |ui| {
-                    render_node_markdown(ui, &node.text, p, text, muted, accent_text);
-                    content = ui.min_rect().size();
-                },
-            );
+            // Größe aus dem Cache, solange sich der Knotentext nicht geändert hat.
+            let content = match self
+                .mindmap
+                .node_content_cache
+                .get(&(node.id, node.text.clone()))
+            {
+                Some(c) => *c,
+                None => {
+                    let mut content = Vec2::new(1.0, 1.0);
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_size(
+                                center_screen,
+                                Vec2::new(NODE_MAX_TEXT_WIDTH, 4000.0),
+                            ))
+                            .sense(Sense::hover()),
+                        |ui| {
+                            render_node_markdown(ui, &node.text, p, text, muted, accent_text);
+                            content = ui.min_rect().size();
+                        },
+                    );
+                    self.mindmap
+                        .node_content_cache
+                        .insert((node.id, node.text.clone()), content);
+                    content
+                }
+            };
             let size = (content + NODE_PADDING * 2.0).max(Vec2::new(NODE_MIN_WIDTH, 34.0));
             content_sizes.insert(node.id, content);
             rects.insert(node.id, Rect::from_center_size(center_screen, size));
