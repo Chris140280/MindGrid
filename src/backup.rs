@@ -48,10 +48,10 @@ pub fn create_backup(
     fs::create_dir_all(backup_dir)
         .map_err(|e| format!("Backup-Verzeichnis konnte nicht erstellt werden: {e}"))?;
 
-    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let zip_path = backup_dir.join(format!("{BACKUP_PREFIX}{stamp}.zip"));
-    let file = fs::File::create(&zip_path)
-        .map_err(|e| format!("Backup-Datei konnte nicht erstellt werden: {e}"))?;
+    // Millisekunden-Auflösung plus create_new (siehe Helper): Zwei Backups in
+    // derselben Sekunde überschreiben sich nicht mehr gegenseitig.
+    let stamp = Local::now().format("%Y%m%d-%H%M%S%.3f").to_string();
+    let (zip_path, file) = create_backup_archive_file(backup_dir, &stamp)?;
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
@@ -116,6 +116,35 @@ pub fn create_backup(
     Ok(zip_path)
 }
 
+/// Erstellt die Backup-ZIP-Datei exklusiv (`create_new`): Bei Namenskollision
+/// (z. B. zwei Backups in derselben Millisekunde) wird mit Suffix `-2`, `-3` …
+/// weiterversucht, statt eine bestehende Sicherung zu überschreiben.
+fn create_backup_archive_file(
+    backup_dir: &Path,
+    stamp: &str,
+) -> Result<(PathBuf, fs::File), String> {
+    for attempt in 1..1000u32 {
+        let suffix = if attempt == 1 {
+            String::new()
+        } else {
+            format!("-{attempt}")
+        };
+        let zip_path = backup_dir.join(format!("{BACKUP_PREFIX}{stamp}{suffix}.zip"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&zip_path)
+        {
+            Ok(file) => return Ok((zip_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!("Backup-Datei konnte nicht erstellt werden: {e}"));
+            }
+        }
+    }
+    Err("Backup-Datei konnte nicht erstellt werden: Zu viele Namenskollisionen.".into())
+}
+
 /// Erzeugt eine konsistente SQLite-Kopie über `VACUUM INTO` (lies-only-Verbindung).
 fn snapshot_database(db_path: &Path, backup_dir: &Path, stamp: &str) -> Result<PathBuf, String> {
     let snapshot = backup_dir.join(format!(".snapshot-{stamp}.db"));
@@ -166,8 +195,11 @@ pub fn prune_backups(backup_dir: &Path, keep_count: u32) -> Result<(), String> {
 /// Stellt Datenbank und/oder Einstellungen aus einem Backup-Archiv wieder her.
 ///
 /// Die Datenbank wird bevorzugt an den in der gesicherten Konfiguration
-/// hinterlegten Pfad geschrieben, sonst an `fallback_db_target`. Bestehende
-/// Dateien werden als `*.pre-restore.bak` gesichert, bevor sie ersetzt werden.
+/// hinterlegten Pfad geschrieben, sonst an `fallback_db_target` — das Ziel
+/// muss dabei im Verzeichnis der aktuell konfigurierten Datenbank liegen
+/// (Schutz vor präparierten Archiven). Bestehende Dateien werden vor dem
+/// Tausch mit eindeutigem Zeitstempel-Namen (`*.pre-restore.<stempel>.bak`)
+/// gesichert und erst nach erfolgreichem Restore aufgeräumt.
 pub fn restore_backup(
     zip_path: &Path,
     fallback_db_target: &Path,
@@ -221,12 +253,12 @@ pub fn restore_backup(
         config_restored: false,
     };
     if let Some(name) = db_entry {
+        ensure_plausible_db_target(&db_target, fallback_db_target)?;
         restore_db_entry(&mut archive, name, &db_target)?;
         report.db_path = Some(db_target);
     }
     if let Some(bytes) = config_bytes {
-        fs::write(config_path, &bytes)
-            .map_err(|e| format!("Einstellungen konnten nicht wiederhergestellt werden: {e}"))?;
+        write_config_atomic(config_path, &bytes)?;
         report.config_restored = true;
     }
     if report.db_path.is_none() && !report.config_restored {
@@ -235,8 +267,96 @@ pub fn restore_backup(
     Ok(report)
 }
 
+/// Sicherheitsprüfung für das Restore-Ziel: Ein präpariertes Archiv darf über
+/// `db_path` in der mitgeführten config.json keine beliebige Datei
+/// überschreiben. Das kanonisierte Zielverzeichnis muss dem Verzeichnis der
+/// aktuell konfigurierten Datenbank (`fallback_db_target`) entsprechen.
+/// UNC/SMB-Pfade werden über `fs::canonicalize` ebenfalls aufgelöst, solange
+/// das Verzeichnis existiert.
+fn ensure_plausible_db_target(db_target: &Path, fallback_db_target: &Path) -> Result<(), String> {
+    let dir_of = |p: &Path| p.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let target_dir = dir_of(db_target);
+    let fallback_dir = dir_of(fallback_db_target);
+    // canonicalize schlägt fehl, wenn das Verzeichnis (noch) nicht existiert —
+    // dann wird der rohe Pfad verglichen (konservativ: im Zweifel ablehnen).
+    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canon(&target_dir) != canon(&fallback_dir) {
+        return Err(format!(
+            "Wiederherstellung abgebrochen: Das Archiv will die Datenbank nach „{}“ schreiben. Erlaubt ist nur das Verzeichnis der aktuell konfigurierten Datenbank („{}“).",
+            target_dir.display(),
+            fallback_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Schreibt die wiederhergestellte config.json atomar (Temp-Datei + sync_all +
+/// Rename), analog zu AppConfig::save in config.rs — ein Absturz während des
+/// Schreibens soll keine korrupte/leere config.json hinterlassen.
+fn write_config_atomic(config_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = config_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Konfig-Verzeichnis konnte nicht erstellt werden: {e}"))?;
+        }
+    }
+    let tmp_path = config_path.with_extension("json.tmp");
+    let mut tmp_file = fs::File::create(&tmp_path)
+        .map_err(|e| format!("Einstellungen konnten nicht wiederhergestellt werden: {e}"))?;
+    tmp_file
+        .write_all(bytes)
+        .map_err(|e| format!("Einstellungen konnten nicht wiederhergestellt werden: {e}"))?;
+    tmp_file
+        .sync_all()
+        .map_err(|e| format!("Einstellungen konnten nicht wiederhergestellt werden: {e}"))?;
+    drop(tmp_file);
+    if let Err(e) = fs::rename(&tmp_path, config_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Einstellungen konnten nicht wiederhergestellt werden: {e}"
+        ));
+    }
+    Ok(())
+}
+
+/// Prüft die extrahierte Datenbankdatei vor dem produktiven Tausch per
+/// `PRAGMA quick_check` (read-only). Bei Fehler wird der Restore abgebrochen
+/// und das Original bleibt unangetastet.
+fn check_database_integrity(path: &Path) -> Result<(), String> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("Wiederhergestellte Datenbank konnte nicht geöffnet werden: {e}"))?;
+    let result: String = conn
+        .query_row("PRAGMA quick_check;", [], |row| row.get(0))
+        .map_err(|e| {
+            format!("Integritätsprüfung der wiederhergestellten Datenbank fehlgeschlagen: {e}")
+        })?;
+    if result != "ok" {
+        return Err(format!(
+            "Die Datenbank im Archiv ist beschädigt (quick_check: „{result}“) — Wiederherstellung abgebrochen, die bestehende Datenbank bleibt unverändert."
+        ));
+    }
+    Ok(())
+}
+
+/// Eindeutiger Name für die .bak-Sicherung vor einem Restore (Zeitstempel mit
+/// Millisekunden, bei Kollision mit Zähler) — eine ältere Sicherung, ggf. die
+/// einzige verbleibende Original-Kopie nach einem Fehlschlag, wird so nie
+/// überschrieben oder gelöscht.
+fn unique_backup_path(target: &Path) -> PathBuf {
+    let stamp = Local::now().format("%Y%m%d-%H%M%S%.3f").to_string();
+    let mut candidate = target.with_extension(format!("pre-restore.{stamp}.bak"));
+    let mut counter = 2u32;
+    while candidate.exists() {
+        candidate = target.with_extension(format!("pre-restore.{stamp}-{counter}.bak"));
+        counter += 1;
+    }
+    candidate
+}
+
 /// Schreibt den Datenbank-Eintrag des Archivs atomar an das Ziel
-/// (Temp-Datei → bestehende Datei als .bak sichern → umbenennen).
+/// (Temp-Datei → Integritätsprüfung → bestehende Datei als .bak sichern →
+/// umbenennen). Im Fehlerfall wird die .bak-Sicherung zurückbenannt
+/// (Rollback), nach erfolgreichem Restore aufgeräumt.
 fn restore_db_entry<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
@@ -260,23 +380,48 @@ fn restore_db_entry<R: Read + std::io::Seek>(
         std::io::copy(&mut src, &mut dst)
             .map_err(|e| format!("Datenbank konnte aus dem Archiv extrahiert werden: {e}"))?;
     }
-    if target.exists() {
-        let bak = target.with_extension("pre-restore.bak");
-        let _ = fs::remove_file(&bak);
+
+    // Vor dem Tausch die extrahierte Datei prüfen — ein beschädigtes oder
+    // präpariertes Archiv darf die produktive Datenbank nicht ersetzen.
+    if let Err(e) = check_database_integrity(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    // Bestehende Datei sichern — mit eindeutigem Namen, damit eine ältere
+    // .bak (einzige verbleibende Original-Kopie nach einem Fehlschlag) nie
+    // kommentarlos überschrieben oder gelöscht wird.
+    let bak = unique_backup_path(target);
+    let had_original = target.exists();
+    if had_original {
         fs::rename(target, &bak).map_err(|e| {
-            format!("Bestehende Datenbank konnte nicht als .bak gesichert werden: {e}")
+            format!(
+                "Bestehende Datenbank konnte nicht gesichert werden ({}): {e}",
+                bak.display()
+            )
         })?;
     }
     if let Err(e) = fs::rename(&tmp, target) {
-        // Rollback: ohne die urspruengliche Datei wuerde `Connection::open`
-        // beim naechsten Verbindungsversuch eine LEERE Datenbank anlegen.
-        if target.exists() {
-            let bak = target.with_extension("pre-restore.bak");
-            let _ = fs::rename(&bak, target);
+        // Rollback: die gesicherte Original-Datei zurückholen — ohne sie würde
+        // `Connection::open` beim nächsten Verbindungsversuch eine LEERE
+        // Datenbank anlegen. Geprüft wird auf bak.exists() (target existiert
+        // zu diesem Zeitpunkt gerade nicht, es wurde eben wegverschoben).
+        if had_original && bak.exists() {
+            if let Err(rb) = fs::rename(&bak, target) {
+                return Err(format!(
+                    "Datenbank konnte nicht wiederhergestellt werden: {e}. Rollback fehlgeschlagen: {rb} — die Original-Datei liegt unter „{}“.",
+                    bak.display()
+                ));
+            }
         }
+        let _ = fs::remove_file(&tmp);
         return Err(format!(
             "Datenbank konnte nicht wiederhergestellt werden: {e}"
         ));
+    }
+    // Restore erfolgreich — die .bak-Sicherung aufräumen.
+    if had_original {
+        let _ = fs::remove_file(&bak);
     }
     Ok(())
 }
@@ -568,8 +713,13 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
             .unwrap();
         assert_eq!((count, total), (1, 1));
-        // Bestehende Datei wurde als .bak gesichert.
-        assert!(dir.join("mindgrid.pre-restore.bak").exists());
+        // Bestehende Datei wurde während des Restores mit eindeutigem
+        // Zeitstempel-Namen als .bak gesichert und nach erfolgreichem
+        // Restore aufgeräumt — es bleibt kein .pre-restore-File zurück.
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .all(|e| { !e.file_name().to_string_lossy().contains("pre-restore") }));
 
         // Aufbewahrung: nur ein Archiv vorhanden, nichts zu löschen.
         prune_backups(&backup_dir, 1).unwrap();
