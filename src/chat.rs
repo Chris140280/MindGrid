@@ -29,6 +29,11 @@ pub const DISCOVERY_PORT: u16 = 48766;
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximale Nachrichtengröße inkl. Anhang (Bytes).
 pub const MAX_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+/// Sicheres Zeilenlimit für Client-Versand und History-Antwort:
+/// MAX_PAYLOAD_BYTES minus Sicherheitsabstand für JSON-Rahmen, Kommas und
+/// Escaping. So passt eine einzelne Nachricht später auch allein in eine
+/// History-Zeile, und kein Reader reißt das Limit und bricht die Verbindung.
+pub const MAX_SAFE_LINE_BYTES: usize = MAX_PAYLOAD_BYTES - 4096;
 
 const DISCOVERY_QUERY: &str = "MINDGRID_CHAT_DISCOVER";
 const DISCOVERY_REPLY_PREFIX: &str = "MINDGRID_CHAT_HOST";
@@ -73,8 +78,12 @@ impl ChatAttachment {
             .map_err(|e| format!("Anhang ist beschädigt: {e}"))
     }
 
+    /// Exakte Größe der dekodierten Daten aus der Base64-Länge inkl.
+    /// Padding berechnen (`=` am Ende steht für fehlende Bytes).
     pub fn size_bytes(&self) -> usize {
-        self.data_b64.len() * 3 / 4
+        let bytes = self.data_b64.as_bytes();
+        let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+        (bytes.len() * 3 / 4).saturating_sub(padding)
     }
 }
 
@@ -102,6 +111,17 @@ impl ChatTarget {
             ChatTarget::Direct(a, b)
         } else {
             ChatTarget::Direct(b, a)
+        }
+    }
+
+    /// Bei einer Direktnachricht die ID des Gegenübers von `me` bestimmen.
+    /// Da das Paar normalisiert (aufsteigend) gespeichert ist, ist das
+    /// Gegenüber nicht zwangsläufig das zweite Element — deshalb immer
+    /// über diese Funktion auflösen, nie direkt über `Direct(_, b)` matchen.
+    pub fn other_user(&self, me: i64) -> Option<i64> {
+        match self {
+            ChatTarget::Channel(_) => None,
+            ChatTarget::Direct(a, b) => Some(if *a == me { *b } else { *a }),
         }
     }
 }
@@ -186,37 +206,154 @@ pub enum ServerMsg {
 // Passwort-Hashing
 // ---------------------------------------------------------------------------
 
-/// Salzt und hasht ein Passwort iterativ (SHA-256, 20 000 Runden).
-/// Format des Rückgabewerts: hex(salt) + "$" + hex(hash).
-pub fn hash_password(password: &str, salt: &[u8]) -> String {
+/// Iterationen für PBKDF2-HMAC-SHA256 (bewusst hoch, um Brute-Force zu
+/// verteuern; das Ergebnis wird im Speicherformat mitversioniert).
+const PBKDF2_ITERATIONS: u32 = 100_000;
+/// Runden des alten Hashverfahrens (nur noch zur Verifikation von
+/// Bestands-Hashes, siehe `legacy_hash`).
+const LEGACY_ROUNDS: u32 = 20_000;
+
+/// HMAC-SHA256 nach RFC 2104, von Hand aus dem vorhandenen sha2-Crate
+/// gebaut (ipad/opad) — keine zusätzliche Dependency nötig.
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64; // Blockgröße von SHA-256
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&out);
+    result
+}
+
+/// PBKDF2-HMAC-SHA256 mit 32 Byte Ausgabelänge (ein Block genügt,
+/// da dkLen == hLen == 32, RFC 2898).
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut first_msg = Vec::with_capacity(salt.len() + 4);
+    first_msg.extend_from_slice(salt);
+    first_msg.extend_from_slice(&1u32.to_be_bytes()); // Block-Index 1
+    let mut u = hmac_sha256(password, &first_msg);
+    let mut result = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for i in 0..32 {
+            result[i] ^= u[i];
+        }
+    }
+    result
+}
+
+/// Altes Hashverfahren (20 000 Runden plain SHA-256) — wird nur noch
+/// benötigt, um Bestands-Hashes beim Login zu verifizieren und dann
+/// transparent auf PBKDF2 umzustellen.
+fn legacy_hash(password: &str, salt: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(salt);
     hasher.update(password.as_bytes());
     let mut h = hasher.finalize();
-    for _ in 1..20_000 {
+    for _ in 1..LEGACY_ROUNDS {
         h = Sha256::digest(h);
     }
-    format!("{}${}", hex_encode(salt), hex_encode(&h))
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&h);
+    out
 }
 
-/// Prüft ein Passwort gegen einen gespeicherten Hash (`salt$hash`).
+/// Salzt und hasht ein Passwort mit PBKDF2-HMAC-SHA256.
+/// Format des Rückgabewerts: `pbkdf2$<iterationen>$<hex(salt)>$<hex(hash)>`.
+pub fn hash_password(password: &str, salt: &[u8]) -> String {
+    let h = pbkdf2_sha256(password.as_bytes(), salt, PBKDF2_ITERATIONS);
+    format!(
+        "pbkdf2${PBKDF2_ITERATIONS}${}${}",
+        hex_encode(salt),
+        hex_encode(&h)
+    )
+}
+
+/// Konstante-Zeit-Vergleich (XOR-Akkumulation über alle Bytes), damit die
+/// Beobachtungszeit keinen Hinweis auf Trefferposition/-länge gibt.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Prüft ein Passwort gegen einen gespeicherten Hash. Unterstützt das neue
+/// Format (`pbkdf2$...`) sowie das alte Format (`salt$hash`) für
+/// Abwärtskompatibilität; der Vergleich läuft in konstanter Zeit.
 pub fn verify_password(password: &str, stored: &str) -> bool {
-    let Some((salt_hex, _)) = stored.split_once('$') else {
-        return false;
-    };
-    let Ok(salt) = hex_decode(salt_hex) else {
-        return false;
-    };
-    // Konstanter Zeitvergleich gegen Timing-Angriffe ist im LAN-Kontext
-    // verzichtbar; wichtig ist nur, dass derselbe Hash berechnet wird.
-    hash_password(password, &salt) == stored
+    if let Some(rest) = stored.strip_prefix("pbkdf2$") {
+        // Format: pbkdf2$<iterationen>$<salt_hex>$<hash_hex>
+        let mut parts = rest.splitn(3, '$');
+        let (Some(iter_str), Some(salt_hex), Some(hash_hex)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let Ok(iterations) = iter_str.parse::<u32>() else {
+            return false;
+        };
+        // Obergrenze gegen DoS über manipulierte DB-Einträge.
+        if iterations == 0 || iterations > 10_000_000 {
+            return false;
+        }
+        let (Ok(salt), Ok(expected)) = (hex_decode(salt_hex), hex_decode(hash_hex)) else {
+            return false;
+        };
+        if expected.len() != 32 {
+            return false;
+        }
+        let actual = pbkdf2_sha256(password.as_bytes(), &salt, iterations);
+        ct_eq(&actual, &expected)
+    } else {
+        // Legacy-Format: <salt_hex>$<hash_hex>
+        let Some((salt_hex, hash_hex)) = stored.split_once('$') else {
+            return false;
+        };
+        let (Ok(salt), Ok(expected)) = (hex_decode(salt_hex), hex_decode(hash_hex)) else {
+            return false;
+        };
+        let actual = legacy_hash(password, &salt);
+        ct_eq(&actual, &expected)
+    }
+}
+
+/// True, wenn der gespeicherte Hash noch im alten Format vorliegt und bei
+/// Gelegenheit auf PBKDF2 umgestellt werden sollte.
+fn is_legacy_hash(stored: &str) -> bool {
+    !stored.starts_with("pbkdf2$")
 }
 
 /// Erzeugt 16 zufällige Salt-Bytes aus dem Betriebssystem-Generator.
-pub fn random_salt() -> [u8; 16] {
+/// Liefert einen Fehler statt zu panicen — ein Panic unter dem globalen
+/// Server-Mutex würde diesen vergiften und den ganzen Server lahmlegen.
+pub fn random_salt() -> Result<[u8; 16], String> {
     let mut salt = [0u8; 16];
-    getrandom::getrandom(&mut salt).unwrap_or_else(|_| panic!("OS-Zufallsquelle nicht verfügbar"));
-    salt
+    getrandom::getrandom(&mut salt)
+        .map_err(|e| format!("OS-Zufallsquelle nicht verfügbar: {e}"))?;
+    Ok(salt)
 }
 
 fn hex_encode(data: &[u8]) -> String {
@@ -314,7 +451,7 @@ impl ChatStore {
         if display.len() > 48 {
             return Err("Anzeigename darf höchstens 48 Zeichen lang sein.".to_owned());
         }
-        let salt = random_salt();
+        let salt = random_salt()?;
         let stored = hash_password(password, &salt);
         let now = local_now_string();
         self.conn
@@ -335,19 +472,40 @@ impl ChatStore {
 
     /// Prüft Anmeldedaten und liefert die Benutzer-ID.
     pub fn verify_login(&self, username: &str, password: &str) -> Result<i64, String> {
-        let stored: Option<(i64, String)> = self
-            .conn
-            .query_row(
-                "SELECT id, pass_stored FROM chat_users WHERE username = ?1 COLLATE NOCASE",
-                rusqlite::params![username.trim()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
-        let Some((id, pass_stored)) = stored else {
-            return Err("Unbekannter Benutzername oder falsches Passwort.".to_owned());
+        let row = self.conn.query_row(
+            "SELECT id, pass_stored FROM chat_users WHERE username = ?1 COLLATE NOCASE",
+            rusqlite::params![username.trim()],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        );
+        let (id, pass_stored) = match row {
+            Ok(v) => v,
+            // Nur "kein solcher Benutzer" ist ein Auth-Fehler; echte
+            // Datenbankfehler dürfen nicht als "falsches Passwort"
+            // durchgehen (sonst würden z. B. DB-Probleme verschleiert).
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err("Unbekannter Benutzername oder falsches Passwort.".to_owned());
+            }
+            Err(e) => {
+                eprintln!("Chat-Login: Datenbankfehler bei der Benutzersuche: {e}");
+                return Err("Interner Fehler bei der Anmeldung.".to_owned());
+            }
         };
         if !verify_password(password, &pass_stored) {
             return Err("Unbekannter Benutzername oder falsches Passwort.".to_owned());
+        }
+        // Abwärtskompatibilität: alte Hashes nach erfolgreichem Login
+        // transparent auf das PBKDF2-Format umstellen. Schlägt das
+        // Umhashen fehl, ist das kein Login-Fehler — nur loggen.
+        if is_legacy_hash(&pass_stored) {
+            if let Ok(salt) = random_salt() {
+                let new_stored = hash_password(password, &salt);
+                if let Err(e) = self.conn.execute(
+                    "UPDATE chat_users SET pass_stored = ?1 WHERE id = ?2",
+                    rusqlite::params![new_stored, id],
+                ) {
+                    eprintln!("Chat-Login: Passwort-Hash konnte nicht aktualisiert werden: {e}");
+                }
+            }
         }
         Ok(id)
     }
@@ -462,13 +620,23 @@ impl ChatStore {
     }
 
     /// Nachrichten eines Ziels laden (aufsteigend nach ID).
+    ///
+    /// Liefert die NEUESTEN 500 Nachrichten (ORDER BY id DESC, danach im
+    /// Code umgedreht) — sonst blieben bei mehr als 500 Nachrichten die
+    /// aktuellen hinter einem alten Block unsichtbar.
+    ///
+    /// Die History wird als EINE JSON-Zeile übertragen und darf
+    /// MAX_PAYLOAD_BYTES nicht überschreiten (sonst bricht der Reader die
+    /// Verbindung ab). Deshalb wird die serialisierte Größe mitgezählt:
+    /// Anhang-Daten werden nur mitgeliefert, solange das Budget reicht;
+    /// ältere Anhänge kommen nur noch als Metadaten (Name ohne Daten) an.
     pub fn list_messages(
         &self,
         target: ChatTarget,
         since_id: i64,
     ) -> Result<Vec<ChatMessage>, String> {
         let sql = "SELECT id, sender_id, body, att_name, att_data, created_at
-                   FROM chat_messages WHERE key_match AND id > ?2 ORDER BY id LIMIT 500"
+                   FROM chat_messages WHERE key_match AND id > ?2 ORDER BY id DESC LIMIT 500"
             .replace(
                 "key_match",
                 match target {
@@ -498,7 +666,11 @@ impl ChatStore {
                 },
             )
             .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let mut out: Vec<ChatMessage> = Vec::new();
+        // Byte-Budget für die EINE History-Zeile (siehe Doku oben). Die
+        // Nachrichten kommen newest-first aus der Query, d. h. neuere
+        // Nachrichten behalten ihre Anhang-Daten länger.
+        let mut used: usize = 0;
         for row in rows {
             let (id, sender_id, body, att_name, att_data, created_at) =
                 row.map_err(|e| e.to_string())?;
@@ -509,15 +681,43 @@ impl ChatStore {
                 }),
                 _ => None,
             };
-            out.push(ChatMessage {
+            let mut msg = ChatMessage {
                 id,
                 target,
                 sender_id,
                 body,
                 attachment,
                 created_at,
-            });
+            };
+            let mut msg_len = serde_json::to_string(&msg).map(|s| s.len()).unwrap_or(0);
+            if used + msg_len > MAX_SAFE_LINE_BYTES {
+                // Budget reicht nicht für die Anhang-Daten: nur noch die
+                // Metadaten (Name) mitschicken, die Nachricht bleibt sichtbar.
+                let strip_data = matches!(&msg.attachment, Some(att) if !att.data_b64.is_empty());
+                if strip_data {
+                    if let Some(att) = msg.attachment.take() {
+                        msg.attachment = Some(ChatAttachment {
+                            name: att.name,
+                            data_b64: String::new(),
+                        });
+                        msg_len = serde_json::to_string(&msg).map(|s| s.len()).unwrap_or(0);
+                    }
+                }
+            }
+            if used + msg_len > MAX_SAFE_LINE_BYTES {
+                // Selbst ohne Anhang zu groß (pathologischer Einzelfall,
+                // z. B. Altbestand mit Riesentext): lieber auslassen, als
+                // die Verbindung durch eine überlange Zeile zu sprengen.
+                eprintln!(
+                    "Chat-History: Nachricht {id} übersteigt das Größenlimit und wird ausgelassen."
+                );
+                continue;
+            }
+            used += msg_len;
+            out.push(msg);
         }
+        // Wieder aufsteigend sortieren (älteste zuerst) für die Anzeige.
+        out.reverse();
         Ok(out)
     }
 
@@ -639,6 +839,11 @@ pub fn start_server(port: u16, db_path: &Path) -> Result<ChatServerHandle, Strin
     })
 }
 
+/// Maximale Zahl unauthentifizierter (pending) Verbindungen pro Server.
+const MAX_PENDING_CONNECTIONS: usize = 64;
+/// Fehlversuche bei Login/Register, nach denen eine Verbindung getrennt wird.
+const MAX_AUTH_FAILURES: u32 = 5;
+
 /// Startet Reader/Writer-Threads für einen neu verbundenen Client.
 fn spawn_client(
     shared: Arc<Mutex<ServerShared>>,
@@ -654,7 +859,18 @@ fn spawn_client(
         .set_nonblocking(false)
         .map_err(|e| format!("Socket-Modus konnte nicht gesetzt werden: {e}"))?;
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    shared.lock().map_err(lock_err)?.pending.insert(addr, tx);
+    {
+        let mut sh = shared.lock().map_err(lock_err)?;
+        // DoS-Schutz: unbegrenzt viele unauthentifizierte Verbindungen
+        // würden sonst Speicher und Threads binden. Über dem Limit wird die
+        // neue Verbindung sofort wieder geschlossen.
+        if sh.pending.len() >= MAX_PENDING_CONNECTIONS {
+            return Err(format!(
+                "Zu viele offene Verbindungen (Limit {MAX_PENDING_CONNECTIONS}) – bitte später erneut versuchen."
+            ));
+        }
+        sh.pending.insert(addr, tx);
+    }
 
     // Writer-Thread: sends serialisierte Nachrichten aus der Queue.
     thread::Builder::new()
@@ -685,6 +901,19 @@ fn spawn_client(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if n > MAX_PAYLOAD_BYTES {
+                            // Dem Client noch sagen, warum die Verbindung
+                            // endet, statt kommentarlos abzubrechen.
+                            if let Ok(sh) = reader_shared.lock() {
+                                let note = ServerMsg::Error {
+                                    reason: "Nachricht zu groß – Verbindung wird getrennt."
+                                        .to_owned(),
+                                };
+                                if let Some(uid) = CURRENT_USER.with(|c| c.get()) {
+                                    send_to(&sh.sessions, uid, &note);
+                                } else {
+                                    send_pending(&sh, addr, &note);
+                                }
+                            }
                             break;
                         }
                         let session_user = {
@@ -694,7 +923,18 @@ fn spawn_client(
                             };
                             match handle_client_line(&mut sh, addr, &line) {
                                 Ok(uid) => uid,
-                                Err(_) => break,
+                                Err(reason) => {
+                                    // Vor dem Trennen noch eine Fehlermeldung
+                                    // schicken — sonst geht die Nachricht
+                                    // still verloren.
+                                    let note = ServerMsg::Error { reason };
+                                    if let Some(uid) = CURRENT_USER.with(|c| c.get()) {
+                                        send_to(&sh.sessions, uid, &note);
+                                    } else {
+                                        send_pending(&sh, addr, &note);
+                                    }
+                                    break;
+                                }
                             }
                         };
                         // Nach erfolgreichem Login merken wir die user_id,
@@ -714,6 +954,18 @@ fn spawn_client(
 // thread_local merkt sich den eingeloggten Benutzer des Reader-Threads.
 thread_local! {
     static CURRENT_USER: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    /// Auth-Fehlversuche auf dieser Verbindung (Rate-Limiting).
+    static AUTH_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Zählt einen Auth-Fehlversuch auf dieser Verbindung; liefert true, wenn
+/// das Limit erreicht ist und die Verbindung getrennt werden soll.
+fn count_auth_failure() -> bool {
+    AUTH_FAILURES.with(|f| {
+        let n = f.get() + 1;
+        f.set(n);
+        n >= MAX_AUTH_FAILURES
+    })
 }
 
 fn lock_err(_: std::sync::PoisonError<std::sync::MutexGuard<'_, ServerShared>>) -> String {
@@ -785,6 +1037,19 @@ fn handle_client_line(
             Ok(None)
         }
         ClientMsg::Login { username, password } => {
+            // Login auf bereits authentifizierter Verbindung ablehnen —
+            // finish_auth fände die Session nicht mehr in pending und
+            // CURRENT_USER würde still ohne AuthOk wechseln.
+            if let Some(uid) = authenticated {
+                send_to(
+                    &sh.sessions,
+                    uid,
+                    &ServerMsg::Error {
+                        reason: "Du bist bereits angemeldet.".to_owned(),
+                    },
+                );
+                return Ok(Some(uid));
+            }
             let result = sh
                 .store
                 .verify_login(&username, &password)
@@ -796,6 +1061,10 @@ fn handle_client_line(
                 }
                 Err(reason) => {
                     send_pending(sh, addr, &ServerMsg::AuthError { reason });
+                    // Rate-Limiting: nach zu vielen Fehlversuchen trennen.
+                    if count_auth_failure() {
+                        return Err("Zu viele Fehlversuche – Verbindung wird getrennt.".to_owned());
+                    }
                     Ok(None)
                 }
             }
@@ -805,6 +1074,16 @@ fn handle_client_line(
             password,
             display,
         } => {
+            if let Some(uid) = authenticated {
+                send_to(
+                    &sh.sessions,
+                    uid,
+                    &ServerMsg::Error {
+                        reason: "Du bist bereits angemeldet.".to_owned(),
+                    },
+                );
+                return Ok(Some(uid));
+            }
             let result = sh
                 .store
                 .register_user(&username, &password, &display)
@@ -816,6 +1095,9 @@ fn handle_client_line(
                 }
                 Err(reason) => {
                     send_pending(sh, addr, &ServerMsg::AuthError { reason });
+                    if count_auth_failure() {
+                        return Err("Zu viele Fehlversuche – Verbindung wird getrennt.".to_owned());
+                    }
                     Ok(None)
                 }
             }
@@ -828,6 +1110,19 @@ fn handle_client_line(
             let Some(uid) = authenticated else {
                 return Err("Nicht angemeldet".to_owned());
             };
+            // Serverseitige Größenkontrolle: Was hier reinkommt, wird an
+            // andere Clients weiterverteilt — die Zeile muss ins sichere
+            // Limit passen, sonst würde deren Reader die Verbindung trennen.
+            if line.len() > MAX_SAFE_LINE_BYTES {
+                send_to(
+                    &sh.sessions,
+                    uid,
+                    &ServerMsg::Error {
+                        reason: "Nachricht zu groß (Limit 8 MB inkl. Anhang).".to_owned(),
+                    },
+                );
+                return Ok(Some(uid));
+            }
             // Kanal muss existieren — sonst landen Nachrichten mit beliebigem
             // channel_id als Leichen in der Datenbank.
             if !sh
@@ -857,6 +1152,16 @@ fn handle_client_line(
             let Some(uid) = authenticated else {
                 return Err("Nicht angemeldet".to_owned());
             };
+            if line.len() > MAX_SAFE_LINE_BYTES {
+                send_to(
+                    &sh.sessions,
+                    uid,
+                    &ServerMsg::Error {
+                        reason: "Nachricht zu groß (Limit 8 MB inkl. Anhang).".to_owned(),
+                    },
+                );
+                return Ok(Some(uid));
+            }
             let target = ChatTarget::direct(uid, to_user);
             store_and_push(sh, target, uid, body, attachment)?;
             Ok(Some(uid))
@@ -1525,18 +1830,54 @@ mod tests {
 
     #[test]
     fn test_password_hash_roundtrip() {
-        let salt = random_salt();
+        let salt = random_salt().expect("OS-Zufallsquelle");
         let stored = hash_password("geheim", &salt);
         assert!(verify_password("geheim", &stored));
         assert!(!verify_password("falsch", &stored));
         // Ein anderes Salt (neuer Benutzer) muss einen anderen Hash ergeben.
-        let salt2 = random_salt();
+        let salt2 = random_salt().expect("OS-Zufallsquelle");
         assert_ne!(
             salt.as_slice(),
             salt2.as_slice(),
             "Salte dürfen nicht identisch sein"
         );
         assert_ne!(hash_password("geheim", &salt2), stored);
+    }
+
+    #[test]
+    fn test_pbkdf2_sha256_testvektoren() {
+        // Bekannt Testvektoren für PBKDF2-HMAC-SHA256 (P="password",
+        // S="salt", dkLen=32) — sichern die Hand-Implementierung ab.
+        let h1 = pbkdf2_sha256(b"password", b"salt", 1);
+        assert_eq!(
+            hex_encode(&h1),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        let h2 = pbkdf2_sha256(b"password", b"salt", 2);
+        assert_eq!(
+            hex_encode(&h2),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+    }
+
+    #[test]
+    fn test_legacy_hash_noch_verifizierbar() {
+        // Abwärtskompatibilität: Hashes im alten Format (salt$hash) müssen
+        // weiter verifiziert werden können und als Legacy erkannt werden.
+        let salt = [7u8; 16];
+        let stored = format!(
+            "{}${}",
+            hex_encode(&salt),
+            hex_encode(&legacy_hash("geheim", &salt))
+        );
+        assert!(is_legacy_hash(&stored));
+        assert!(verify_password("geheim", &stored));
+        assert!(!verify_password("falsch", &stored));
+        // Das neue Format wird nicht als Legacy erkannt.
+        let new_stored = hash_password("geheim", &salt);
+        assert!(!is_legacy_hash(&new_stored));
+        assert!(verify_password("geheim", &new_stored));
+        assert!(!verify_password("falsch", &new_stored));
     }
 
     #[test]
@@ -1622,6 +1963,51 @@ mod tests {
         let att = ChatAttachment::from_bytes("bild.png".into(), &data);
         assert_eq!(att.data().unwrap(), data);
         assert!(att.size_bytes() > 0);
+    }
+
+    #[test]
+    fn test_attachment_size_bytes_exact_mit_padding() {
+        // "QQ==" = 1 Byte, "QUI=" = 2 Bytes, "QUJD" = 3 Bytes — die alte
+        // Schätzung len*3/4 hätte bei Padding zu groß geschätzt.
+        let att = ChatAttachment {
+            name: "a".into(),
+            data_b64: "QQ==".into(),
+        };
+        assert_eq!(att.size_bytes(), 1);
+        let att = ChatAttachment {
+            name: "a".into(),
+            data_b64: "QUI=".into(),
+        };
+        assert_eq!(att.size_bytes(), 2);
+        let att = ChatAttachment {
+            name: "a".into(),
+            data_b64: "QUJD".into(),
+        };
+        assert_eq!(att.size_bytes(), 3);
+    }
+
+    #[test]
+    fn test_list_messages_liefert_neueste_500() {
+        let (_dir, store) = temp_store("chat_latest");
+        let uid = store.register_user("anna", "pass", "").unwrap();
+        let ch = store.create_channel("Testkanal").unwrap();
+        for i in 0..505 {
+            store
+                .insert_message(ChatTarget::Channel(ch.id), uid, &format!("msg{i}"), None)
+                .unwrap();
+        }
+        let history = store.list_messages(ChatTarget::Channel(ch.id), 0).unwrap();
+        assert_eq!(history.len(), 500);
+        // Aufsteigend sortiert, aber die NEUESTEN 500 (msg5..msg504).
+        assert_eq!(history[0].body, "msg5");
+        assert_eq!(history[499].body, "msg504");
+        // since_id-Filter greift weiterhin.
+        let first_id = history[0].id;
+        let since = store
+            .list_messages(ChatTarget::Channel(ch.id), first_id)
+            .unwrap();
+        assert_eq!(since.len(), 499);
+        assert_eq!(since[0].body, "msg6");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 
 use crate::chat::{
     discover_hosts, start_server, ChatAttachment, ChatChannel, ChatClient, ChatMessage, ChatTarget,
-    ChatUser, ClientEvent, ClientMsg, EMOJI_CATEGORIES, MAX_PAYLOAD_BYTES,
+    ChatUser, ClientEvent, ClientMsg, EMOJI_CATEGORIES, MAX_SAFE_LINE_BYTES,
 };
 use crate::config::app_data_dir;
 use crate::icons::{paint_ui_icon, UiIcon};
@@ -107,7 +107,12 @@ impl ChatState {
                 .find(|c| c.id == *id)
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| "Kanal".to_owned()),
-            ChatTarget::Direct(_, b) => self.display_of(*b),
+            ChatTarget::Direct(..) => match target.other_user(self.user_id) {
+                // Das Paar ist normalisiert (aufsteigend) — das Gegenüber
+                // ist also nicht zwangsläufig das zweite Element.
+                Some(other) => self.display_of(other),
+                None => "Direktnachricht".to_owned(),
+            },
         }
     }
 
@@ -121,6 +126,14 @@ impl MindGridApp {
     /// Startet den Chat als Host und verbindet die eigene UI per Loopback.
     pub fn chat_start_hosting(&mut self) {
         if self.chat_state.is_hosting {
+            // Server läuft noch (z. B. nach einem Verbindungsverlust der
+            // Loopback-Verbindung) — dann nur neu verbinden, nicht erneut
+            // starten.
+            if self.chat_client.is_none() {
+                let port = self.config.chat_port;
+                let loopback: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                self.chat_connect_to(loopback);
+            }
             return;
         }
         let port = self.config.chat_port;
@@ -245,7 +258,13 @@ impl MindGridApp {
         if let Some(client) = &self.chat_client {
             let msg = match target {
                 ChatTarget::Channel(id) => ClientMsg::LoadChannel { channel_id: id },
-                ChatTarget::Direct(_, other) => ClientMsg::LoadDirect { other_user: other },
+                ChatTarget::Direct(..) => ClientMsg::LoadDirect {
+                    // Gegenüber über die normalisierte Paar-Logik bestimmen,
+                    // nicht einfach das zweite Element nehmen.
+                    other_user: target
+                        .other_user(self.chat_state.user_id)
+                        .unwrap_or(self.chat_state.user_id),
+                },
             };
             let _ = client.send(&msg);
         }
@@ -266,24 +285,43 @@ impl MindGridApp {
             self.chat_state.pending_attachment = pending;
             return;
         }
-        let Some(client) = &self.chat_client else {
-            // Keine Verbindung: Anhang zurücklegen und Text behalten, damit
-            // beim erneuten Verbinden nichts stillschweigend verloren geht.
-            self.chat_state.pending_attachment = pending;
-            self.set_status("Nicht verbunden — Nachricht nicht gesendet.", true);
-            return;
-        };
         let msg = match active {
             ChatTarget::Channel(id) => ClientMsg::SendChannel {
                 channel_id: id,
                 body,
                 attachment,
             },
-            ChatTarget::Direct(_, other) => ClientMsg::SendDirect {
-                to_user: other,
+            ChatTarget::Direct(..) => ClientMsg::SendDirect {
+                // Gegenüber über die normalisierte Paar-Logik bestimmen —
+                // nicht einfach das zweite Element des Paars nehmen.
+                to_user: active
+                    .other_user(self.chat_state.user_id)
+                    .unwrap_or(self.chat_state.user_id),
                 body,
                 attachment,
             },
+        };
+        // Base64 bläht den Anhang um 4/3 auf — das Protokoll-Limit gilt für
+        // die kodierte Zeile. Lieber hier mit deutscher Meldung ablehnen,
+        // statt dass der Host die Verbindung abbricht.
+        let too_big = serde_json::to_string(&msg)
+            .map(|l| l.len() + 1 > MAX_SAFE_LINE_BYTES)
+            .unwrap_or(true);
+        if too_big {
+            self.set_status(
+                "Nachricht ist zu groß (Limit 8 MB inkl. Anhang) und wurde nicht gesendet.",
+                true,
+            );
+            // Anhang zurücklegen, Text bleibt im Eingabefeld erhalten.
+            self.chat_state.pending_attachment = pending;
+            return;
+        }
+        let Some(client) = &self.chat_client else {
+            // Keine Verbindung: Anhang zurücklegen und Text behalten, damit
+            // beim erneuten Verbinden nichts stillschweigend verloren geht.
+            self.chat_state.pending_attachment = pending;
+            self.set_status("Nicht verbunden — Nachricht nicht gesendet.", true);
+            return;
         };
         if let Err(e) = client.send(&msg) {
             self.set_status(e.clone(), true);
@@ -303,9 +341,12 @@ impl MindGridApp {
         {
             match std::fs::read(&path) {
                 Ok(data) => {
-                    if data.len() > MAX_PAYLOAD_BYTES {
+                    // Base64 bläht die Daten um 4/3 auf — das Protokoll-Limit
+                    // gilt für die kodierte Zeile, nicht für die Rohdaten.
+                    let b64_len = data.len().div_ceil(3) * 4;
+                    if b64_len > MAX_SAFE_LINE_BYTES {
                         self.set_status(
-                            "Anhang ist größer als 8 MB und kann nicht gesendet werden.",
+                            "Anhang ist zu groß: Base64-kodiert würde er das Limit von 8 MB überschreiten (max. ca. 6 MB Rohdatei).",
                             true,
                         );
                         return;
@@ -326,6 +367,15 @@ impl MindGridApp {
         let Some(att) = msg.attachment.clone() else {
             return;
         };
+        // Leerer data_b64 = in der History nur Metadaten angekommen
+        // (Byte-Budget der History-Zeile) — nichts zum Speichern.
+        if att.data_b64.is_empty() {
+            self.set_status(
+                "Anhang wurde nicht mitgeladen (Größenlimit des Verlaufs) und kann nicht gespeichert werden.",
+                true,
+            );
+            return;
+        }
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(&att.name)
             .set_title("Anhang speichern unter")
@@ -464,7 +514,9 @@ impl MindGridApp {
                 if self.chat_state.active == Some(target) {
                     self.chat_state.messages.push(m);
                     self.chat_state.mark_read(&target);
-                } else {
+                } else if m.sender_id != self.chat_state.user_id {
+                    // Eigene Nachrichten (z. B. Echo des Hosts) erhöhen
+                    // den Unread-Zähler nicht.
                     *self.chat_state.unread.entry(target.key()).or_insert(0) += 1;
                 }
             }
@@ -488,17 +540,27 @@ impl MindGridApp {
             ClientEvent::Disconnected(reason) => {
                 let was_connected = self.chat_state.mode == ChatMode::Connected;
                 self.chat_client = None;
-                if let Some(mut server) = self.chat_server.take() {
-                    server.shutdown();
-                }
+                // Der Host-Server läuft bewusst WEITER: Ein Disconnect der
+                // (Loopback-)Verbindung darf nicht den gesamten Server
+                // stoppen — beendet ist nur diese eine Verbindung. Gestoppt
+                // wird der Server weiterhin explizit über "Chat verlassen".
+                let is_hosting = self.chat_state.is_hosting;
                 let host_addr = self.chat_state.host_addr.clone();
                 let username = self.chat_state.username.clone();
+                let status = if is_hosting {
+                    format!(
+                        "{reason} Der Host läuft auf Port {} weiter — du kannst dich neu verbinden.",
+                        self.config.chat_port
+                    )
+                } else {
+                    reason
+                };
                 self.chat_state = ChatState {
                     mode: ChatMode::Disconnected,
-                    is_hosting: false,
+                    is_hosting,
                     host_addr,
                     username,
-                    status: Some(reason),
+                    status: Some(status),
                     ..ChatState::default()
                 };
                 if was_connected {
@@ -1081,7 +1143,7 @@ impl MindGridApp {
                         Vec2::splat(30.0),
                         Some(p.text_muted),
                         p.bg_hover,
-                        "Datei anhängen (max. 8 MB)",
+                        "Datei anhängen (max. ca. 6 MB)",
                     )
                     .clicked()
                     {
@@ -1192,19 +1254,26 @@ impl MindGridApp {
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
                         draw_ui_icon(ui, 14.0, UiIcon::Document, Some(p.text_muted));
-                        let kb = (att.size_bytes() / 1024).max(1);
-                        ui.label(
-                            RichText::new(format!("{} ({} KB)", att.name, kb))
-                                .size(12.0)
-                                .color(p.text_muted),
-                        );
-                        let msg = msg.clone();
-                        if ui
-                            .link(RichText::new("Speichern").size(11.5))
-                            .on_hover_text("Anhang unter beliebigem Pfad speichern")
-                            .clicked()
-                        {
-                            self.chat_save_attachment(&msg);
+                        // Anhänge, die in der History nur als Metadaten
+                        // ankamen (Byte-Budget der History-Zeile), haben
+                        // keine Daten und können nicht gespeichert werden.
+                        let loaded = !att.data_b64.is_empty();
+                        let label = if loaded {
+                            let kb = (att.size_bytes() / 1024).max(1);
+                            format!("{} ({} KB)", att.name, kb)
+                        } else {
+                            format!("{} (nicht geladen)", att.name)
+                        };
+                        ui.label(RichText::new(label).size(12.0).color(p.text_muted));
+                        if loaded {
+                            let msg = msg.clone();
+                            if ui
+                                .link(RichText::new("Speichern").size(11.5))
+                                .on_hover_text("Anhang unter beliebigem Pfad speichern")
+                                .clicked()
+                            {
+                                self.chat_save_attachment(&msg);
+                            }
                         }
                     });
                 }
