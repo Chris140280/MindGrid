@@ -472,7 +472,7 @@ fn extract_date_from_folder_path(name: &str) -> Option<NaiveDate> {
 /// Dekodiert importierte Datei-Bytes: Gültiges UTF-8 (mit oder ohne BOM)
 /// hat Vorrang; andernfalls wird als Windows-1252 gelesen, damit deutsche
 /// Umlaute aus ANSI-Dateien lesbar bleiben statt zu U+FFFD zu werden.
-fn decode_import_bytes(bytes: &[u8]) -> String {
+pub(crate) fn decode_import_bytes(bytes: &[u8]) -> String {
     // UTF-8-BOM entfernen, bevor dekodiert wird.
     let bytes = bytes
         .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
@@ -512,8 +512,17 @@ pub fn import_markdown_zip<R: Read + Seek>(
     let mut archive = ZipArchive::new(reader)
         .map_err(|e| format!("ZIP-Archiv konnte nicht geöffnet werden: {e}"))?;
 
+    // Zusätzlich zum Limit pro Eintrag: Anzahl gelesener Dateien und
+    // kumulierte Gesamtgröße begrenzen. Ohne diese Limits könnte ein
+    // präpariertes ZIP mit vielen Einträgen die akkumulierten Import-Texte
+    // beliebig wachsen lassen (OOM).
+    const MAX_IMPORT_FILES: usize = 2000;
+    const MAX_IMPORT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
     let mut all_entries = Vec::new();
     let mut file_count = 0usize;
+    let mut read_file_count = 0usize;
+    let mut total_bytes: u64 = 0;
 
     for i in 0..archive.len() {
         let file = archive
@@ -547,6 +556,14 @@ pub fn import_markdown_zip<R: Read + Seek>(
             continue;
         }
 
+        // Eintragszahl-Limit: zählt die Dateien, die tatsächlich zum
+        // Import gelesen werden (übersprungene wie Verzeichnisse,
+        // __MACOSX/ oder Nicht-Markdown-Dateien zählen nicht mit).
+        read_file_count += 1;
+        if read_file_count > MAX_IMPORT_FILES {
+            return Err("ZIP-Archiv enthält zu viele Dateien (Maximum: 2000).".to_string());
+        }
+
         // Größenlimit pro Eintrag (100 MB): schützt vor Zip-Bomben und
         // versehentlichen Riesen-Dateien; ohne Limit würde read_to_end das
         // Archiv vollständig in den Speicher laden. Das Limit wird doppelt
@@ -559,6 +576,14 @@ pub fn import_markdown_zip<R: Read + Seek>(
             ));
         }
 
+        // Kumulierte Gesamtgröße über alle gelesenen Einträge — wie das
+        // Einzel-Limit doppelt prüfen: am Header (kann gelogen sein) und
+        // nach dem tatsächlichen Lesen. `saturating_add`, damit ein
+        // manipulierter Header mit riesiger Größenangabe nicht überläuft.
+        if total_bytes.saturating_add(file.size()) > MAX_IMPORT_TOTAL_BYTES {
+            return Err("ZIP-Archiv ist insgesamt zu groß (Maximum: 256 MB).".to_string());
+        }
+
         let mut bytes = Vec::new();
         file.take(MAX_IMPORT_ENTRY_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -567,6 +592,10 @@ pub fn import_markdown_zip<R: Read + Seek>(
             return Err(format!(
                 "Datei '{name}' im ZIP ist zu groß (Maximum: 100 MB)."
             ));
+        }
+        total_bytes += bytes.len() as u64;
+        if total_bytes > MAX_IMPORT_TOTAL_BYTES {
+            return Err("ZIP-Archiv ist insgesamt zu groß (Maximum: 256 MB).".to_string());
         }
         let raw = decode_import_bytes(&bytes);
 
@@ -868,6 +897,29 @@ Erster Text.
             NaiveDate::from_ymd_opt(2026, 3, 2).unwrap()
         );
         assert_eq!(imported[1].body, "Zweiter Tag");
+    }
+
+    #[test]
+    fn test_zip_import_rejects_too_many_files() {
+        let fallback_date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let default_time = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
+
+        let cursor = Cursor::new(Vec::new());
+        let mut zip = ZipWriter::new(cursor);
+        let opts = SimpleFileOptions::default();
+
+        // 2001 Markdown-Dateien: eine über dem Limit von 2000.
+        for i in 0..2001 {
+            zip.start_file(format!("2026/01/{i:04}.md"), opts).unwrap();
+            zip.write_all(b"x").unwrap();
+        }
+
+        let bytes = zip.finish().unwrap().into_inner();
+        let result = import_markdown_zip(Cursor::new(bytes), fallback_date, default_time);
+        let Err(e) = result else {
+            panic!("ZIP mit zu vielen Dateien wurde nicht abgelehnt");
+        };
+        assert!(e.contains("zu viele Dateien"), "{e}");
     }
 
     #[test]

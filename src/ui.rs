@@ -2417,8 +2417,12 @@ impl MindGridApp {
                     Err(e) => self.set_status(e, true),
                 }
             } else {
-                match fs::read_to_string(&path) {
-                    Ok(raw) => {
+                match fs::read(&path) {
+                    Ok(bytes) => {
+                        // Wie bei ZIP-Inhalten dekodieren: UTF-8 mit Vorrang,
+                        // sonst Windows-1252 — damit ANSI-Dateien mit
+                        // deutschen Umlauten nicht am Encoding scheitern.
+                        let raw = crate::markdown::decode_import_bytes(&bytes);
                         let entries = import_markdown(&raw, self.selected_date, now_time);
                         if entries.is_empty() {
                             self.set_status("Keine Notizen in der Datei gefunden.", true);
