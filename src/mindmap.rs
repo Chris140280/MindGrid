@@ -24,6 +24,10 @@ use crate::ui::{icon_button, icon_only_button, render_markdown_preview_colored, 
 
 /// Heartbeat-Intervall (Präsenz + Live-Neuladen der Knoten).
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+/// Backoff für Ladeversuche der Projektliste: Nach einem Fehlschlag wird
+/// erst nach dieser Zeit erneut versucht — die blockierenden SQLite-Zugriffe
+/// würden sonst in jedem Frame die UI ausbremsen.
+const PROJECTS_LOAD_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Präsenz-Fenster: Nutzer gelten als "aktiv", wenn der Heartbeat jünger ist.
 const PRESENCE_WINDOW_SECS: i64 = 15;
 /// Zoomgrenzen.
@@ -168,6 +172,8 @@ pub struct MindmapState {
     pub edit_project_name: String,
     pub edit_project_desc: String,
     pub last_heartbeat: Instant,
+    /// Zeitstempel des letzten Ladeversuchs der Projektliste (Backoff).
+    pub last_load_attempt: Instant,
     pub needs_initial_center: bool,
 }
 
@@ -202,6 +208,7 @@ impl Default for MindmapState {
             edit_project_name: String::new(),
             edit_project_desc: String::new(),
             last_heartbeat: Instant::now() - HEARTBEAT_INTERVAL,
+            last_load_attempt: Instant::now() - PROJECTS_LOAD_RETRY_INTERVAL,
             needs_initial_center: true,
         }
     }
@@ -254,6 +261,14 @@ impl MindGridApp {
             self.mindmap.projects_loaded = true;
             return;
         }
+        // Backoff: Nach einem Fehlschlag (z. B. Netzlaufwerk nicht
+        // erreichbar) nicht in jedem Frame erneut versuchen — die
+        // blockierenden SQLite-Zugriffe würden sonst die UI dauerhaft
+        // ausbremsen und die Statusmeldung in jedem Frame erneuern.
+        if self.mindmap.last_load_attempt.elapsed() < PROJECTS_LOAD_RETRY_INTERVAL {
+            return;
+        }
+        self.mindmap.last_load_attempt = Instant::now();
         let ok = self.mindmap_reload_projects();
         // Flag erst bei Erfolg setzen — bei einem Fehler (z. B. Netzlaufwerk
         // momentan nicht erreichbar) versucht der nächste Aufruf es erneut.
@@ -294,6 +309,14 @@ impl MindGridApp {
 
     /// Knoten des aktiven Projekts neu laden.
     pub(crate) fn mindmap_reload_nodes(&mut self) {
+        // Während ein Knoten gezogen wird, nicht aus der DB neu laden: Die
+        // Drag-Position existiert nur in self.mindmap.nodes und würde durch
+        // die DB-Daten überschrieben — drag_stopped würde dann die alte
+        // Position persistieren (Knoten springt zurück). Der Reload wird
+        // nachgeholt, sobald der Drag beendet ist (siehe mindmap_draw_canvas).
+        if self.mindmap.dragging_node.is_some() {
+            return;
+        }
         let Some(project_id) = self.mindmap.active_project else {
             self.mindmap.nodes.clear();
             return;
@@ -1266,6 +1289,9 @@ impl MindGridApp {
                         }
                     }
                 }
+                // Den während des Drags aufgeschobenen Reload nachholen
+                // (siehe mindmap_reload_nodes).
+                self.mindmap_reload_nodes();
             }
             if node_resp.clicked() {
                 selected_this_frame = Some(node.id);
@@ -1344,6 +1370,7 @@ impl MindGridApp {
         let overlay_rect = rect.expand2(Vec2::new(24.0, 8.0));
         let mut commit = false;
         let mut cancel = false;
+        let mut editor_has_focus = false;
 
         egui::Area::new(egui::Id::new("mindmap_node_editor"))
             .fixed_pos(overlay_rect.min)
@@ -1361,6 +1388,7 @@ impl MindGridApp {
                             .font(egui::TextStyle::Body)
                             .id(egui::Id::new("mindmap_node_edit_field"));
                         let editor_resp = ui.add(editor);
+                        editor_has_focus = editor_resp.has_focus();
                         if self.mindmap.edit_request_focus {
                             self.mindmap.edit_request_focus = false;
                             editor_resp.request_focus();
@@ -1372,15 +1400,20 @@ impl MindGridApp {
                 let _ = response;
             });
 
-        // Enter = übernehmen, Esc = abbrechen.
-        ctx.input(|i| {
-            if i.key_pressed(Key::Enter) && !i.modifiers.shift {
-                commit = true;
-            }
-            if i.key_pressed(Key::Escape) {
-                cancel = true;
-            }
-        });
+        // Enter = übernehmen, Esc = abbrechen — aber nur, wenn das
+        // Edit-Feld tatsächlich Tastaturfokus hat. Sonst würde z. B. Enter
+        // in einem anderen Dialog (Projekt anlegen/umbenennen) den
+        // Knotentext übernehmen bzw. Esc die Bearbeitung abbrechen.
+        if editor_has_focus {
+            ctx.input(|i| {
+                if i.key_pressed(Key::Enter) && !i.modifiers.shift {
+                    commit = true;
+                }
+                if i.key_pressed(Key::Escape) {
+                    cancel = true;
+                }
+            });
+        }
 
         if cancel {
             self.mindmap.editing_node = None;
