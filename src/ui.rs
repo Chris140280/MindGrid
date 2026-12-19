@@ -945,10 +945,31 @@ impl MindGridApp {
         let mut lines: Vec<String> = note.content.lines().map(|l| l.to_string()).collect();
         for &idx in line_indices {
             if let Some(line) = lines.get_mut(idx) {
-                if let Some(pos) = line.find("[ ]") {
-                    line.replace_range(pos..pos + 3, "[x]");
-                } else if let Some(pos) = line.find("[x]").or_else(|| line.find("[X]")) {
-                    line.replace_range(pos..pos + 3, "[ ]");
+                // Nur die Checkbox am Zeilenpräfix umschalten (nach
+                // trim_start, exakt wie die Preview sie erkennt) — ein
+                // "[ ]" mitten im Fließtext darf nicht verändert werden.
+                let indent = line.len() - line.trim_start().len();
+                let body = &line[indent..];
+                let checkbox_pos = if body.starts_with("- [ ] ")
+                    || body.starts_with("- [x] ")
+                    || body.starts_with("- [X] ")
+                {
+                    Some(indent + 2)
+                } else if body.starts_with("[ ] ")
+                    || body.starts_with("[x] ")
+                    || body.starts_with("[X] ")
+                {
+                    Some(indent)
+                } else {
+                    None
+                };
+                if let Some(pos) = checkbox_pos {
+                    let new_mark = if line[pos..].starts_with("[ ]") {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    line.replace_range(pos..pos + 3, new_mark);
                 }
             }
         }
@@ -979,24 +1000,27 @@ impl MindGridApp {
         }
     }
 
-    fn save_edited_note(&mut self, id: i64) {
+    /// Speichert die laufende Bearbeitung. Gibt true zurück, wenn die Notiz
+    /// tatsächlich gespeichert wurde — Aufrufer (z. B. der Verwerfen-Dialog)
+    /// müssen ihren Zustand danach konsistent halten können.
+    fn save_edited_note(&mut self, id: i64) -> bool {
         // Schutz gegen auseinandergelaufene Zustände: Das Editor-Fenster darf
         // nur unter der Notiz speichern, die gerade wirklich bearbeitet wird.
         if self.editing_id != Some(id) {
             self.set_status("Bearbeitung dieser Notiz ist nicht mehr aktiv.", true);
-            return;
+            return false;
         }
         let content = self.edit_content.trim().to_string();
         if content.is_empty() {
             self.set_status("Notiztext darf nicht leer sein.", true);
-            return;
+            return false;
         }
         let time = match Self::parse_time_input(&self.edit_time_str) {
             Ok(t) => t,
             Err(e) => {
                 self.edit_invalid_time = true;
                 self.set_status(e, true);
-                return;
+                return false;
             }
         };
         // Ungültige Datumseingabe: Speichern abbrechen statt still umzubuchen.
@@ -1005,7 +1029,7 @@ impl MindGridApp {
             Err(e) => {
                 self.edit_invalid_date = true;
                 self.set_status(e, true);
-                return;
+                return false;
             }
         };
         self.edit_invalid_time = false;
@@ -1049,12 +1073,17 @@ impl MindGridApp {
                         self.refresh_all();
                         self.set_status("Notiz aktualisiert.", false);
                     }
+                    true
                 }
                 Err(e) => {
                     self.refresh_all();
                     self.set_status(e, true);
+                    false
                 }
             }
+        } else {
+            self.set_status("Keine Datenbankverbindung aktiv.", true);
+            false
         }
     }
 
@@ -1255,6 +1284,7 @@ impl MindGridApp {
             self.wiki_current = None;
             self.wiki_backlinks.clear();
             self.wiki_attachments.clear();
+            self.wiki_texture_cache.clear();
             return;
         };
         let list = db.search_articles(&self.wiki_query);
@@ -1267,8 +1297,24 @@ impl MindGridApp {
         if let Some(id) = self.wiki_current_id {
             match db.get_article(id) {
                 Ok(article) => {
-                    self.wiki_backlinks = db.get_backlinks(&article.title).unwrap_or_default();
-                    self.wiki_attachments = db.get_attachments_for_article(id).unwrap_or_default();
+                    // DB-Fehler nicht still als leere Listen erscheinen
+                    // lassen — als Statusmeldung melden.
+                    match db.get_backlinks(&article.title) {
+                        Ok(links) => self.wiki_backlinks = links,
+                        Err(e) => deferred_err = Some(e),
+                    }
+                    match db.get_attachments_for_article(id) {
+                        Ok(attachments) => self.wiki_attachments = attachments,
+                        Err(e) => deferred_err = Some(e),
+                    }
+                    // Textur-Cache auf die Bilder des aktuellen Artikels
+                    // begrenzen, damit er nicht unbegrenzt wächst (analog
+                    // zum Leeren der Notiz-Texturen in refresh_all).
+                    let referenced: HashSet<i64> = extract_attachment_ids(&article.content)
+                        .into_iter()
+                        .collect();
+                    self.wiki_texture_cache
+                        .retain(|att_id, _| referenced.contains(att_id));
                     self.wiki_current = Some(article);
                 }
                 Err(e) => {
@@ -1283,6 +1329,7 @@ impl MindGridApp {
                         self.wiki_current_id = None;
                         self.wiki_current = None;
                         self.wiki_backlinks.clear();
+                        self.wiki_texture_cache.clear();
                         self.wiki_editing = false;
                     } else {
                         deferred_err = Some(e);
@@ -1293,6 +1340,7 @@ impl MindGridApp {
             self.wiki_current = None;
             self.wiki_backlinks.clear();
             self.wiki_attachments.clear();
+            self.wiki_texture_cache.clear();
         }
         if let Some(e) = deferred_err {
             self.set_status(e, true);
@@ -1305,11 +1353,17 @@ impl MindGridApp {
         self.wiki_editing = false;
         self.wiki_pending_new_title = None;
         self.refresh_wiki();
+        // Nur übernehmen, wenn wirklich der angeforderte Artikel geladen
+        // wurde: Bei einem Ladefehler steht in wiki_current noch der
+        // Vorgänger-Artikel — dessen Felder dürfen nicht unter der neuen
+        // ID in die Editor-Felder wandern.
         if let Some(article) = &self.wiki_current {
-            self.wiki_edit_title = article.title.clone();
-            self.wiki_edit_category = article.category.clone();
-            self.wiki_edit_content = article.content.clone();
-            self.wiki_edit_updated_at = article.updated_at.clone();
+            if article.id == id {
+                self.wiki_edit_title = article.title.clone();
+                self.wiki_edit_category = article.category.clone();
+                self.wiki_edit_content = article.content.clone();
+                self.wiki_edit_updated_at = article.updated_at.clone();
+            }
         }
     }
 
@@ -1320,6 +1374,7 @@ impl MindGridApp {
         self.wiki_dirty = false;
         self.wiki_backlinks.clear();
         self.wiki_attachments.clear();
+        self.wiki_texture_cache.clear();
         self.wiki_show_symbol_popup = false;
         self.wiki_editing = true;
         self.wiki_edit_title = title.clone().unwrap_or_default();
@@ -1385,20 +1440,28 @@ impl MindGridApp {
             Ok(id) => {
                 // Anhänge, die nicht mehr im Inhalt referenziert sind, entfernen.
                 let refs = extract_attachment_ids(&content);
-                let _ = db.delete_unreferenced_article_attachments(id, &refs);
+                let cleanup_err = db.delete_unreferenced_article_attachments(id, &refs).err();
                 self.wiki_editing = false;
                 self.wiki_dirty = false;
                 self.wiki_pending_new_title = None;
                 self.wiki_current_id = Some(id);
                 self.refresh_all();
-                self.set_status(
-                    if was_new {
-                        "Artikel erstellt."
-                    } else {
-                        "Artikel gespeichert."
-                    },
-                    false,
-                );
+                match cleanup_err {
+                    Some(e) => self.set_status(
+                        format!(
+                            "Artikel gespeichert, aber unreferenzierte Anhänge konnten nicht aufgeräumt werden: {e}"
+                        ),
+                        true,
+                    ),
+                    None => self.set_status(
+                        if was_new {
+                            "Artikel erstellt."
+                        } else {
+                            "Artikel gespeichert."
+                        },
+                        false,
+                    ),
+                }
             }
             Err(e) => self.set_status(e, true),
         }
@@ -1492,23 +1555,47 @@ impl MindGridApp {
         let author = self.current_author.clone();
         let date = self.selected_date;
         let pending = std::mem::take(&mut self.pending_attachments);
+        let mut failures: Vec<String> = Vec::new();
+        let mut saved = false;
+        let mut insert_err: Option<String> = None;
         if let Some(db) = self.db.as_mut() {
             match db.insert_note(date, time, &symbol, &content, &author, &code_language) {
                 Ok(note_id) => {
+                    // Anhang-Fehler nicht still verschlucken.
                     for attachment in &pending {
-                        let _ = db.add_attachment(
+                        if let Err(e) = db.add_attachment(
                             note_id,
                             &attachment.file_name,
                             attachment.kind,
                             &attachment.data,
-                        );
+                        ) {
+                            failures.push(format!("{}: {}", attachment.file_name, e));
+                        }
                     }
-                    self.new_content.clear();
+                    saved = true;
                 }
-                Err(_) => {
-                    self.pending_attachments = pending;
-                }
+                Err(e) => insert_err = Some(e),
             }
+        }
+        if saved {
+            self.new_content.clear();
+            if !failures.is_empty() {
+                self.set_status(
+                    format!(
+                        "Notiz gespeichert, aber Anhänge fehlen: {}",
+                        failures.join("; ")
+                    ),
+                    true,
+                );
+            }
+        } else {
+            // Beim Beenden ist keine Meldung mehr darstellbar; die Inhalte
+            // landen stattdessen in einer Wiederherstellungsdatei (wie beim
+            // Notiz-Editor), damit nichts still verloren geht.
+            let reason =
+                insert_err.unwrap_or_else(|| "Keine Datenbankverbindung aktiv".to_string());
+            Self::write_recovery_copy(date, time, &symbol, &content, &code_language, &reason);
+            self.pending_attachments = pending;
         }
     }
 
@@ -1670,48 +1757,49 @@ impl MindGridApp {
             content.push_str(&text);
             self.set_status("Text aus der Zwischenablage eingefügt.", false);
         } else if let Some((name, png)) = self.read_clipboard_image() {
-            // Bei einer bestehenden, offenen Bearbeitung den Anhang sofort
-            // speichern — pending_attachments würde beim Speichern der
-            // bearbeiteten Notiz verworfen.
-            let mut handled = false;
+            // Im Bearbeiten-Kontext den Anhang sofort an der Notiz speichern:
+            // pending_attachments wird nur beim Speichern einer NEUEN Notiz
+            // (Composer) verrechnet — dort geparkte Bilder würden an der
+            // nächsten fremden Notiz hängen oder verloren gehen.
             if target == PasteTarget::Edit {
-                if let Some(editing_id) = self.editing_id {
-                    let result = self.db.as_mut().map(|db| {
-                        db.add_attachment(editing_id, &name, AttachmentKind::Image, &png)
-                    });
-                    match result {
-                        Some(Ok(_)) => {
-                            handled = true;
-                            self.refresh_all();
-                            self.set_status(
-                                "Bild aus der Zwischenablage als Anhang gespeichert.",
-                                false,
-                            );
+                match self.editing_id {
+                    Some(editing_id) => {
+                        let result = self.db.as_mut().map(|db| {
+                            db.add_attachment(editing_id, &name, AttachmentKind::Image, &png)
+                        });
+                        match result {
+                            Some(Ok(_)) => {
+                                self.refresh_all();
+                                self.set_status(
+                                    "Bild aus der Zwischenablage als Anhang gespeichert.",
+                                    false,
+                                );
+                            }
+                            Some(Err(e)) => {
+                                self.set_status(
+                                    format!("Bild konnte nicht gespeichert werden: {e}"),
+                                    true,
+                                );
+                            }
+                            None => {
+                                self.set_status("Keine Datenbankverbindung aktiv.", true);
+                            }
                         }
-                        Some(Err(e)) => {
-                            self.set_status(
-                                format!("Bild konnte nicht gespeichert werden: {e}"),
-                                true,
-                            );
-                        }
-                        None => {}
+                    }
+                    None => {
+                        self.set_status(
+                            "Keine Notiz in Bearbeitung — Bild konnte nicht angehängt werden.",
+                            true,
+                        );
                     }
                 }
-            }
-            if !handled {
+            } else {
                 self.pending_attachments.push(PendingAttachment {
                     file_name: name,
                     kind: AttachmentKind::Image,
                     data: png,
                 });
-                if target == PasteTarget::Edit {
-                    self.set_status(
-                        "Bild aus der Zwischenablage als ausstehenden Anhang abgelegt.",
-                        false,
-                    );
-                } else {
-                    self.set_status("Bild aus der Zwischenablage als Anhang eingefügt.", false);
-                }
+                self.set_status("Bild aus der Zwischenablage als Anhang eingefügt.", false);
             }
         } else {
             self.set_status(
@@ -2167,17 +2255,34 @@ impl MindGridApp {
         });
         if save {
             self.pending_discard_edit = None;
+            // Nur bei erfolgreichem Speichern gilt der Dialog als aufgelöst:
+            // Schlüge das Speichern fehl und das Editor-Fenster würde trotzdem
+            // geschlossen, gingen die Eingaben still verloren.
+            let mut saved_ok = true;
             match target {
-                DiscardEditTarget::NoteEdit => {
-                    if let Some(id) = self.editing_id {
-                        self.save_edited_note(id);
+                DiscardEditTarget::NoteEdit => match self.editing_id {
+                    Some(id) => saved_ok = self.save_edited_note(id),
+                    None => {
+                        // Bearbeitung ist bereits beendet (z. B. nach einem
+                        // Datumswechsel) — Speichern ist nicht mehr möglich.
+                        // Dialog auflösen, aber das Fenster offen lassen,
+                        // damit die Eingaben nicht verloren gehen.
+                        saved_ok = false;
+                        self.set_status(
+                            "Diese Notiz wird nicht mehr bearbeitet — bitte erneut öffnen.",
+                            true,
+                        );
                     }
-                }
+                },
                 DiscardEditTarget::WikiEdit => {
                     if self.wiki_editing {
                         self.wiki_save();
                     }
                 }
+            }
+            if !saved_ok {
+                self.discard_edit_from_window = false;
+                return;
             }
         } else if discard {
             self.pending_discard_edit = None;
@@ -2465,9 +2570,23 @@ impl MindGridApp {
                 }
                 Some(Ok(false)) => {}
                 Some(Err(e)) => {
-                    self.db = None;
-                    self.db_error = Some(e.clone());
-                    self.set_status(format!("Datenbankverbindung unterbrochen: {e}"), true);
+                    // Transiente Sperren (z. B. SQLITE_BUSY "database is
+                    // locked" durch einen anderen Client) trennen die
+                    // Verbindung nicht — sonst gäbe es kein Auto-Reconnect
+                    // und die App zeigte bis zum manuellen F5 alte Daten.
+                    let lower = e.to_lowercase();
+                    if lower.contains("locked") || lower.contains("busy") {
+                        self.set_status(
+                            format!(
+                                "Datenbank ist kurzzeitig gesperrt — neuer Versuch beim nächsten Sync: {e}"
+                            ),
+                            true,
+                        );
+                    } else {
+                        self.db = None;
+                        self.db_error = Some(e.clone());
+                        self.set_status(format!("Datenbankverbindung unterbrochen: {e}"), true);
+                    }
                 }
                 None => {}
             }
@@ -6566,25 +6685,29 @@ impl MindGridApp {
         if save.get() {
             match target {
                 EditorWindowTarget::Composer => self.save_new_note(),
-                EditorWindowTarget::EditNote(id) => self.save_edited_note(id),
+                EditorWindowTarget::EditNote(id) => {
+                    // Rückgabewert hier nicht nötig: Bei Erfolg läuft die
+                    // Bearbeitung im Fenster bewusst weiter (upstream),
+                    // bei einem Fehler bleibt es mit den Eingaben offen.
+                    self.save_edited_note(id);
+                }
             }
         }
-        // X-Button des Fensters: Bei ungespeicherten Änderungen erst den
-        // Verwerfen-Dialog zeigen (wie bei Esc/Abbrechen), statt die
-        // Bearbeitung still zu verwerfen.
-        if !open {
-            if let EditorWindowTarget::EditNote(id) = target {
-                if self.editing_id == Some(id)
-                    && self.note_edit_dirty
-                    && self.pending_discard_edit.is_none()
-                {
+        // X-Button und „Fertig“ des Fensters: Bei ungespeicherten Änderungen
+        // erst den Verwerfen-Dialog zeigen (wie bei Esc/Abbrechen), statt die
+        // Bearbeitung still zu verwerfen. Die Dirty-Prüfung gilt unabhängig
+        // von editing_id — auch eine schon beendete Bearbeitung (z. B. nach
+        // Datumswechsel) darf nicht still verworfen werden.
+        if done.get() || !open {
+            if let EditorWindowTarget::EditNote(_) = target {
+                if self.note_edit_dirty && self.pending_discard_edit.is_none() {
                     self.pending_discard_edit = Some(DiscardEditTarget::NoteEdit);
                     self.discard_edit_from_window = true;
                     open = true;
                 }
             }
         }
-        if done.get() || !open {
+        if (done.get() || !open) && self.pending_discard_edit.is_none() {
             // Beim Schließen eines Notiz-Editor-Fensters endet auch die
             // Inline-Bearbeitung derselben Notiz (Abbrechen-Semantik).
             if let EditorWindowTarget::EditNote(id) = target {
@@ -9206,7 +9329,17 @@ fn font_span_format(spec: &str, base_size: f32) -> (egui::FontFamily, f32) {
     for part in spec.split('|') {
         if let Some(name) = part.strip_prefix("f:") {
             if !name.is_empty() {
-                family = egui::FontFamily::Name(name.into());
+                // Nur erlaubte Schriftarten übernehmen (WIKI_FONTS, in
+                // main.rs als FontFamily registriert): Ein unbekannter Name
+                // würde beim Layout in epaint paniken ("FontFamily ... is
+                // not bound to any fonts") und die ganze App reißen.
+                // Groß-/Kleinschreibung wird auf die registrierte Schreibweise
+                // angeglichen; unbekannte Namen fallen auf die Standard-Family
+                // zurück.
+                let canonical = WIKI_FONTS.iter().find(|f| f.eq_ignore_ascii_case(name));
+                if let Some(&canonical) = canonical {
+                    family = egui::FontFamily::Name(canonical.into());
+                }
             }
         } else if let Some(sz) = part.strip_prefix("s:") {
             if let Ok(v) = sz.parse::<f32>() {
@@ -9381,15 +9514,22 @@ fn render_wiki_body(
             continue;
         }
 
-        // Tabellenblock sammeln und rendern.
-        if trimmed.starts_with('|') {
+        // Tabellenblock sammeln und rendern — nur wenn die Zeile tatsächlich
+        // eine gültige Tabellenzeile ist. Beginnt sie zwar mit "|", ist aber
+        // keine gültige Zeile (z. B. "| Notiz" ohne abschließendes "|"), fällt
+        // sie durch zur normalen Text-Darstellung; so schreitet die Schleife in
+        // jedem Pfad fort (sonst Endlosschleife, weil i unverändert bliebe und
+        // das äußere continue das i += 1 überspringen würde).
+        if trimmed.starts_with('|') && parse_table_row(lines[i]).is_some() {
             let mut rows: Vec<Vec<String>> = Vec::new();
             while i < lines.len() {
                 match parse_table_row(lines[i]) {
-                    Some(r) => rows.push(r),
+                    Some(r) => {
+                        rows.push(r);
+                        i += 1;
+                    }
                     None => break,
                 }
-                i += 1;
             }
             rows.retain(|r| !is_table_separator(r));
             render_markdown_table(ui, &rows, p);
@@ -9622,21 +9762,25 @@ fn find_case_insensitive_range(hay: &str, needle: &str) -> Option<(usize, usize)
         .windows(needle_chars.len())
         .position(|w| w == needle_chars)?;
 
-    // Flachierten Index auf den Original-Char-Index zurueckmappen.
+    // Flachierten Index auf den Original-Char-Index zurueckmappen. Liegt der
+    // Treffer mitten in der Kleinschreibungs-Expansion eines Zeichens (z. B.
+    // 'İ' -> "i̇"), wird naeherungsweise das umschliessende Zeichen als
+    // Trefferbeginn genommen, statt den Treffer ganz zu verlieren.
     let mut start_char = None;
     let mut flat = 0usize;
     for (i, c) in hay.chars().enumerate() {
-        if flat >= start_flat {
-            if flat == start_flat {
-                start_char = Some(i);
-            }
+        let next = flat + c.to_lowercase().count();
+        if start_flat < next {
+            start_char = Some(i);
             break;
         }
-        flat += c.to_lowercase().count();
+        flat = next;
     }
     let start_char = start_char?;
 
-    // Laenge des Treffers in Original-Chars bestimmen.
+    // Laenge des Treffers in Original-Chars bestimmen. Bei einer Expansion
+    // darf die gematchte Laenge ueberschiessen — dann wird das umschliessende
+    // Zeichen komplett markiert (naeherungsweise).
     let mut end_char = start_char;
     let mut matched = 0usize;
     for c in hay.chars().skip(start_char) {
@@ -9646,7 +9790,7 @@ fn find_case_insensitive_range(hay: &str, needle: &str) -> Option<(usize, usize)
         matched += c.to_lowercase().count();
         end_char += 1;
     }
-    if matched != needle_chars.len() {
+    if matched < needle_chars.len() {
         return None;
     }
 
