@@ -71,11 +71,12 @@ fn resolve_color(color: Color, flags: Flags, is_foreground: bool) -> Color32 {
     let bold = flags.contains(Flags::BOLD) || flags.contains(Flags::BOLD_ITALIC);
     let mut result = match color {
         Color::Named(named) => {
-            // Bold heisst bei ANSI konventionell helle Variante; Dim die dunkle.
+            // Bold heisst bei ANSI konventionell helle Variante. Dim wird
+            // unten einheitlich ueber die 60%-Abdunklung behandelt: to_dim()
+            // mappt helle Farben zusaetzlich auf die Normalpalette und
+            // wuerde zusammen mit der Abdunklung doppelt dimmen.
             let named = if is_foreground && bold && !dim {
                 named.to_bright()
-            } else if is_foreground && dim {
-                named.to_dim()
             } else {
                 named
             };
@@ -92,9 +93,15 @@ fn resolve_color(color: Color, flags: Flags, is_foreground: bool) -> Color32 {
         Color::Indexed(index) => indexed_color(index),
     };
     if dim && is_foreground {
-        // Dim ohne benannte Farbe: auf 60 % abdunkeln.
+        // Dim: auf 60 % abdunkeln. In u16 gerechnet, da die Kanaele u8 sind
+        // und r * 6 schon ab Kanalwert 43 ueberlaufen wuerde (Debug-Panic,
+        // Release verfaelscht die Farbe).
         let (r, g, b) = (result.r(), result.g(), result.b());
-        result = Color32::from_rgb(r * 6 / 10, g * 6 / 10, b * 6 / 10);
+        result = Color32::from_rgb(
+            ((r as u16 * 6) / 10) as u8,
+            ((g as u16 * 6) / 10) as u8,
+            ((b as u16 * 6) / 10) as u8,
+        );
     }
     result
 }
@@ -547,6 +554,35 @@ mod tests {
         // Invers gerendert: Zellvordergrund = Hintergrundfarbe (dunkel).
         let inv_fg = resolve_color(cells[1].bg, cells[1].flags, true);
         assert_eq!(inv_fg, DEFAULT_BG);
+    }
+
+    #[test]
+    fn test_dim_attenuates_once_without_overflow() {
+        // SGR 2 (dim) auf hellen Kanaelen: kein u8-Overflow, genau eine
+        // Abdunklung auf 60 % (204 * 6 / 10 = 122 = 0x7A).
+        let flags = Flags::DIM;
+        let dimmed = resolve_color(
+            Color::Spec(Rgb {
+                r: 0xCC,
+                g: 0xCC,
+                b: 0xCC,
+            }),
+            flags,
+            true,
+        );
+        assert_eq!(dimmed, Color32::from_rgb(0x7A, 0x7A, 0x7A));
+        // Benannte Farben werden nicht doppelt abgedunkelt (kein to_dim()
+        // plus 60 %): Dim auf Hellrot = 60 % des Hellrot-Paletteneintrags.
+        let bright_red = ANSI_PALETTE[9];
+        let expected = Color32::from_rgb(
+            ((bright_red.r() as u16 * 6) / 10) as u8,
+            ((bright_red.g() as u16 * 6) / 10) as u8,
+            ((bright_red.b() as u16 * 6) / 10) as u8,
+        );
+        assert_eq!(
+            resolve_color(Color::Named(NamedColor::BrightRed), flags, true),
+            expected
+        );
     }
 
     #[test]

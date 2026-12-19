@@ -125,11 +125,17 @@ impl MindGridApp {
                         .clicked()
                     {
                         self.terminal_shutdown();
-                        if let Err(e) = self.terminal_spawn() {
-                            self.set_status(
-                                format!("Terminal konnte nicht gestartet werden: {e}"),
-                                true,
-                            );
+                        match self.terminal_spawn() {
+                            Ok(()) => self.terminal_last_spawn_fail = None,
+                            Err(e) => {
+                                // Drossel setzen, damit der Lazy-Pfad nicht
+                                // schon im naechsten Frame erneut spawnt.
+                                self.terminal_last_spawn_fail = Some(std::time::Instant::now());
+                                self.set_status(
+                                    format!("Terminal konnte nicht gestartet werden: {e}"),
+                                    true,
+                                );
+                            }
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -150,7 +156,11 @@ impl MindGridApp {
                 let avail = ui.available_rect_before_wrap();
                 let rect = Rect::from_min_size(avail.min, Vec2::new(avail.width(), avail.height()));
                 let response = ui.allocate_rect(rect, Sense::click());
-                let focused = response.has_focus() || ctx.memory(|m| m.focused().is_none());
+                // Nur mit explizitem Fokus Tastatur an die Shell reichen —
+                // kein Fallback auf "kein Widget hat Fokus", sonst landet
+                // jedes Tippen ins Leere in der Shell. Fokus gibt es per
+                // Klick auf die Terminalfläche (request_focus unten).
+                let focused = response.has_focus();
                 if response.clicked() {
                     response.request_focus();
                 }
@@ -170,13 +180,20 @@ impl MindGridApp {
                     }
                 }
 
-                // Maus-Scroll (negativer Wert = nach unten in der Ausgabe)
+                // Maus-Scroll (negativer Wert = nach unten in der Ausgabe).
+                // Trackpad-Deltas sind oft kleiner als eine Zeile: den
+                // gebrochenen Rest ueber Frames hinweg aufsammeln, sonst
+                // scrollt nichts (Float-Anteil wurde pro Frame zu 0).
                 if response.hovered() {
                     let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
                     if scroll_y != 0.0 {
-                        let lines = (scroll_y / cell.y) as i32;
-                        if let Some(t) = &mut self.terminal {
-                            t.scroll(lines);
+                        let accumulated = self.terminal_scroll_rest + scroll_y / cell.y;
+                        let lines = accumulated.trunc() as i32;
+                        self.terminal_scroll_rest = accumulated - lines as f32;
+                        if lines != 0 {
+                            if let Some(t) = &mut self.terminal {
+                                t.scroll(lines);
+                            }
                         }
                     }
                 }
@@ -229,11 +246,17 @@ impl MindGridApp {
                     );
                     if btn.clicked() {
                         self.terminal_shutdown();
-                        if let Err(e) = self.terminal_spawn() {
-                            self.set_status(
-                                format!("Terminal konnte nicht gestartet werden: {e}"),
-                                true,
-                            );
+                        match self.terminal_spawn() {
+                            Ok(()) => self.terminal_last_spawn_fail = None,
+                            Err(e) => {
+                                // Drossel setzen, damit der Lazy-Pfad nicht
+                                // schon im naechsten Frame erneut spawnt.
+                                self.terminal_last_spawn_fail = Some(std::time::Instant::now());
+                                self.set_status(
+                                    format!("Terminal konnte nicht gestartet werden: {e}"),
+                                    true,
+                                );
+                            }
                         }
                     }
                 }
@@ -259,11 +282,17 @@ impl MindGridApp {
                 );
                 ui.add_space(12.0);
                 if ui.button("Erneut versuchen").clicked() {
-                    if let Err(e) = self.terminal_spawn() {
-                        self.set_status(
-                            format!("Terminal konnte nicht gestartet werden: {e}"),
-                            true,
-                        );
+                    match self.terminal_spawn() {
+                        Ok(()) => self.terminal_last_spawn_fail = None,
+                        Err(e) => {
+                            // Wie in den "Neue Sitzung"-Handlern: Drossel
+                            // setzen, sonst retryt der Lazy-Pfad pro Frame.
+                            self.terminal_last_spawn_fail = Some(std::time::Instant::now());
+                            self.set_status(
+                                format!("Terminal konnte nicht gestartet werden: {e}"),
+                                true,
+                            );
+                        }
                     }
                 }
             });
@@ -387,7 +416,8 @@ fn draw_cursor(
 /// Sammelt Tastatur- und Einfüge-Events als PTY-Bytefolgen.
 fn collect_key_input(ctx: &egui::Context) -> Vec<Vec<u8>> {
     let events = ctx.input(|i| i.events.clone());
-    let alt = ctx.input(|i| i.modifiers.alt);
+    let modifiers = ctx.input(|i| i.modifiers);
+    let alt = modifiers.alt;
     let mut out = Vec::new();
     for event in events {
         match event {
@@ -403,6 +433,18 @@ fn collect_key_input(ctx: &egui::Context) -> Vec<Vec<u8>> {
                 // Zeilenumbrueche als CR an die Shell.
                 let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
                 out.push(normalized.into_bytes());
+            }
+            // egui-winit faengt Strg+C/Strg+X als Copy/Cut ab, bevor ein
+            // Key-Event entsteht — die Steuerbytes an die Shell reichen.
+            Event::Copy => {
+                if modifiers.ctrl || modifiers.command {
+                    out.push(vec![0x03]); // Strg+C (SIGINT)
+                }
+            }
+            Event::Cut => {
+                if modifiers.ctrl || modifiers.command {
+                    out.push(vec![0x18]); // Strg+X
+                }
             }
             Event::Key {
                 key,
@@ -423,8 +465,11 @@ fn collect_key_input(ctx: &egui::Context) -> Vec<Vec<u8>> {
 /// Ordnet ein Key-Event einer PTY-Bytefolge zu. Druckbare Zeichen kommen als
 /// Text-Event (hier nicht behandelt); nur Ctrl-Kombinationen und Sondertasten.
 fn key_input_bytes(key: Key, modifiers: egui::Modifiers) -> Option<Vec<u8>> {
-    // Ctrl + Buchstabe → Steuerzeichen 0x01..0x1A
-    if modifiers.ctrl && !modifiers.alt && !modifiers.command {
+    // Ctrl + Buchstabe → Steuerzeichen 0x01..0x1A.
+    // Achtung: Unter Windows setzt egui-winit `command` == `ctrl` — ein
+    // zusaetzliches `!modifiers.command` wuerde diesen Zweig dort komplett
+    // deaktivieren (alle Strg+Buchstabe-Kombinationen blieben ungesendet).
+    if modifiers.ctrl && !modifiers.alt {
         let letter = match key {
             Key::A => Some(b'a'),
             Key::B => Some(b'b'),
@@ -487,20 +532,8 @@ fn key_input_bytes(key: Key, modifiers: egui::Modifiers) -> Option<Vec<u8>> {
         Key::ArrowDown => csi_seq(b'B', &modifiers),
         Key::ArrowRight => csi_seq(b'C', &modifiers),
         Key::ArrowLeft => csi_seq(b'D', &modifiers),
-        Key::Home => {
-            if modifiers.ctrl || modifiers.shift || modifiers.alt {
-                b"\x1b[1;1H".to_vec()
-            } else {
-                b"\x1b[H".to_vec()
-            }
-        }
-        Key::End => {
-            if modifiers.ctrl || modifiers.shift || modifiers.alt {
-                b"\x1b[1;1F".to_vec()
-            } else {
-                b"\x1b[F".to_vec()
-            }
-        }
+        Key::Home => csi_seq(b'H', &modifiers),
+        Key::End => csi_seq(b'F', &modifiers),
         Key::PageUp => b"\x1b[5~".to_vec(),
         Key::PageDown => b"\x1b[6~".to_vec(),
         Key::Insert => b"\x1b[2~".to_vec(),

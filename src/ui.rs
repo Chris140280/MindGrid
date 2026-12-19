@@ -208,6 +208,8 @@ pub struct MindGridApp {
     pub(crate) terminal: Option<crate::terminal::TerminalBackend>,
     /// Letzter fehlgeschlagener Terminal-Spawn (Drossel gegen Retry pro Frame).
     pub(crate) terminal_last_spawn_fail: Option<std::time::Instant>,
+    /// Gebrochener Scroll-Rest aus Trackpad-Deltas < 1 Zeile (Akkumulator).
+    pub(crate) terminal_scroll_rest: f32,
 
     // Projekte / gemeinsame Mindmaps
     pub(crate) mindmap: crate::mindmap::MindmapState,
@@ -426,6 +428,7 @@ impl MindGridApp {
 
             terminal: None,
             terminal_last_spawn_fail: None,
+            terminal_scroll_rest: 0.0,
             mindmap: crate::mindmap::MindmapState::default(),
         };
 
@@ -7968,6 +7971,13 @@ impl eframe::App for MindGridApp {
         }
         if self.config.show_terminal {
             self.render_terminal_view(ctx, &p);
+        } else if self.terminal.is_some() {
+            // Terminal-Ansicht wurde verlassen (z. B. über die Ansichts-
+            // Auswahl in der Top-Bar): Sitzung beenden, damit Reader-Thread
+            // und PTY-Channel aufgeräumt werden — sonst läuft die Shell
+            // unbemerkt weiter und der ungebundene Channel füllt sich
+            // ungebremst. Zentrale Stelle statt einzelner Klick-Handler.
+            self.terminal_shutdown();
         }
         self.render_settings_modal(ctx, &p);
         self.render_help_modal(ctx, &p);
