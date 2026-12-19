@@ -875,7 +875,8 @@ fn append_highlighted_line(
     // Highlighter kann bei einem offenen Kommentar vorzeitig zurückkehren,
     // ohne das Zustandsflag zu setzen.
     if spec.mode == Mode::Generic {
-        let block_state = BlockCommentState::new(spec.block_comment, spec.string_quotes);
+        let block_state =
+            BlockCommentState::new(spec.block_comment, spec.string_quotes, spec.line_comments);
         block_state.feed(line, &mut state.in_block_comment);
     }
 }
@@ -1071,11 +1072,20 @@ fn highlight_generic_line(
 struct BlockCommentState {
     block: Option<(&'static str, &'static str)>,
     quotes: &'static [char],
+    line_comments: &'static [&'static str],
 }
 
 impl BlockCommentState {
-    fn new(block: Option<(&'static str, &'static str)>, quotes: &'static [char]) -> Self {
-        Self { block, quotes }
+    fn new(
+        block: Option<(&'static str, &'static str)>,
+        quotes: &'static [char],
+        line_comments: &'static [&'static str],
+    ) -> Self {
+        Self {
+            block,
+            quotes,
+            line_comments,
+        }
     }
 
     fn feed(&self, line: &str, state: &mut Option<&'static str>) {
@@ -1110,6 +1120,17 @@ impl BlockCommentState {
                 }
                 i += 1;
                 continue;
+            }
+            // Zeilenkommentar: der Rest der Zeile ist Kommentar — innerhalb
+            // davon weder nach /* noch nach */ suchen (sonst oeffnet z. B.
+            // "// TODO: /* ..." einen Blockkommentar-Zustand fuer alle
+            // Folgezeilen).
+            if self
+                .line_comments
+                .iter()
+                .any(|p| starts_with_at(&chars, i, p))
+            {
+                break;
             }
             if self.quotes.contains(&c) {
                 in_str = Some(c);
@@ -1322,8 +1343,16 @@ fn highlight_key_value_line(
     // Schlüssel: erstes ':' außerhalb eines Strings
     let mut key_end: Option<usize> = None;
     let mut in_str: Option<char> = None;
-    for (idx, &c) in chars.iter().enumerate() {
+    let mut idx = 0;
+    while idx < chars.len() {
+        let c = chars[idx];
         if let Some(q) = in_str {
+            if c == '\\' && idx + 1 < chars.len() {
+                // Escape-Sequenz: das nächste Zeichen beendet den String
+                // nicht (z. B. \" in JSON) — wie im Generic-Modus.
+                idx += 2;
+                continue;
+            }
             if c == q {
                 in_str = None;
             }
@@ -1333,6 +1362,7 @@ fn highlight_key_value_line(
             key_end = Some(idx);
             break;
         }
+        idx += 1;
     }
 
     if let Some(colon) = key_end {
@@ -1379,11 +1409,21 @@ fn highlight_value(
         }
         if spec.string_quotes.contains(&c) {
             let mut j = i + 1;
-            while j < chars.len() && chars[j] != c {
+            while j < chars.len() {
+                if chars[j] == '\\' && j + 1 < chars.len() {
+                    // Escape-Sequenz: das nächste Zeichen beendet den String
+                    // nicht (z. B. \" in JSON) — wie im Generic-Modus.
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == c {
+                    j += 1;
+                    break;
+                }
                 j += 1;
             }
-            j = (j + 1).min(chars.len());
-            emit(job, &chars[i..j].iter().collect::<String>(), &string_fmt);
+            let text: String = chars[i..j.min(chars.len())].iter().collect();
+            emit(job, &text, &string_fmt);
             i = j;
             continue;
         }
@@ -1633,6 +1673,22 @@ mod tests {
     }
 
     #[test]
+    fn test_keyvalue_escaped_quote_in_string() {
+        // Escaptes Quote (\"): der String endet erst am echten Schlussquote,
+        // die Key-Erkennung findet das ':' dahinter (wie im Generic-Modus).
+        let job = highlight_code("json", "\"a\\\"b\": \"x\\\"y\"", &colors(), 12.0);
+        let texts: Vec<&str> = job
+            .sections
+            .iter()
+            .map(|s| &job.text[s.byte_range.clone()] as &str)
+            .collect();
+        // Schlüssel inklusive escaptem Quote als eine Sektion.
+        assert!(texts.contains(&"\"a\\\"b\""), "{:?}", texts);
+        // Wert-String läuft bis zum echten Schlussquote.
+        assert!(texts.contains(&"\"x\\\"y\""), "{:?}", texts);
+    }
+
+    #[test]
     fn test_all_listed_languages_are_supported() {
         for lang in CODE_LANGUAGES {
             let job = highlight_code(lang.id, "x = 1\n", &colors(), 12.0);
@@ -1669,7 +1725,7 @@ mod tests {
     #[test]
     fn test_block_comment_state_ignores_quotes_across_lines() {
         let mut state: Option<&'static str> = None;
-        let bs = BlockCommentState::new(Some(("/*", "*/")), &['"', '\'']);
+        let bs = BlockCommentState::new(Some(("/*", "*/")), &['"', '\''], &["//"]);
         bs.feed("/* er sagte \"hi", &mut state);
         assert!(state.is_some(), "Kommentar muss weiterlaufen");
         bs.feed("weiter \" */ x", &mut state);
@@ -1679,7 +1735,7 @@ mod tests {
     #[test]
     fn test_block_comment_state_escape_in_string() {
         let mut state: Option<&'static str> = None;
-        let bs = BlockCommentState::new(Some(("/*", "*/")), &['"', '\'']);
+        let bs = BlockCommentState::new(Some(("/*", "*/")), &['"', '\''], &["//"]);
         // \" beendet den String nicht; der Kommentar danach wird korrekt
         // erkannt und geschlossen.
         bs.feed("let s = \"a \\\" b\"; /* c */", &mut state);
@@ -1691,6 +1747,22 @@ mod tests {
         let mut state3: Option<&'static str> = None;
         bs.feed("let s = \"a \" /* offen", &mut state3);
         assert!(state3.is_some());
+    }
+
+    #[test]
+    fn test_block_comment_state_ignores_line_comments() {
+        // "/*" innerhalb eines Zeilenkommentars oeffnet keinen
+        // Blockkommentar-Zustand (sonst waeren alle Folgezeilen Kommentar).
+        let mut state: Option<&'static str> = None;
+        let bs = BlockCommentState::new(Some(("/*", "*/")), &['"', '\''], &["//"]);
+        bs.feed("// TODO: /* das wird spaeter gefixt", &mut state);
+        assert!(state.is_none(), "/* im Zeilenkommentar darf nicht zaehlen");
+        // Ein echtes /* hinter Code wird weiterhin erkannt ...
+        bs.feed("let x = 1; /* offen", &mut state);
+        assert!(state.is_some());
+        // ... und schliesst auf der Folgzeile wieder.
+        bs.feed("ende */", &mut state);
+        assert!(state.is_none());
     }
 
     #[test]
