@@ -171,6 +171,10 @@ impl NoteDb {
         // Migration für bestehende Datenbanken: Spalte title_lower nachziehen
         // und einen UNIQUE-Index darauf setzen, damit Titel-Eindeutigkeit
         // unabhängig von Groß-/Kleinschreibung und Umlauten DB-seitig gilt.
+        // Spalte und Index werden einzeln geprüft (idempotent): Bricht die
+        // Migration z. B. nach dem ALTER TABLE ab, bevor der UNIQUE-Index
+        // erstellt wurde, holt der nächste Start genau den fehlenden Schritt
+        // nach, statt die ganze Migration zu überspringen.
         // (Frische Datenbanken laufen über denselben Pfad.)
         let title_lower_count: i64 = conn
             .query_row(
@@ -179,11 +183,20 @@ impl NoteDb {
                 |row| row.get(0usize),
             )
             .map_err(|e| format!("Schema-Prüfung title_lower fehlgeschlagen: {e}"))?;
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_title_lower'",
+                [],
+                |row| row.get(0usize),
+            )
+            .map_err(|e| format!("Schema-Prüfung title_lower-Index fehlgeschlagen: {e}"))?;
         if title_lower_count == 0 {
             conn.execute_batch(
                 "ALTER TABLE articles ADD COLUMN title_lower TEXT NOT NULL DEFAULT '';",
             )
             .map_err(|e| format!("Migration title_lower fehlgeschlagen: {e}"))?;
+        }
+        if title_lower_count == 0 || index_count == 0 {
             Self::resolve_article_title_duplicates(&conn)?;
             conn.execute_batch(
                 "UPDATE articles SET title_lower = lower_de(title);
@@ -344,6 +357,9 @@ impl NoteDb {
     /// Löst vor dem UNIQUE-Index auf title_lower bestehende, case-insensitive
     /// Duplikattitel auf: Aufeinanderfolgende Duplikate erhalten Suffixe
     /// „ (2)", „ (3)" … (geprüft mit lower_de-Semantik, also to_lowercase).
+    /// Läuft in einer eigenen Transaktion. Jede Umbenennung wird per eprintln!
+    /// geloggt, damit sie in Logs nachvollziehbar ist — bestehende
+    /// [[Wikilinks]] auf den alten Titel zeigen danach auf den Erstartikel.
     fn resolve_article_title_duplicates(conn: &Connection) -> Result<(), String> {
         let rows: Vec<(i64, String)> = {
             let mut stmt = conn
@@ -358,7 +374,7 @@ impl NoteDb {
         };
 
         let mut used: HashSet<String> = HashSet::with_capacity(rows.len());
-        let mut renames: Vec<(i64, String)> = Vec::new();
+        let mut renames: Vec<(i64, String, String)> = Vec::new();
         for (id, title) in rows {
             let mut candidate = title.clone();
             let mut suffix = 2;
@@ -367,7 +383,7 @@ impl NoteDb {
                 suffix += 1;
             }
             if candidate != title {
-                renames.push((id, candidate));
+                renames.push((id, title, candidate));
             }
         }
 
@@ -381,10 +397,13 @@ impl NoteDb {
             let mut stmt = tx
                 .prepare_cached("UPDATE articles SET title = ?1 WHERE id = ?2")
                 .map_err(|e| format!("Duplikat-Migration fehlgeschlagen: {e}"))?;
-            for (id, new_title) in &renames {
+            for (id, old_title, new_title) in &renames {
                 stmt.execute(params![new_title, id]).map_err(|e| {
                     format!("Duplikat-Titel „{new_title}“ konnte nicht umbenannt werden: {e}")
                 })?;
+                eprintln!(
+                    "Migration title_lower: Artikeltitel „{old_title}“ (ID {id}) wurde als Duplikat in „{new_title}“ umbenannt — bestehende [[Wikilinks]] auf „{old_title}“ zeigen danach auf den anderen Artikel."
+                );
             }
         }
         tx.commit()
@@ -1426,12 +1445,15 @@ impl NoteDb {
     }
 
     /// Speichert die Knotenposition (letzte Änderung gewinnt, kein Lock:
-    /// Positionen sind kontinuierlich und kollisionsarm).
+    /// Positionen sind kontinuierlich und kollisionsarm). `updated_at` wird
+    /// bewusst NICHT angefasst — es dient update_node als Optimistic-Lock-Token,
+    /// eine blosse Positionsänderung darf Text-Updates anderer Clients nicht
+    /// invalide machen.
     pub fn update_node_position(&mut self, id: i64, pos_x: f64, pos_y: f64) -> Result<(), String> {
         self.conn
             .execute(
-                "UPDATE mindmap_nodes SET pos_x = ?1, pos_y = ?2, updated_at = ?3 WHERE id = ?4",
-                params![pos_x, pos_y, Self::now_str(), id],
+                "UPDATE mindmap_nodes SET pos_x = ?1, pos_y = ?2 WHERE id = ?3",
+                params![pos_x, pos_y, id],
             )
             .map_err(|e| format!("Position konnte nicht gespeichert werden: {e}"))?;
         Ok(())
