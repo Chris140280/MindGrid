@@ -21,6 +21,7 @@ mod tags;
 mod terminal;
 mod terminal_ui;
 mod theme;
+mod toast;
 mod ui;
 mod update;
 

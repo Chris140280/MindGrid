@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local, NaiveDate, NaiveTime};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use eframe::egui::{
     self, pos2, Align, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense, Stroke,
     Vec2,
@@ -75,6 +75,11 @@ pub struct MindGridApp {
     active_tag: Option<String>,
     tag_cloud: Vec<(String, usize)>,
     tags_dirty: bool,
+
+    // Erinnerungen (Windows-Toast)
+    new_reminder_str: String,
+    edit_reminder_str: String,
+    last_reminder_check: Instant,
 
     // Notiz-Historie (Verlaufs-Fenster)
     history_open: bool,
@@ -375,6 +380,9 @@ impl MindGridApp {
             active_tag: None,
             tag_cloud: Vec::new(),
             tags_dirty: true,
+            new_reminder_str: String::new(),
+            edit_reminder_str: String::new(),
+            last_reminder_check: Instant::now(),
             history_open: false,
             history_note: None,
             history_revisions: Vec::new(),
@@ -889,6 +897,21 @@ impl MindGridApp {
             .map_err(|_| "Ungültige Uhrzeit (Format HH:MM, z. B. 09:30).".to_string())
     }
 
+    /// Validiert eine Erinnerungs-Eingabe („JJJJ-MM-TT HH:MM“, lokal).
+    /// Leer bedeutet „keine Erinnerung“ (Ok(None)).
+    fn parse_reminder_input(raw: &str) -> Result<Option<String>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M")
+            .map(|dt| Some(dt.format("%Y-%m-%d %H:%M").to_string()))
+            .map_err(|_| {
+                "Erinnerung: Format „JJJJ-MM-TT HH:MM“ erwartet (z. B. 2026-12-24 18:00)."
+                    .to_string()
+            })
+    }
+
     fn save_new_note(&mut self) {
         self.tags_dirty = true;
         let content = self.new_content.trim().to_string();
@@ -905,6 +928,13 @@ impl MindGridApp {
             }
         };
         self.composer_invalid_time = false;
+        let reminder = match Self::parse_reminder_input(&self.new_reminder_str) {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
         let symbol = self.new_symbol.clone();
         let author = self.current_author.clone();
         let date = self.selected_date;
@@ -927,6 +957,11 @@ impl MindGridApp {
                 &self.new_code_language,
             ) {
                 Ok(note_id) => {
+                    if let Some(ts) = &reminder {
+                        if let Err(e) = db.set_reminder(note_id, Some(ts)) {
+                            failures.push(e);
+                        }
+                    }
                     // Fehlgeschlagene (und nicht versuchte) Anhänge zurück in die
                     // Eingabe legen, damit sie nicht verloren gehen.
                     let mut unsaved: Vec<PendingAttachment> = Vec::new();
@@ -945,6 +980,7 @@ impl MindGridApp {
                         self.pending_attachments = unsaved;
                     }
                     self.new_content.clear();
+                    self.new_reminder_str.clear();
                     self.new_time_str = Local::now().format("%H:%M").to_string();
                     saved = true;
                 }
@@ -1104,6 +1140,13 @@ impl MindGridApp {
         };
         self.edit_invalid_time = false;
         self.edit_invalid_date = false;
+        let reminder = match Self::parse_reminder_input(&self.edit_reminder_str) {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_status(e, true);
+                return false;
+            }
+        };
         let symbol = self.edit_symbol.clone();
         let code_language = self.edit_code_language.clone();
         let expected = Some(self.edit_updated_at.as_str()).filter(|s| !s.is_empty());
@@ -1111,6 +1154,9 @@ impl MindGridApp {
         if let Some(db) = self.db.as_mut() {
             match db.update_note(id, date, time, &symbol, &content, &code_language, expected) {
                 Ok(_) => {
+                    // Erinnerung speichern bzw. entfernen; ein Fehler überschreibt
+                    // die Erfolgsmeldung am Ende des Zweigs.
+                    let reminder_err = db.set_reminder(id, reminder.as_deref()).err();
                     // Bleibt das Editor-Fenster für diese Notiz offen, läuft die
                     // Bearbeitung dort weiter — editing_id darf dann nicht
                     // zurückgesetzt werden, sonst scheitert jedes weitere
@@ -1142,6 +1188,12 @@ impl MindGridApp {
                     } else {
                         self.refresh_all();
                         self.set_status("Notiz aktualisiert.", false);
+                    }
+                    if let Some(e) = reminder_err {
+                        self.set_status(
+                            format!("Notiz aktualisiert, aber Erinnerung fehlgeschlagen: {e}"),
+                            true,
+                        );
                     }
                     true
                 }
@@ -1341,6 +1393,15 @@ impl MindGridApp {
 
     /// Öffnet das frei vergrößerbare Notiz-Editor-Fenster.
     fn open_editor_window(&mut self, target: EditorWindowTarget) {
+        // Erinnerung der betroffenen Notiz nachladen, damit Fenster und
+        // Inline-Bearbeitung denselben Stand zeigen.
+        if let EditorWindowTarget::EditNote(id) = &target {
+            self.edit_reminder_str = self
+                .db
+                .as_ref()
+                .and_then(|db| db.get_reminder(*id).ok().flatten())
+                .unwrap_or_default();
+        }
         self.editor_window_target = Some(target);
         self.show_editor_window = true;
         self.editor_window_maximized = false;
@@ -1603,6 +1664,11 @@ impl MindGridApp {
         self.edit_content = note.content.clone();
         self.edit_code_language = note.code_language.clone();
         self.edit_updated_at = note.updated_at.clone();
+        self.edit_reminder_str = self
+            .db
+            .as_ref()
+            .and_then(|db| db.get_reminder(note.id).ok().flatten())
+            .unwrap_or_default();
         // Läuft bereits ein Editor-Fenster für eine Notiz, wandert es mit zur
         // neu gewählten Notiz — sonst speichert das Fenster unter der alten
         // Target-ID und überschreibt die falsche Notiz.
@@ -3350,6 +3416,60 @@ impl MindGridApp {
     }
 
     /// Prüft im Update-Loop, ob ein zeitgesteuertes Backup fällig ist.
+    /// Prüft alle 30 Sekunden auf fällige Erinnerungen, zeigt Windows-Toasts
+    /// und markiert sie als benignachrichtigt (verhindert Doppel-Toasts).
+    fn check_due_reminders(&mut self) {
+        if self.last_reminder_check.elapsed() < Duration::from_secs(30) {
+            return;
+        }
+        self.last_reminder_check = Instant::now();
+        let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let due = match self.db.as_ref() {
+            Some(db) => match db.get_due_reminders(&now) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.set_status(e, true);
+                    return;
+                }
+            },
+            None => return,
+        };
+        if due.is_empty() {
+            return;
+        }
+        let mut toast_errors: Vec<String> = Vec::new();
+        for (note, remind_at) in &due {
+            let preview: String = note.content.chars().take(120).collect();
+            let display = NaiveDateTime::parse_from_str(remind_at, "%Y-%m-%d %H:%M")
+                .map(|dt| dt.format("%d.%m.%Y %H:%M").to_string())
+                .unwrap_or_else(|_| remind_at.clone());
+            let title = format!("MindGrid-Erinnerung: {display}");
+            let line2 = format!(
+                "{} Notiz vom {} um {}",
+                note.symbol,
+                note.note_date.format("%d.%m.%Y"),
+                note.note_time.format("%H:%M")
+            );
+            if let Err(e) = crate::toast::show_toast(&title, &preview, &line2) {
+                toast_errors.push(e);
+            }
+            if let Some(db) = self.db.as_mut() {
+                let _ = db.mark_reminded(note.id, &now);
+            }
+        }
+        if let Some(e) = toast_errors.first() {
+            self.set_status(
+                format!("Erinnerung fällig, aber Toast fehlgeschlagen: {e}"),
+                true,
+            );
+        } else {
+            self.set_status(
+                format!("{} fällige Erinnerung(en) angezeigt.", due.len()),
+                false,
+            );
+        }
+    }
+
     fn check_scheduled_backup(&mut self) {
         if !self.config.backup.enabled || self.config.backup.schedule == BackupSchedule::Off {
             return;
@@ -7480,6 +7600,26 @@ impl MindGridApp {
                     .auto_shrink(false)
                     .show(ui, |ui| match target {
                 EditorWindowTarget::Composer => {
+                    ui.horizontal_wrapped(|ui| {
+                        draw_ui_icon(ui, 15.0, UiIcon::Clock, None);
+                        ui.label(
+                            RichText::new("Erinnerung:")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_reminder_str)
+                                .desired_width(140.0)
+                                .hint_text("JJJJ-MM-TT HH:MM (optional)"),
+                        );
+                        if ui
+                            .add(egui::Button::new("Entfernen").corner_radius(CornerRadius::same(RADIUS_BTN)))
+                            .clicked()
+                        {
+                            self.new_reminder_str.clear();
+                        }
+                    });
+                    ui.add_space(6.0);
                     if self.new_code_language.is_empty() {
                         self.render_template_picker(ui, p);
                         ui.add_space(4.0);
@@ -7560,6 +7700,25 @@ impl MindGridApp {
                         .changed()
                         {
                             self.edit_invalid_time = false;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        draw_ui_icon(ui, 15.0, UiIcon::Clock, None);
+                        ui.label(
+                            RichText::new("Erinnerung:")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_reminder_str)
+                                .desired_width(140.0)
+                                .hint_text("JJJJ-MM-TT HH:MM (leer = keine)"),
+                        );
+                        if ui
+                            .add(egui::Button::new("Entfernen").corner_radius(CornerRadius::same(RADIUS_BTN)))
+                            .clicked()
+                        {
+                            self.edit_reminder_str.clear();
                         }
                     });
                     ui.add_space(6.0);
@@ -9000,6 +9159,7 @@ impl eframe::App for MindGridApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.check_periodic_sync(ctx);
         self.check_scheduled_backup();
+        self.check_due_reminders();
         self.poll_image_decodes(ctx);
         self.poll_update_check(ctx);
         self.poll_gdrive(ctx);

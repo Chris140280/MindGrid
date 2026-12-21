@@ -1,5 +1,5 @@
-use chrono::{Local, NaiveDate, NaiveTime, Utc};
-use rusqlite::{params, params_from_iter, Connection};
+use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -21,7 +21,7 @@ pub struct NoteDb {
 /// Schema-Version (gespeichert in PRAGMA user_version). Stufe 1: FTS5-Index,
 /// Stufe 2: Notiz-Historie. Bei weiteren Schema-Änderungen erhöhen, damit
 /// Bestandsdatenbanken einmalig migrieren.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Kurzinfo einer Notiz für die Befehlspalette (ohne Volltext).
 #[derive(Debug, Clone)]
@@ -268,7 +268,8 @@ impl NoteDb {
         };
         let fts_exists = table_exists("notes_fts")?;
         let history_exists = table_exists("note_revisions")?;
-        if version >= SCHEMA_VERSION && fts_exists && history_exists {
+        let reminders_exists = table_exists("note_reminders")?;
+        if version >= SCHEMA_VERSION && fts_exists && history_exists && reminders_exists {
             return Ok(true);
         }
 
@@ -289,6 +290,13 @@ impl NoteDb {
         if version < 2 || !history_exists {
             if let Err(e) = Self::setup_history_tables(conn) {
                 eprintln!("Notiz-Historie nicht verfügbar: {e}");
+            }
+        }
+
+        // Stufe 3: Erinnerungen (Fehler → ohne Erinnerungsfunktion weiterarbeiten).
+        if version < 3 || !reminders_exists {
+            if let Err(e) = Self::setup_reminder_table(conn) {
+                eprintln!("Erinnerungen nicht verfügbar: {e}");
             }
         }
 
@@ -383,6 +391,25 @@ impl NoteDb {
              END;",
         )
         .map_err(|e| format!("Historie-Schema konnte nicht angelegt werden: {e}"))
+    }
+
+    /// Erinnerungs-Tabelle. Bewusst als EIGENE Tabelle statt Spalten auf
+    /// notes: so bleiben alle bestehenden SELECT-Listen und map_note_row
+    /// unverändert. remind_at im Format „JJJJ-MM-TT HH:MM“ (lokal), das
+    /// lexikografische Vergleiche ermöglicht. reminded_at verhindert
+    /// Doppel-benachrichtigungen; wird die Erinnerung in die Zukunft
+    /// verschoben, kann sie erneut feuern.
+    fn setup_reminder_table(conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS note_reminders (
+                 note_id INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
+                 remind_at TEXT NOT NULL,
+                 reminded_at TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_note_reminders_due
+                 ON note_reminders(remind_at);",
+        )
+        .map_err(|e| format!("Erinnerungs-Schema konnte nicht angelegt werden: {e}"))
     }
 
     /// Baut eine sichere FTS5-MATCH-Anfrage aus Nutzereingabe: Jeder Term
@@ -950,6 +977,84 @@ impl NoteDb {
 
         self.get_note(rev.0)?
             .ok_or_else(|| "Notiz nach Wiederherstellung nicht gefunden.".to_string())
+    }
+
+    /// Setzt oder ersetzt die Erinnerung einer Notiz. `remind_at` im Format
+    /// „JJJJ-MM-TT HH:MM“ (lokal). None entfernt die Erinnerung.
+    pub fn set_reminder(&self, note_id: i64, remind_at: Option<&str>) -> Result<(), String> {
+        match remind_at {
+            Some(ts) => {
+                NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M").map_err(|e| {
+                    format!("Ungültiger Erinnerungszeitpunkt („JJJJ-MM-TT HH:MM“ erwartet): {e}")
+                })?;
+                self.conn
+                    .execute(
+                        "INSERT INTO note_reminders (note_id, remind_at, reminded_at)
+                         VALUES (?1, ?2, NULL)
+                         ON CONFLICT(note_id) DO UPDATE SET remind_at = ?2, reminded_at = NULL",
+                        params![note_id, ts],
+                    )
+                    .map_err(|e| format!("Erinnerung konnte nicht gespeichert werden: {e}"))?;
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "DELETE FROM note_reminders WHERE note_id = ?1",
+                        params![note_id],
+                    )
+                    .map_err(|e| format!("Erinnerung konnte nicht entfernt werden: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Liefert den Erinnerungszeitpunkt einer Notiz („JJJJ-MM-TT HH:MM“), falls gesetzt.
+    pub fn get_reminder(&self, note_id: i64) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT remind_at FROM note_reminders WHERE note_id = ?1",
+                params![note_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("Erinnerung konnte nicht geladen werden: {e}"))
+    }
+
+    /// Alle fälligen, noch nicht benignachrichtigten Erinnerungen bis `now`
+    /// („JJJJ-MM-TT HH:MM“, lexikografisch vergleichbar) mit der zugehörigen Notiz.
+    pub fn get_due_reminders(&self, now: &str) -> Result<Vec<(Note, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT n.id, n.note_date, n.note_time, n.symbol, n.content, n.author,
+                        n.code_language, n.created_at, n.updated_at, r.remind_at
+                 FROM note_reminders r JOIN notes n ON n.id = r.note_id
+                 WHERE r.remind_at <= ?1
+                   AND (r.reminded_at IS NULL OR r.reminded_at < r.remind_at)
+                 ORDER BY r.remind_at",
+            )
+            .map_err(|e| format!("Fällige Erinnerungen konnten nicht geladen werden: {e}"))?;
+        let rows = stmt
+            .query_map(params![now], |row| {
+                Ok((Self::map_note_row(row)?, row.get::<_, String>(9)?))
+            })
+            .map_err(|e| format!("Fällige Erinnerungen konnten nicht geladen werden: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("Erinnerungszeile fehlerhaft: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Markiert eine Erinnerung als benignachrichtigt (verhindert Doppel-Toasts).
+    pub fn mark_reminded(&self, note_id: i64, now: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE note_reminders SET reminded_at = ?2 WHERE note_id = ?1",
+                params![note_id, now],
+            )
+            .map_err(|e| format!("Erinnerung konnte nicht markiert werden: {e}"))?;
+        Ok(())
     }
 
     /// Mappt eine Zeile aus note_revisions.
@@ -3083,6 +3188,77 @@ mod tests {
             chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S%.3f")
                 .unwrap_or_else(|e| panic!("Zeitstempel nicht im %.3f-Format: '{stamp}' ({e})"));
         }
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_reminders_due_and_marking() {
+        let path = temp_db_path("reminders");
+        let mut db = NoteDb::open(&path).expect("open db");
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let t = NaiveTime::from_hms_opt(8, 15, 0).unwrap();
+        let note_id = db
+            .insert_note(d, t, "📝", "Erinnerungs-Test", "tester", "")
+            .expect("insert note");
+
+        // Anfangs keine Erinnerung.
+        assert_eq!(db.get_reminder(note_id).expect("get"), None);
+        assert!(db
+            .get_due_reminders("2099-01-01 00:00")
+            .expect("due")
+            .is_empty());
+
+        // Erinnerung setzen und abrufen.
+        db.set_reminder(note_id, Some("2026-12-06 09:30"))
+            .expect("set");
+        assert_eq!(
+            db.get_reminder(note_id).expect("get"),
+            Some("2026-12-06 09:30".to_string())
+        );
+
+        // Vor Fälligkeit: nichts fällig.
+        assert!(db
+            .get_due_reminders("2026-12-06 09:29")
+            .expect("due")
+            .is_empty());
+
+        // Bei Fälligkeit: genau diese Notiz.
+        let due = db.get_due_reminders("2026-12-06 09:30").expect("due");
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0.id, note_id);
+        assert_eq!(due[0].1, "2026-12-06 09:30");
+
+        // Nach Markierung nicht mehr fällig (kein Doppel-Toast).
+        db.mark_reminded(note_id, "2026-12-06 09:30").expect("mark");
+        assert!(db
+            .get_due_reminders("2026-12-06 09:31")
+            .expect("due")
+            .is_empty());
+
+        // Verschieben in die Zukunft re-armed die Erinnerung (reminded_at wird zurückgesetzt).
+        db.set_reminder(note_id, Some("2026-12-07 10:00"))
+            .expect("re-set");
+        assert!(db
+            .get_due_reminders("2026-12-06 23:59")
+            .expect("due")
+            .is_empty());
+        assert_eq!(
+            db.get_due_reminders("2026-12-07 10:00").expect("due").len(),
+            1
+        );
+
+        // Ungültiges Format wird abgelehnt.
+        assert!(db.set_reminder(note_id, Some("06.12.2026 10:00")).is_err());
+
+        // Entfernen löscht die Erinnerung.
+        db.set_reminder(note_id, None).expect("clear");
+        assert_eq!(db.get_reminder(note_id).expect("get"), None);
+        assert!(db
+            .get_due_reminders("2099-01-01 00:00")
+            .expect("due")
+            .is_empty());
 
         let _ = fs::remove_file(&path);
     }
