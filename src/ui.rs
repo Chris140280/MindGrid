@@ -6,7 +6,7 @@ use eframe::egui::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::backup::{self, BackupSelection};
@@ -23,6 +23,7 @@ use crate::gdrive_ui::GDriveTaskMsg;
 use crate::icons::{paint_symbol_icon, paint_ui_icon, UiIcon};
 use crate::input_parse;
 use crate::knowledgegraph::{GraphAction, KnowledgeGraph};
+use crate::lansync::{SyncEvent, DEFAULT_SYNC_PORT};
 use crate::markdown::{
     export_all_to_markdown, export_day_to_markdown, export_note_to_html, export_note_to_markdown,
     export_notes_to_zip_bytes, import_markdown, import_markdown_zip, ImportedNote,
@@ -87,6 +88,15 @@ pub struct MindGridApp {
     // Wissensgraph (eigenes Fenster)
     graph_open: bool,
     graph: KnowledgeGraph,
+
+    // LAN-Sync (P2P, eigenes Fenster)
+    lansync_open: bool,
+    lansync_log: Vec<String>,
+    lansync_events: Option<std::sync::mpsc::Receiver<SyncEvent>>,
+    lansync_shutdown: Option<std::sync::Arc<AtomicBool>>,
+    lansync_port_str: String,
+    lansync_addr_str: String,
+    lansync_busy: bool,
 
     // Notiz-Historie (Verlaufs-Fenster)
     history_open: bool,
@@ -392,6 +402,13 @@ impl MindGridApp {
             last_reminder_check: Instant::now(),
             graph_open: false,
             graph: KnowledgeGraph::default(),
+            lansync_open: false,
+            lansync_log: Vec::new(),
+            lansync_events: None,
+            lansync_shutdown: None,
+            lansync_port_str: DEFAULT_SYNC_PORT.to_string(),
+            lansync_addr_str: format!("127.0.0.1:{DEFAULT_SYNC_PORT}"),
+            lansync_busy: false,
             history_open: false,
             history_note: None,
             history_revisions: Vec::new(),
@@ -2262,6 +2279,11 @@ impl MindGridApp {
                 "Wissensgraph anzeigen",
                 "[[Verknüpfungen]] zwischen Wiki-Artikeln und Notizen als Graph",
             ),
+            (
+                "lansync",
+                "LAN-Sync öffnen",
+                "Notizen mit einer anderen MindGrid-Instanz im LAN abgleichen",
+            ),
         ] {
             items.push(PaletteItem {
                 group: PaletteGroup::Action,
@@ -2368,6 +2390,7 @@ impl MindGridApp {
             "help" => self.show_help = true,
             "history_deleted" => self.open_history_deleted(),
             "graph" => self.open_graph_window(),
+            "lansync" => self.open_lansync_window(),
             _ => {}
         }
     }
@@ -3077,6 +3100,239 @@ impl MindGridApp {
                 );
             }
             GraphAction::None => {}
+        }
+    }
+
+    /// Öffnet das LAN-Sync-Fenster.
+    fn open_lansync_window(&mut self) {
+        self.lansync_open = true;
+    }
+
+    /// Startet den Host-Modus in einem eigenen Thread (lauscht auf dem Port).
+    fn start_lansync_host(&mut self) {
+        let port: u16 = match self.lansync_port_str.trim().parse() {
+            Ok(p) => p,
+            Err(_) => {
+                self.set_status("Ungültiger Port (Zahl erwartet).", true);
+                return;
+            }
+        };
+        if self.db.is_none() {
+            self.set_status("Keine Datenbankverbindung aktiv.", true);
+            return;
+        }
+        self.stop_lansync_host();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+        let db_path = self.config.db_path.clone();
+        let instance = self.current_author.clone();
+        let thread_shutdown = std::sync::Arc::clone(&shutdown);
+        let spawn = std::thread::Builder::new()
+            .name("lansync-host".into())
+            .spawn(move || crate::lansync::run_host(port, db_path, instance, tx, thread_shutdown));
+        match spawn {
+            Ok(_) => {
+                self.lansync_events = Some(rx);
+                self.lansync_shutdown = Some(shutdown);
+                self.lansync_busy = true;
+                self.lansync_log
+                    .push(format!("Host auf Port {port} gestartet."));
+            }
+            Err(e) => self.set_status(
+                format!("Host-Thread konnte nicht gestartet werden: {e}"),
+                true,
+            ),
+        }
+    }
+
+    /// Beendet den Host-Modus (Shut down-Signal an den Thread).
+    fn stop_lansync_host(&mut self) {
+        if let Some(flag) = self.lansync_shutdown.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.lansync_busy = false;
+    }
+
+    /// Startet den Client-Modus: einmaliger Abgleich mit einem Host.
+    fn start_lansync_client(&mut self) {
+        let addr = self.lansync_addr_str.trim().to_string();
+        if addr.is_empty() {
+            self.set_status("Bitte Host-Adresse angeben (IP:Port).", true);
+            return;
+        }
+        if self.db.is_none() {
+            self.set_status("Keine Datenbankverbindung aktiv.", true);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let db_path = self.config.db_path.clone();
+        let instance = self.current_author.clone();
+        let spawn = std::thread::Builder::new()
+            .name("lansync-client".into())
+            .spawn(move || crate::lansync::run_client(addr, db_path, instance, tx));
+        match spawn {
+            Ok(_) => {
+                self.lansync_events = Some(rx);
+                self.lansync_busy = true;
+                self.lansync_log.push("Verbinde …".to_string());
+            }
+            Err(e) => self.set_status(
+                format!("Client-Thread konnte nicht gestartet werden: {e}"),
+                true,
+            ),
+        }
+    }
+
+    /// Verarbeitet Ereignisse der Sync-Threads (Log-Zeilen + Abschluss).
+    /// Der Host läuft nach einem abgeschlossenen Durchlauf weiter und behält
+    /// seinen Receiver; der Client ist nach Finished fertig.
+    fn poll_lansync(&mut self) {
+        let Some(rx) = self.lansync_events.take() else {
+            return;
+        };
+        let mut logs: Vec<String> = Vec::new();
+        let mut finished: Option<(usize, Option<String>)> = None;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(SyncEvent::Log(m)) => logs.push(m),
+                Ok(SyncEvent::Finished { merged, error }) => {
+                    finished = Some((merged, error));
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        let host_mode = self.lansync_shutdown.is_some();
+        if !disconnected && !(finished.is_some() && !host_mode) {
+            self.lansync_events = Some(rx);
+        }
+        for m in logs {
+            self.lansync_log.push(m);
+        }
+        if self.lansync_log.len() > 200 {
+            let excess = self.lansync_log.len() - 200;
+            self.lansync_log.drain(0..excess);
+        }
+        if let Some((merged, error)) = finished {
+            match error {
+                Some(e) => {
+                    self.lansync_log.push(format!("Fehler: {e}"));
+                    self.set_status(format!("LAN-Sync fehlgeschlagen: {e}"), true);
+                }
+                None => {
+                    self.refresh_all();
+                    self.set_status(format!("LAN-Sync: {merged} Notiz(en) übernommen."), false);
+                }
+            }
+            if !host_mode {
+                self.lansync_busy = false;
+            }
+        }
+        if disconnected {
+            self.lansync_busy = false;
+        }
+    }
+
+    /// Rendert das LAN-Sync-Fenster (Host starten/stoppen, Client-Abgleich,
+    /// Log-Ausgabe).
+    fn render_lansync_window(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.lansync_open {
+            return;
+        }
+        let mut open = true;
+        let mut start_host = false;
+        let mut stop_host = false;
+        let mut start_client = false;
+        egui::Window::new(RichText::new("LAN-Sync (P2P)").strong())
+            .open(&mut open)
+            .collapsible(false)
+            .default_size(egui::vec2(540.0, 430.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Gleicht Notizen zwischen zwei MindGrid-Instanzen im lokalen Netz ab \
+                         (Last-Writer-Wins über die Änderungszeit). Anhänge und Wiki-Artikel \
+                         sind in dieser Version nicht enthalten.",
+                    )
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Port:").size(12.5).color(p.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.lansync_port_str).desired_width(80.0),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new("Host starten")
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                        )
+                        .clicked()
+                    {
+                        start_host = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("Host stoppen")
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                        )
+                        .clicked()
+                    {
+                        stop_host = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Host-Adresse:")
+                            .size(12.5)
+                            .color(p.text_muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.lansync_addr_str).desired_width(170.0),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new("Jetzt abgleichen")
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                        )
+                        .clicked()
+                    {
+                        start_client = true;
+                    }
+                });
+                if self.lansync_busy {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Sync aktiv …").size(11.5).color(p.accent));
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(230.0)
+                    .show(ui, |ui| {
+                        for line in &self.lansync_log {
+                            ui.label(RichText::new(line).size(11.5).color(p.text_muted));
+                        }
+                    });
+            });
+        if start_host {
+            self.start_lansync_host();
+        }
+        if stop_host {
+            self.stop_lansync_host();
+        }
+        if start_client {
+            self.start_lansync_client();
+        }
+        if !open {
+            self.stop_lansync_host();
+            self.lansync_open = false;
         }
     }
 
@@ -9190,6 +9446,7 @@ impl eframe::App for MindGridApp {
         self.poll_image_decodes(ctx);
         self.poll_update_check(ctx);
         self.poll_gdrive(ctx);
+        self.poll_lansync();
         self.poll_update_download(ctx);
         self.handle_global_shortcuts(ctx);
         self.handle_dropped_files(ctx);
@@ -9242,6 +9499,7 @@ impl eframe::App for MindGridApp {
         self.render_command_palette(ctx, &p);
         self.render_history_window(ctx, &p);
         self.render_graph_window(ctx, &p);
+        self.render_lansync_window(ctx, &p);
         self.render_drop_hint(ctx, &p);
     }
 

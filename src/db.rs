@@ -1549,6 +1549,102 @@ impl NoteDb {
         Ok((articles, notes))
     }
 
+    /// Vollständiger Notizstand im Sync-Austauschformat (für lansync.rs).
+    /// Strings statt chrono-Typen, damit das JSON-Protokoll stabil bleibt.
+    pub fn get_all_notes_for_sync(&self) -> Result<Vec<crate::lansync::SyncNote>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, note_date, note_time, symbol, content, author, code_language, updated_at
+                 FROM notes ORDER BY id",
+            )
+            .map_err(|e| format!("Sync-Export konnte nicht vorbereitet werden: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(crate::lansync::SyncNote {
+                    id: row.get(0)?,
+                    note_date: row.get(1)?,
+                    note_time: row.get(2)?,
+                    symbol: row.get(3)?,
+                    content: row.get(4)?,
+                    author: row.get(5)?,
+                    code_language: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })
+            .map_err(|e| format!("Sync-Export fehlgeschlagen: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Sync-Export-Zeile fehlerhaft: {e}"))
+    }
+
+    /// Merge't eine empfangene Sync-Notiz last-writer-wins über `updated_at`
+    /// (uniformes ISO-Format → lexikografischer Vergleich). Fehlende Notizen
+    /// werden mit ihrer Original-ID eingefügt, neuere Stände überschreiben
+    /// ältere. Gibt true zurück, wenn die lokale DB verändert wurde.
+    /// Die normalen Trigger (Historie, FTS) feuern dabei mit.
+    pub fn merge_sync_note(&self, note: &crate::lansync::SyncNote) -> Result<bool, String> {
+        // Datum/Zeit validieren, bevor geschrieben wird.
+        NaiveDate::parse_from_str(&note.note_date, "%Y-%m-%d")
+            .map_err(|e| format!("Ungültiges Sync-Datum: {e}"))?;
+        NaiveTime::parse_from_str(&note.note_time, "%H:%M:%S")
+            .or_else(|_| NaiveTime::parse_from_str(&note.note_time, "%H:%M"))
+            .map_err(|e| format!("Ungültige Sync-Zeit: {e}"))?;
+
+        let local_updated: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT updated_at FROM notes WHERE id = ?1",
+                params![note.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Sync-Prüfung fehlgeschlagen: {e}"))?;
+
+        match local_updated {
+            None => {
+                self.conn
+                    .execute(
+                        "INSERT INTO notes
+                             (id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                        params![
+                            note.id,
+                            note.note_date,
+                            note.note_time,
+                            note.symbol,
+                            note.content,
+                            note.author,
+                            note.code_language,
+                            note.updated_at
+                        ],
+                    )
+                    .map_err(|e| format!("Sync-Einfügen fehlgeschlagen: {e}"))?;
+                Ok(true)
+            }
+            Some(local) if note.updated_at > local => {
+                self.conn
+                    .execute(
+                        "UPDATE notes SET note_date = ?2, note_time = ?3, symbol = ?4,
+                            content = ?5, author = ?6, code_language = ?7, updated_at = ?8
+                         WHERE id = ?1",
+                        params![
+                            note.id,
+                            note.note_date,
+                            note.note_time,
+                            note.symbol,
+                            note.content,
+                            note.author,
+                            note.code_language,
+                            note.updated_at
+                        ],
+                    )
+                    .map_err(|e| format!("Sync-Update fehlgeschlagen: {e}"))?;
+                Ok(true)
+            }
+            Some(_) => Ok(false),
+        }
+    }
+
     /// Volltextsuche über Titel, Kategorie und Inhalt.
     pub fn search_articles(&self, query: &str) -> Result<Vec<ArticleSummary>, String> {
         let trimmed = query.trim();
@@ -3342,6 +3438,49 @@ mod tests {
         assert_eq!(notes[0].1, d);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_sync_merge_last_writer_wins() {
+        let path_a = temp_db_path("sync_a");
+        let path_b = temp_db_path("sync_b");
+        let mut db_a = NoteDb::open(&path_a).expect("open a");
+        let db_b = NoteDb::open(&path_b).expect("open b");
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let t = NaiveTime::from_hms_opt(8, 15, 0).unwrap();
+        let id = db_a
+            .insert_note(d, t, "📝", "Version 1", "tester", "")
+            .expect("insert");
+
+        // Export von A → Merge in B fügt die Notiz mit Original-ID ein.
+        let snapshot1 = db_a.get_all_notes_for_sync().expect("export");
+        assert_eq!(snapshot1.len(), 1);
+        assert!(db_b.merge_sync_note(&snapshot1[0]).expect("merge"));
+        let in_b = db_b.get_note(id).expect("get").expect("exists");
+        assert_eq!(in_b.content, "Version 1");
+
+        // Idempotenz: gleicher Stand ändert nichts.
+        assert!(!db_b.merge_sync_note(&snapshot1[0]).expect("merge"));
+
+        // Neuere Version in A → Merge aktualisiert B.
+        // Kurze Pause, damit updated_at (Millisekunden-Auflösung) sicher
+        // jünger ist als beim Insert.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        db_a.update_note(id, d, t, "📝", "Version 2", "", None)
+            .expect("update");
+        let snapshot2 = db_a.get_all_notes_for_sync().expect("export");
+        assert!(db_b.merge_sync_note(&snapshot2[0]).expect("merge"));
+        let in_b2 = db_b.get_note(id).expect("get").expect("exists");
+        assert_eq!(in_b2.content, "Version 2");
+
+        // Älterer Stand überschreibt nicht (last-writer-wins).
+        assert!(!db_b.merge_sync_note(&snapshot1[0]).expect("merge"));
+        let in_b3 = db_b.get_note(id).expect("get").expect("exists");
+        assert_eq!(in_b3.content, "Version 2");
+
+        let _ = fs::remove_file(&path_a);
+        let _ = fs::remove_file(&path_b);
     }
 
     #[test]

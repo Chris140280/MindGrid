@@ -13,6 +13,7 @@ mod gdrive_ui;
 mod icons;
 mod input_parse;
 mod knowledgegraph;
+mod lansync;
 mod markdown;
 mod mindmap;
 mod models;
