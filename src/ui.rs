@@ -2266,6 +2266,120 @@ impl MindGridApp {
         self.save_config_with_status();
     }
 
+    /// Verarbeitet per Drag & Drop auf das Fenster gezogene Dateien:
+    /// - Läuft eine Notiz-Bearbeitung (Editor-Fenster oder inline), werden die
+    ///   Dateien sofort als Anhang gespeichert.
+    /// - Sonst öffnet sich der Composer mit den Dateien als ausstehende
+    ///   Anhänge — der Nutzer ergänzt Text und speichert.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if self.config.show_terminal {
+            return; // Im Terminal gehören Datei-Drops der Shell.
+        }
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+
+        let mut loaded: Vec<PendingAttachment> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        for file in &dropped {
+            let name = file.name.clone();
+            let data = if let Some(path) = &file.path {
+                match fs::read(path) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        failures.push(format!("{name} konnte nicht gelesen werden: {e}"));
+                        continue;
+                    }
+                }
+            } else if let Some(bytes) = &file.bytes {
+                bytes.to_vec()
+            } else {
+                failures.push(format!("{name}: keine Daten empfangen"));
+                continue;
+            };
+            loaded.push(PendingAttachment {
+                kind: AttachmentKind::from_file_name(&name),
+                file_name: name,
+                data,
+            });
+        }
+        if loaded.is_empty() {
+            if !failures.is_empty() {
+                self.set_status(failures.join("; "), true);
+            }
+            return;
+        }
+
+        // Bearbeitungsziel: Editor-Fenster hat Vorrang vor Inline-Bearbeitung.
+        let edit_target = match self.editor_window_target {
+            Some(EditorWindowTarget::EditNote(id)) => Some(id),
+            _ => self.editing_id,
+        };
+
+        let count = loaded.len();
+        if let Some(note_id) = edit_target {
+            let mut added = 0usize;
+            {
+                let Some(db) = self.db.as_mut() else {
+                    self.set_status("Keine Datenbankverbindung aktiv.", true);
+                    return;
+                };
+                for att in &loaded {
+                    match db.add_attachment(note_id, &att.file_name, att.kind, &att.data) {
+                        Ok(_) => added += 1,
+                        Err(e) => failures.push(format!("{}: {e}", att.file_name)),
+                    }
+                }
+            }
+            if added > 0 {
+                self.refresh_all();
+                self.set_status(
+                    format!("{added} Datei(en) per Drag & Drop angehängt."),
+                    false,
+                );
+            }
+        } else {
+            for att in loaded {
+                self.pending_attachments.push(att);
+            }
+            self.open_editor_window(EditorWindowTarget::Composer);
+            self.set_status(
+                format!("{count} Datei(en) als Anhang übernommen — Text ergänzen und speichern."),
+                false,
+            );
+        }
+        if !failures.is_empty() {
+            self.set_status(failures.join("; "), true);
+        }
+    }
+
+    /// Hinweis-Overlay, während Dateien über dem Fenster gezogen werden.
+    fn render_drop_hint(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if self.config.show_terminal {
+            return;
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if !hovering {
+            return;
+        }
+        egui::Area::new(egui::Id::new("drop_hint"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 24.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.accent)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Dateien loslassen, um sie als Anhang hinzuzufügen")
+                                .strong()
+                                .color(p.text_on_accent),
+                        );
+                    });
+            });
+    }
+
     /// Debounce für die Suche: Erst ~300 ms nach der letzten Eingabe werden
     /// nur die Suchtreffer aktualisiert (statt bei jedem Tastendruck ein
     /// vollständiges `refresh_all` mit Texture-Verwerfen).
@@ -8261,6 +8375,7 @@ impl eframe::App for MindGridApp {
         self.poll_gdrive(ctx);
         self.poll_update_download(ctx);
         self.handle_global_shortcuts(ctx);
+        self.handle_dropped_files(ctx);
         self.run_search_debounce(ctx);
         let p = apply_theme(ctx, self.config.theme, self.config.accent);
         crate::symbols::set_active_symbol_set(self.config.symbol_set);
@@ -8308,6 +8423,7 @@ impl eframe::App for MindGridApp {
         self.render_note_editor_window(ctx, &p);
         self.render_update_dialog(ctx, &p);
         self.render_command_palette(ctx, &p);
+        self.render_drop_hint(ctx, &p);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
