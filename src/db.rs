@@ -982,6 +982,63 @@ impl NoteDb {
         })
     }
 
+    /// Alle #Hashtags über alle Notizen mit Häufigkeit (Top 50, absteigend
+    /// nach Anzahl). Die Erkennung läuft in Rust (crate::tags), da SQL
+    /// keine Hashtags parsen kann.
+    pub fn get_all_hashtags(&self) -> Result<Vec<(String, usize)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT content FROM notes")
+            .map_err(|e| format!("Tag-Abfrage fehlgeschlagen: {e}"))?;
+        let contents = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("Tag-Abfrage fehlgeschlagen: {e}"))?;
+        let mut counts: std::collections::HashMap<String, (String, usize)> =
+            std::collections::HashMap::new();
+        for content in contents {
+            let content = content.map_err(|e| format!("Zeilenfehler: {e}"))?;
+            for tag in crate::tags::extract_hashtags(&content) {
+                let key = tag.to_lowercase();
+                counts
+                    .entry(key)
+                    .and_modify(|(_, c)| *c += 1)
+                    .or_insert((tag, 1));
+            }
+        }
+        let mut tags: Vec<(String, usize)> = counts.into_values().collect();
+        tags.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        tags.truncate(50);
+        Ok(tags)
+    }
+
+    /// Notizen, die einen bestimmten #Hashtag enthalten (neueste zuerst,
+    /// max. 200). LIKE-Vorfilter, dann exakte Prüfung mit dem Hashtag-Parser.
+    pub fn get_notes_with_tag(&self, tag: &str) -> Result<Vec<Note>, String> {
+        let pattern = Self::escape_like_pattern(&format!("#{tag}"));
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at
+                 FROM notes WHERE content LIKE ?1 ESCAPE '\\'
+                 ORDER BY note_date DESC, note_time DESC LIMIT 200",
+            )
+            .map_err(|e| format!("Tag-Suche fehlgeschlagen: {e}"))?;
+        let rows = stmt
+            .query_map(params![pattern], Self::map_note_row)
+            .map_err(|e| format!("Tag-Suche fehlgeschlagen: {e}"))?;
+        let candidates = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))?;
+        Ok(candidates
+            .into_iter()
+            .filter(|note| {
+                crate::tags::extract_hashtags(&note.content)
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(tag))
+            })
+            .collect())
+    }
+
     /// Lädt eine einzelne Notiz anhand ihrer ID.
     pub fn get_note(&self, id: i64) -> Result<Option<Note>, String> {
         self.conn
@@ -2207,6 +2264,49 @@ mod tests {
         assert!(db
             .get_restorable_deletions()
             .expect("deletions2")
+            .is_empty());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_hashtags_cloud_and_filter() {
+        let path = temp_db_path("tags");
+        let mut db = NoteDb::open(&path).expect("open db");
+        let d = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        let t = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+        db.insert_note(
+            d,
+            t,
+            "📝",
+            "Arbeit am #Projekt und #Projekt-Update",
+            "tester",
+            "",
+        )
+        .expect("insert");
+        db.insert_note(d, t, "📝", "Noch ein #projekt Eintrag", "tester", "")
+            .expect("insert");
+        db.insert_note(d, t, "📝", "Ganz ohne Tag", "tester", "")
+            .expect("insert");
+
+        let cloud = db.get_all_hashtags().expect("cloud");
+        // #Projekt und #projekt werden case-insensitiv gruppiert.
+        assert_eq!(cloud.len(), 2);
+        assert_eq!(cloud[0].0.to_lowercase(), "projekt");
+        assert_eq!(cloud[0].1, 2);
+        assert_eq!(cloud[1].0, "Projekt-Update");
+        assert_eq!(cloud[1].1, 1);
+
+        let hits = db.get_notes_with_tag("projekt").expect("tag search");
+        assert_eq!(hits.len(), 2);
+        let hits = db
+            .get_notes_with_tag("Projekt-Update")
+            .expect("tag search 2");
+        assert_eq!(hits.len(), 1);
+        // Ein Tag, den keine Notiz hat, liefert keine Treffer.
+        assert!(db
+            .get_notes_with_tag("gibtsnicht")
+            .expect("tag search 3")
             .is_empty());
 
         let _ = fs::remove_file(&path);

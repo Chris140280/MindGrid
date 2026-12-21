@@ -71,6 +71,11 @@ pub struct MindGridApp {
     // „An diesem Tag“: Notizen aus vergangenen Jahren zum ausgewählten Datum
     on_this_day: Vec<Note>,
 
+    // #Hashtag-Filter und Tag-Cloud
+    active_tag: Option<String>,
+    tag_cloud: Vec<(String, usize)>,
+    tags_dirty: bool,
+
     // Notiz-Historie (Verlaufs-Fenster)
     history_open: bool,
     history_note: Option<Note>,
@@ -366,6 +371,9 @@ impl MindGridApp {
             symbol_filter: None,
             search_results: Vec::new(),
             on_this_day: Vec::new(),
+            active_tag: None,
+            tag_cloud: Vec::new(),
+            tags_dirty: true,
             history_open: false,
             history_note: None,
             history_revisions: Vec::new(),
@@ -703,6 +711,12 @@ impl MindGridApp {
                     self.selected_date.year(),
                 )
                 .unwrap_or_default();
+            // Tag-Cloud nur bei Bedarf neu aufbauen (alle Inhalte zu
+            // parsen wäre bei jedem Datumswechsel zu teuer).
+            if self.tags_dirty {
+                self.tag_cloud = db.get_all_hashtags().unwrap_or_default();
+                self.tags_dirty = false;
+            }
             self.note_attachments.clear();
             // Bild-Texturen nur für den aktuell sichtbaren Tag vorhalten;
             // sonst wächst der Speicher mit jedem betrachteten Bild.
@@ -726,8 +740,16 @@ impl MindGridApp {
                     }
                 }
             }
-            if !self.search_query.trim().is_empty() || self.symbol_filter.is_some() {
-                match db.search_notes(&self.search_query, self.symbol_filter.as_deref()) {
+            let filtering = !self.search_query.trim().is_empty()
+                || self.symbol_filter.is_some()
+                || self.active_tag.is_some();
+            if filtering {
+                let result = if let Some(tag) = self.active_tag.clone() {
+                    db.get_notes_with_tag(&tag).map(|hits| (hits, false))
+                } else {
+                    db.search_notes(&self.search_query, self.symbol_filter.as_deref())
+                };
+                match result {
                     Ok((mut hits, has_more)) => {
                         sort_search_results(&mut hits, self.config.search_sort);
                         self.search_results = hits;
@@ -789,8 +811,16 @@ impl MindGridApp {
     /// Query und ohne das Verwerfen aller Bild-Texturen.
     fn refresh_search_results(&mut self) {
         if let Some(db) = self.db.as_ref() {
-            if !self.search_query.trim().is_empty() || self.symbol_filter.is_some() {
-                match db.search_notes(&self.search_query, self.symbol_filter.as_deref()) {
+            let filtering = !self.search_query.trim().is_empty()
+                || self.symbol_filter.is_some()
+                || self.active_tag.is_some();
+            if filtering {
+                let result = if let Some(tag) = self.active_tag.clone() {
+                    db.get_notes_with_tag(&tag).map(|hits| (hits, false))
+                } else {
+                    db.search_notes(&self.search_query, self.symbol_filter.as_deref())
+                };
+                match result {
                     Ok((mut hits, has_more)) => {
                         sort_search_results(&mut hits, self.config.search_sort);
                         self.search_results = hits;
@@ -858,6 +888,7 @@ impl MindGridApp {
     }
 
     fn save_new_note(&mut self) {
+        self.tags_dirty = true;
         let content = self.new_content.trim().to_string();
         if content.is_empty() {
             self.set_status("Bitte einen Notiztext eingeben.", true);
@@ -974,6 +1005,7 @@ impl MindGridApp {
     /// Todo-Checkboxen in der Markdown-Preview umschalten und die Notiz
     /// direkt speichern (optimistische Sperre wie im Editor).
     fn toggle_note_todos(&mut self, note: &Note, line_indices: &[usize]) {
+        self.tags_dirty = true;
         if line_indices.is_empty() {
             return;
         }
@@ -1039,6 +1071,7 @@ impl MindGridApp {
     /// tatsächlich gespeichert wurde — Aufrufer (z. B. der Verwerfen-Dialog)
     /// müssen ihren Zustand danach konsistent halten können.
     fn save_edited_note(&mut self, id: i64) -> bool {
+        self.tags_dirty = true;
         // Schutz gegen auseinandergelaufene Zustände: Das Editor-Fenster darf
         // nur unter der Notiz speichern, die gerade wirklich bearbeitet wird.
         if self.editing_id != Some(id) {
@@ -1123,6 +1156,7 @@ impl MindGridApp {
     }
 
     fn delete_note(&mut self, id: i64) {
+        self.tags_dirty = true;
         if let Some(db) = self.db.as_mut() {
             match db.delete_note(id) {
                 Ok(_) => {
@@ -1144,6 +1178,7 @@ impl MindGridApp {
     }
 
     fn delete_all_notes_for_date(&mut self, date: NaiveDate) {
+        self.tags_dirty = true;
         self.pending_day_delete = None;
         if let Some(db) = self.db.as_mut() {
             match db.delete_notes_for_date(date) {
@@ -2470,6 +2505,69 @@ impl MindGridApp {
         self.set_status(format!("Vorlage „{}“ eingefügt.", tpl.name), false);
     }
 
+    /// Tag-Cloud im linken Panel: häufigste #Hashtags mit Anzahl.
+    /// Klick toggelt den Tag-Filter.
+    fn render_tag_cloud(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        if self.tag_cloud.is_empty() && self.active_tag.is_none() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            draw_ui_icon(ui, 15.0, UiIcon::Hash, Some(p.text_muted));
+            ui.label(
+                RichText::new("Tags")
+                    .size(13.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+        });
+        ui.add_space(4.0);
+        let mut clicked_tag: Option<String> = None;
+        let active = self.active_tag.clone();
+        let cloud = self.tag_cloud.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("tag_cloud_scroll")
+            .max_height(160.0)
+            .show(ui, |ui| {
+                // Aktiver Tag zuerst — mit ✕ zum Abschalten.
+                if let Some(tag) = &active {
+                    if ui
+                        .selectable_label(true, format!("#{tag}  ✕"))
+                        .on_hover_text("Tag-Filter entfernen")
+                        .clicked()
+                    {
+                        clicked_tag = Some(tag.clone());
+                    }
+                }
+                for (tag, count) in &cloud {
+                    if active.as_deref() == Some(tag.as_str()) {
+                        continue;
+                    }
+                    if ui
+                        .selectable_label(false, format!("#{tag}  ({count})"))
+                        .clicked()
+                    {
+                        clicked_tag = Some(tag.clone());
+                    }
+                }
+            });
+        if let Some(tag) = clicked_tag {
+            self.toggle_tag_filter(&tag);
+        }
+    }
+
+    /// Aktiviert/deaktiviert den Tag-Filter. Suchtext und Symbolfilter
+    /// werden dabei geleert (die Filter schließen sich gegenseitig aus).
+    fn toggle_tag_filter(&mut self, tag: &str) {
+        if self.active_tag.as_deref() == Some(tag) {
+            self.active_tag = None;
+        } else {
+            self.active_tag = Some(tag.to_string());
+            self.search_query.clear();
+            self.symbol_filter = None;
+        }
+        self.refresh_search_results();
+    }
+
     /// Debounce für die Suche: Erst ~300 ms nach der letzten Eingabe werden
     /// nur die Suchtreffer aktualisiert (statt bei jedem Tastendruck ein
     /// vollständiges `refresh_all` mit Texture-Verwerfen).
@@ -2860,6 +2958,7 @@ impl MindGridApp {
 
     /// Stellt eine Revision wieder her und springt zum betroffenen Datum.
     fn restore_history_revision(&mut self, revision_id: i64) {
+        self.tags_dirty = true;
         let result = match self.db.as_mut() {
             Some(db) => db.restore_note_revision(revision_id),
             None => {
@@ -3106,6 +3205,7 @@ impl MindGridApp {
     }
 
     fn insert_imported_entries(&mut self, entries: Vec<ImportedNote>) -> Option<usize> {
+        self.tags_dirty = true;
         let author = self.current_author.clone();
         let inserted = {
             let Some(db) = self.db.as_mut() else {
@@ -3635,6 +3735,8 @@ impl MindGridApp {
                                                 .desired_width(160.0),
                                         );
                                         if resp.changed() {
+                                            // Tippen in der Suche beendet einen aktiven Tag-Filter.
+                                            self.active_tag = None;
                                             self.search_refresh_pending = true;
                                             self.search_last_input = Instant::now();
                                             ctx.request_repaint_after(Duration::from_millis(300));
@@ -3816,6 +3918,8 @@ impl MindGridApp {
                     });
 
                 if filter_changed {
+                    // Symbol- und Tag-Filter schließen sich gegenseitig aus.
+                    self.active_tag = None;
                     self.search_refresh_pending = true;
                     self.search_last_input = Instant::now();
                     ctx.request_repaint_after(std::time::Duration::from_millis(300));
@@ -3823,16 +3927,26 @@ impl MindGridApp {
 
                 ui.add_space(12.0);
                 ui.separator();
+
+                // Tag-Cloud (#Hashtags aus den Notizinhalten).
+                self.render_tag_cloud(ui, p);
+
+                ui.add_space(8.0);
+                ui.separator();
                 ui.add_space(10.0);
 
-                let filtering =
-                    !self.search_query.trim().is_empty() || self.symbol_filter.is_some();
+                let filtering = !self.search_query.trim().is_empty()
+                    || self.symbol_filter.is_some()
+                    || self.active_tag.is_some();
 
                 if filtering {
                     let active_filter_desc = {
                         let mut parts: Vec<String> = Vec::new();
                         if let Some(sym) = self.symbol_filter.as_deref() {
                             parts.push(sym.to_string());
+                        }
+                        if let Some(tag) = self.active_tag.as_deref() {
+                            parts.push(format!("#{tag}"));
                         }
                         let q = self.search_query.trim();
                         if !q.is_empty() {

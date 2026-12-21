@@ -17,6 +17,7 @@ mod models;
 #[cfg(test)]
 mod repro_tests;
 mod symbols;
+mod tags;
 mod terminal;
 mod terminal_ui;
 mod theme;
