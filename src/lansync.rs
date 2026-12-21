@@ -166,6 +166,13 @@ fn serve_connection(
     events: &Sender<SyncEvent>,
     is_host: bool,
 ) -> Result<(), String> {
+    // WICHTIG (Windows): Sockets, die von einem non-blocking Listener
+    // akzeptiert werden, erben unter Windows den Non-Blocking-Modus —
+    // reads würden dann sofort mit WSAEWOULDBLOCK (10035) fehlschlagen.
+    // Explizit auf blocking schalten.
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| format!("Socket-Konfiguration fehlgeschlagen: {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let mut reader = BufReader::new(
@@ -249,6 +256,9 @@ fn run_client_inner(
 ) -> Result<usize, String> {
     let mut stream = TcpStream::connect(addr)
         .map_err(|e| format!("Verbindung zu {addr} fehlgeschlagen: {e}"))?;
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| format!("Socket-Konfiguration fehlgeschlagen: {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let mut reader = BufReader::new(
