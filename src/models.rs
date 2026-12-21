@@ -14,6 +14,25 @@ pub struct Note {
     pub updated_at: String,
 }
 
+/// Eine gespeicherte Revision einer Notiz (Verlauf/Historie).
+/// Revisionen überleben das Löschen der Notiz (kein FK), damit gelöschte
+/// Notizen wiederhergestellt werden können.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteRevision {
+    pub id: i64,
+    pub note_id: i64,
+    /// "update" (alter Stand vor einer Änderung) oder "delete".
+    pub change_type: String,
+    pub note_date: NaiveDate,
+    pub note_time: NaiveTime,
+    pub symbol: String,
+    pub content: String,
+    pub author: String,
+    pub code_language: String,
+    /// Zeitpunkt der Revision (lokale Zeit, "YYYY-MM-DD HH:MM:SS").
+    pub revised_at: String,
+}
+
 /// Ein Termin im Kalender.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Appointment {

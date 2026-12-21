@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::markdown::ImportedNote;
 use crate::models::{
     Appointment, Article, ArticleSummary, Attachment, AttachmentKind, DaySummary, MindmapNode,
-    MindmapPresence, Note, Project,
+    MindmapPresence, Note, NoteRevision, Project,
 };
 
 pub struct NoteDb {
@@ -18,10 +18,10 @@ pub struct NoteDb {
     fts_available: bool,
 }
 
-/// Schema-Version des FTS5-Index (gespeichert in PRAGMA user_version).
-/// Bei Änderungen an Tabelle/Triggern erhöhen, damit Bestandsdatenbanken
-/// einmalig migrieren.
-const FTS_SCHEMA_VERSION: i64 = 1;
+/// Schema-Version (gespeichert in PRAGMA user_version). Stufe 1: FTS5-Index,
+/// Stufe 2: Notiz-Historie. Bei weiteren Schema-Änderungen erhöhen, damit
+/// Bestandsdatenbanken einmalig migrieren.
+const SCHEMA_VERSION: i64 = 2;
 
 /// Kurzinfo einer Notiz für die Befehlspalette (ohne Volltext).
 #[derive(Debug, Clone)]
@@ -226,13 +226,12 @@ impl NoteDb {
 
         let data_version = Self::query_data_version(&conn).unwrap_or(0);
 
-        // FTS5-Volltextindex für die Notizsuche. Schlägt das Anlegen fehl
-        // (z. B. SQLite ohne FTS5), läuft die Suche über den LIKE-Fallback.
-        let fts_available = match Self::setup_fts(&conn) {
-            Ok(()) => true,
+        // Versionierte Schema-Erweiterungen (FTS5-Index, Notiz-Historie).
+        // Rückgabewert: true, wenn FTS5 verfügbar ist (sonst LIKE-Fallback).
+        let fts_available = match Self::setup_schema(&conn) {
+            Ok(available) => available,
             Err(e) => {
-                eprintln!("FTS5-Index nicht verfügbar, Suche nutzt LIKE-Fallback: {e}");
-                let _ = conn.execute_batch("DROP TABLE IF EXISTS notes_fts;");
+                eprintln!("Schema-Setup fehlgeschlagen: {e}");
                 false
             }
         };
@@ -244,31 +243,66 @@ impl NoteDb {
         })
     }
 
-    /// Legt den FTS5-Index notes_fts samt Synchronisations-Triggern an und
-    /// indexiert bestehende Notizen nach. Die Trigger liegen in der
-    /// Datenbankdatei und feuern daher für JEDEN Client, der auf notes
-    /// schreibt — auch für ältere App-Versionen ohne FTS-Unterstützung.
+    /// Richtet die versionierten Schema-Erweiterungen ein
+    /// (Stufe 1: FTS5-Index, Stufe 2: Notiz-Historie).
+    /// Rückgabewert: true, wenn FTS5 verfügbar ist (sonst LIKE-Fallback).
     ///
     /// Versionsgesteuert über PRAGMA user_version: Solange die gespeicherte
-    /// Version aktuell ist UND die Tabelle existiert, ist dieser Aufruf rein
-    /// lesend. Das ist wichtig für den Multi-Client-Betrieb — ein schreibender
-    /// Setup-Lauf beim Öffnen würde bei allen anderen Clients eine scheinbare
-    /// externe Änderung (PRAGMA data_version) auslösen.
-    fn setup_fts(conn: &Connection) -> Result<(), String> {
+    /// Version aktuell ist UND alle Tabellen existieren, ist dieser Aufruf
+    /// rein lesend. Das ist wichtig für den Multi-Client-Betrieb — ein
+    /// schreibender Setup-Lauf beim Öffnen würde bei allen anderen Clients
+    /// eine scheinbare externe Änderung (PRAGMA data_version) auslösen.
+    /// Fehler in optionalen Erweiterungen werden toleriert (Protokollierung
+    /// auf stderr), damit die App startbar bleibt.
+    fn setup_schema(conn: &Connection) -> Result<bool, String> {
         let version: i64 = conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .map_err(|e| format!("user_version konnte nicht gelesen werden: {e}"))?;
-        let table_exists: bool = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'notes_fts'",
-                [],
+        let table_exists = |name: &str| -> Result<bool, String> {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![name],
                 |row| row.get::<_, i64>(0).map(|c| c > 0),
             )
-            .map_err(|e| format!("FTS5-Tabellenprüfung fehlgeschlagen: {e}"))?;
-        if version >= FTS_SCHEMA_VERSION && table_exists {
-            return Ok(());
+            .map_err(|e| format!("Tabellenprüfung {name} fehlgeschlagen: {e}"))
+        };
+        let fts_exists = table_exists("notes_fts")?;
+        let history_exists = table_exists("note_revisions")?;
+        if version >= SCHEMA_VERSION && fts_exists && history_exists {
+            return Ok(true);
         }
 
+        // Stufe 1: FTS5-Volltextindex (Fehler → LIKE-Fallback).
+        let mut fts_available = fts_exists;
+        if version < 1 || !fts_exists {
+            match Self::setup_fts_tables(conn) {
+                Ok(()) => fts_available = true,
+                Err(e) => {
+                    eprintln!("FTS5-Index nicht verfügbar, Suche nutzt LIKE-Fallback: {e}");
+                    let _ = conn.execute_batch("DROP TABLE IF EXISTS notes_fts;");
+                    fts_available = false;
+                }
+            }
+        }
+
+        // Stufe 2: Notiz-Historie (Fehler → ohne Historie weiterarbeiten).
+        if version < 2 || !history_exists {
+            if let Err(e) = Self::setup_history_tables(conn) {
+                eprintln!("Notiz-Historie nicht verfügbar: {e}");
+            }
+        }
+
+        if version < SCHEMA_VERSION {
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+                .map_err(|e| format!("user_version konnte nicht gesetzt werden: {e}"))?;
+        }
+        Ok(fts_available)
+    }
+
+    /// FTS5-Tabelle samt Synchronisations-Triggern und Nachindexierung.
+    /// Die Trigger liegen in der Datenbankdatei und feuern daher für JEDEN
+    /// Client, der auf notes schreibt — auch für ältere App-Versionen.
+    fn setup_fts_tables(conn: &Connection) -> Result<(), String> {
         conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts
                  USING fts5(content, author, note_date);
@@ -298,12 +332,57 @@ impl NoteDb {
             [],
         )
         .map_err(|e| format!("FTS5-Nachindexierung fehlgeschlagen: {e}"))?;
-
-        if version < FTS_SCHEMA_VERSION {
-            conn.execute_batch(&format!("PRAGMA user_version = {FTS_SCHEMA_VERSION};"))
-                .map_err(|e| format!("user_version konnte nicht gesetzt werden: {e}"))?;
-        }
         Ok(())
+    }
+
+    /// Revisions-Tabelle für die Notiz-Historie samt Triggern. Die Trigger
+    /// sichern bei JEDEM Update/Delete den alten Stand — client-übergreifend,
+    /// auch von älteren App-Versionen ohne Historie-UI. Pro Notiz bleiben
+    /// die letzten 50 Revisionen erhalten (Cleanup-Trigger).
+    /// Hinweis: note_revisions hat absichtlich KEINEN Foreign Key auf notes,
+    /// damit Revisionen gelöschter Notizen erhalten bleiben.
+    fn setup_history_tables(conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS note_revisions (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 note_id INTEGER NOT NULL,
+                 change_type TEXT NOT NULL DEFAULT 'update',
+                 note_date TEXT NOT NULL,
+                 note_time TEXT NOT NULL,
+                 symbol TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 author TEXT NOT NULL DEFAULT '',
+                 code_language TEXT NOT NULL DEFAULT '',
+                 revised_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_note_revisions_note
+                 ON note_revisions(note_id, id DESC);
+             DROP TRIGGER IF EXISTS notes_rev_bu;
+             DROP TRIGGER IF EXISTS notes_rev_bd;
+             DROP TRIGGER IF EXISTS notes_rev_cleanup;
+             CREATE TRIGGER notes_rev_bu BEFORE UPDATE ON notes BEGIN
+                 INSERT INTO note_revisions
+                     (note_id, change_type, note_date, note_time, symbol, content, author, code_language, revised_at)
+                 VALUES
+                     (old.id, 'update', old.note_date, old.note_time, old.symbol, old.content, old.author, old.code_language,
+                      strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'));
+             END;
+             CREATE TRIGGER notes_rev_bd BEFORE DELETE ON notes BEGIN
+                 INSERT INTO note_revisions
+                     (note_id, change_type, note_date, note_time, symbol, content, author, code_language, revised_at)
+                 VALUES
+                     (old.id, 'delete', old.note_date, old.note_time, old.symbol, old.content, old.author, old.code_language,
+                      strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'));
+             END;
+             CREATE TRIGGER notes_rev_cleanup AFTER INSERT ON note_revisions BEGIN
+                 DELETE FROM note_revisions
+                 WHERE note_id = new.note_id AND id NOT IN (
+                     SELECT id FROM note_revisions
+                     WHERE note_id = new.note_id ORDER BY id DESC LIMIT 50
+                 );
+             END;",
+        )
+        .map_err(|e| format!("Historie-Schema konnte nicht angelegt werden: {e}"))
     }
 
     /// Baut eine sichere FTS5-MATCH-Anfrage aus Nutzereingabe: Jeder Term
@@ -765,6 +844,142 @@ impl NoteDb {
             .map_err(|e| format!("An-diesem-Tag-Abfrage fehlgeschlagen: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("Zeilenfehler: {e}"))
+    }
+
+    /// Revisionen einer Notiz (neueste zuerst, max. 50).
+    pub fn get_note_revisions(&self, note_id: i64) -> Result<Vec<NoteRevision>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT id, note_id, change_type, note_date, note_time, symbol, content, author, code_language, revised_at
+                 FROM note_revisions WHERE note_id = ?1 ORDER BY id DESC LIMIT 50",
+            )
+            .map_err(|e| format!("Revisions-Abfrage fehlgeschlagen: {e}"))?;
+        let rows = stmt
+            .query_map(params![note_id], Self::map_revision_row)
+            .map_err(|e| format!("Revisions-Abfrage fehlgeschlagen: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))
+    }
+
+    /// Lösch-Revisionen, deren Notiz nicht mehr existiert — also
+    /// wiederherstellbare gelöschte Notizen (neueste zuerst, je Notiz die
+    /// neueste Lösch-Revision).
+    pub fn get_restorable_deletions(&self) -> Result<Vec<NoteRevision>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT id, note_id, change_type, note_date, note_time, symbol, content, author, code_language, revised_at
+                 FROM note_revisions r
+                 WHERE r.change_type = 'delete'
+                   AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.id = r.note_id)
+                   AND r.id IN (
+                       SELECT MAX(id) FROM note_revisions WHERE change_type = 'delete' GROUP BY note_id
+                   )
+                 ORDER BY r.id DESC LIMIT 50",
+            )
+            .map_err(|e| format!("Lösch-Revisions-Abfrage fehlgeschlagen: {e}"))?;
+        let rows = stmt
+            .query_map([], Self::map_revision_row)
+            .map_err(|e| format!("Lösch-Revisions-Abfrage fehlgeschlagen: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))
+    }
+
+    /// Stellt eine Revision wieder her. Existiert die Notiz nicht mehr
+    /// (z. B. gelöscht), wird sie mit ihrer ursprünglichen ID neu angelegt.
+    /// Die Wiederherstellung selbst wird durch den Update-Trigger als neue
+    /// Revision versioniert. Gibt den wiederhergestellten Stand zurück.
+    pub fn restore_note_revision(&mut self, revision_id: i64) -> Result<Note, String> {
+        let rev = self
+            .conn
+            .query_row(
+                "SELECT note_id, note_date, note_time, symbol, content, author, code_language
+                 FROM note_revisions WHERE id = ?1",
+                params![revision_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .map_err(|e| format!("Revision konnte nicht geladen werden: {e}"))?;
+
+        // Datum/Zeit validieren, bevor wir schreiben.
+        NaiveDate::parse_from_str(&rev.1, "%Y-%m-%d")
+            .map_err(|e| format!("Ungültiges Revisionsdatum: {e}"))?;
+        NaiveTime::parse_from_str(&rev.2, "%H:%M:%S")
+            .or_else(|_| NaiveTime::parse_from_str(&rev.2, "%H:%M"))
+            .map_err(|e| format!("Ungültige Revisionszeit: {e}"))?;
+
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE id = ?1",
+                params![rev.0],
+                |row| row.get::<_, i64>(0).map(|c| c > 0),
+            )
+            .map_err(|e| format!("Notizprüfung fehlgeschlagen: {e}"))?;
+
+        let now = Self::now_str();
+        if exists {
+            self.conn
+                .execute(
+                    "UPDATE notes SET note_date = ?2, note_time = ?3, symbol = ?4,
+                        content = ?5, author = ?6, code_language = ?7, updated_at = ?8
+                     WHERE id = ?1",
+                    params![rev.0, rev.1, rev.2, rev.3, rev.4, rev.5, rev.6, now],
+                )
+                .map_err(|e| format!("Wiederherstellen fehlgeschlagen: {e}"))?;
+        } else {
+            self.conn
+                .execute(
+                    "INSERT INTO notes
+                         (id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                    params![rev.0, rev.1, rev.2, rev.3, rev.4, rev.5, rev.6, now],
+                )
+                .map_err(|e| format!("Wiederherstellen fehlgeschlagen: {e}"))?;
+        }
+
+        self.get_note(rev.0)?
+            .ok_or_else(|| "Notiz nach Wiederherstellung nicht gefunden.".to_string())
+    }
+
+    /// Mappt eine Zeile aus note_revisions.
+    fn map_revision_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteRevision> {
+        let d_str: String = row.get(3)?;
+        let t_str: String = row.get(4)?;
+        let note_date = NaiveDate::parse_from_str(&d_str, "%Y-%m-%d").map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        let note_time = NaiveTime::parse_from_str(&t_str, "%H:%M:%S")
+            .or_else(|_| NaiveTime::parse_from_str(&t_str, "%H:%M"))
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+        Ok(NoteRevision {
+            id: row.get(0)?,
+            note_id: row.get(1)?,
+            change_type: row.get(2)?,
+            note_date,
+            note_time,
+            symbol: row.get(5)?,
+            content: row.get(6)?,
+            author: row.get(7)?,
+            code_language: row.get(8)?,
+            revised_at: row.get(9)?,
+        })
     }
 
     /// Lädt eine einzelne Notiz anhand ihrer ID.
@@ -1943,6 +2158,56 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].content, "Vor einem Jahr"); // neueste zuerst
         assert_eq!(hits[1].content, "Vor zwei Jahren");
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_note_history_revisions_and_restore() {
+        let path = temp_db_path("history");
+        let mut db = NoteDb::open(&path).expect("open db");
+        let d = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
+        let t = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
+        let id = db
+            .insert_note(d, t, "📝", "Version 1", "tester", "")
+            .expect("insert");
+
+        // Updates erzeugen Revisionen des jeweiligen alten Stands.
+        db.update_note(id, d, t, "📝", "Version 2", "", None)
+            .expect("update");
+        db.update_note(id, d, t, "📝", "Version 3", "", None)
+            .expect("update");
+
+        let revs = db.get_note_revisions(id).expect("revisions");
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[0].content, "Version 2"); // neueste zuerst
+        assert_eq!(revs[1].content, "Version 1");
+        assert_eq!(revs[0].change_type, "update");
+
+        // Restore der ältesten Revision; der Restore selbst wird versioniert.
+        let restored = db.restore_note_revision(revs[1].id).expect("restore");
+        assert_eq!(restored.content, "Version 1");
+        let revs2 = db.get_note_revisions(id).expect("revisions nach restore");
+        assert_eq!(revs2.len(), 3);
+        assert_eq!(revs2[0].content, "Version 3");
+
+        // Löschen erzeugt eine Delete-Revision; die Notiz ist restorable.
+        db.delete_note(id).expect("delete");
+        let deleted = db.get_restorable_deletions().expect("deletions");
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].note_id, id);
+        assert_eq!(deleted[0].change_type, "delete");
+
+        // Restore einer gelöschten Notiz legt sie mit gleicher ID neu an.
+        let restored2 = db
+            .restore_note_revision(deleted[0].id)
+            .expect("restore deleted");
+        assert_eq!(restored2.id, id);
+        assert_eq!(restored2.content, "Version 1");
+        assert!(db
+            .get_restorable_deletions()
+            .expect("deletions2")
+            .is_empty());
 
         let _ = fs::remove_file(&path);
     }

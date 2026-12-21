@@ -27,7 +27,7 @@ use crate::markdown::{
 };
 use crate::models::{
     german_month_name, german_weekday_name, Appointment, Article, ArticleSummary, Attachment,
-    AttachmentKind, DaySummary, Note, SYMBOLS,
+    AttachmentKind, DaySummary, Note, NoteRevision, SYMBOLS,
 };
 use crate::symbols::SymbolSetId;
 use crate::theme::{
@@ -70,6 +70,12 @@ pub struct MindGridApp {
 
     // „An diesem Tag“: Notizen aus vergangenen Jahren zum ausgewählten Datum
     on_this_day: Vec<Note>,
+
+    // Notiz-Historie (Verlaufs-Fenster)
+    history_open: bool,
+    history_note: Option<Note>,
+    history_revisions: Vec<NoteRevision>,
+    history_selected: Option<usize>,
 
     // Befehlspalette (Strg+K)
     command_palette: CommandPalette,
@@ -360,6 +366,10 @@ impl MindGridApp {
             symbol_filter: None,
             search_results: Vec::new(),
             on_this_day: Vec::new(),
+            history_open: false,
+            history_note: None,
+            history_revisions: Vec::new(),
+            history_selected: None,
             command_palette: CommandPalette::default(),
             expanded_years,
             expanded_months,
@@ -2167,6 +2177,11 @@ impl MindGridApp {
                 "Theme, Datenbank, Sync und Backup",
             ),
             ("help", "Hilfe öffnen", "Tastaturkürzel und Bedienhinweise"),
+            (
+                "history_deleted",
+                "Gelöschte Notizen wiederherstellen",
+                "Verlauf gelöschter Notizen öffnen",
+            ),
         ] {
             items.push(PaletteItem {
                 group: PaletteGroup::Action,
@@ -2271,6 +2286,7 @@ impl MindGridApp {
             "view_chat" => self.set_main_view(false, false, false, true),
             "settings" => self.show_settings = true,
             "help" => self.show_help = true,
+            "history_deleted" => self.open_history_deleted(),
             _ => {}
         }
     }
@@ -2802,6 +2818,231 @@ impl MindGridApp {
         match fs::write(&path, data) {
             Ok(_) => self.set_status(format!("Exportiert: {}", path.display()), false),
             Err(e) => self.set_status(format!("Export fehlgeschlagen: {e}"), true),
+        }
+    }
+
+    /// Öffnet das Verlaufs-Fenster für eine Notiz.
+    fn open_history_for_note(&mut self, note: &Note) {
+        self.history_note = Some(note.clone());
+        self.history_revisions = match self.db.as_ref() {
+            Some(db) => match db.get_note_revisions(note.id) {
+                Ok(revs) => revs,
+                Err(e) => {
+                    self.set_status(format!("Verlauf konnte nicht geladen werden: {e}"), true);
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.history_selected = None;
+        self.history_open = true;
+    }
+
+    /// Öffnet das Verlaufs-Fenster im Modus „gelöschte Notizen“.
+    fn open_history_deleted(&mut self) {
+        self.history_note = None;
+        self.history_revisions = match self.db.as_ref() {
+            Some(db) => match db.get_restorable_deletions() {
+                Ok(revs) => revs,
+                Err(e) => {
+                    self.set_status(
+                        format!("Gelöschte Notizen konnten nicht geladen werden: {e}"),
+                        true,
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.history_selected = None;
+        self.history_open = true;
+    }
+
+    /// Stellt eine Revision wieder her und springt zum betroffenen Datum.
+    fn restore_history_revision(&mut self, revision_id: i64) {
+        let result = match self.db.as_mut() {
+            Some(db) => db.restore_note_revision(revision_id),
+            None => {
+                self.set_status("Keine Datenbankverbindung aktiv.", true);
+                return;
+            }
+        };
+        match result {
+            Ok(note) => {
+                self.history_open = false;
+                self.select_date(note.note_date);
+                self.set_status("Revision wiederhergestellt.", false);
+            }
+            Err(e) => self.set_status(format!("Wiederherstellen fehlgeschlagen: {e}"), true),
+        }
+    }
+
+    /// Verlaufs-Fenster: Revisionsliste links, Diff zum aktuellen Stand rechts.
+    fn render_history_window(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.history_open {
+            return;
+        }
+        let mut open = true;
+        let mut restore_id: Option<i64> = None;
+        let title = match &self.history_note {
+            Some(note) => format!(
+                "Verlauf · Notiz vom {} {}",
+                note.note_date.format("%d.%m.%Y"),
+                note.note_time.format("%H:%M")
+            ),
+            None => "Gelöschte Notizen wiederherstellen".to_string(),
+        };
+        egui::Window::new(RichText::new(title).strong())
+            .open(&mut open)
+            .collapsible(false)
+            .default_size(egui::vec2(820.0, 500.0))
+            .show(ctx, |ui| {
+                if self.history_revisions.is_empty() {
+                    ui.label(
+                        RichText::new(if self.history_note.is_some() {
+                            "Keine Revisionen vorhanden — Änderungen werden ab jetzt versioniert."
+                        } else {
+                            "Keine wiederherstellbaren gelöschten Notizen."
+                        })
+                        .size(12.5)
+                        .color(p.text_muted),
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        // Linke Seite: Revisionsliste.
+                        egui::ScrollArea::vertical()
+                            .id_salt("history_list")
+                            .max_height(400.0)
+                            .show(ui, |ui| {
+                                ui.set_min_width(260.0);
+                                for (idx, rev) in self.history_revisions.iter().enumerate() {
+                                    let selected = self.history_selected == Some(idx);
+                                    let kind = if rev.change_type == "delete" {
+                                        "Gelöscht"
+                                    } else {
+                                        "Stand"
+                                    };
+                                    let preview: String = rev
+                                        .content
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(36)
+                                        .collect();
+                                    let label =
+                                        format!("{}\n{} · {}", rev.revised_at, kind, preview);
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        self.history_selected = Some(idx);
+                                    }
+                                    ui.add_space(2.0);
+                                }
+                            });
+                        ui.separator();
+                        // Rechte Seite: Diff der ausgewählten Revision.
+                        egui::ScrollArea::vertical()
+                            .id_salt("history_diff")
+                            .show(ui, |ui| {
+                                ui.set_min_width(420.0);
+                                if let Some(idx) = self.history_selected {
+                                    let rev = &self.history_revisions[idx];
+                                    let current = self
+                                        .history_note
+                                        .as_ref()
+                                        .map(|n| n.content.as_str())
+                                        .unwrap_or("");
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Revision vom {} — rot: entfallen, grün: neu",
+                                            rev.revised_at
+                                        ))
+                                        .size(11.5)
+                                        .color(p.text_muted),
+                                    );
+                                    ui.add_space(4.0);
+                                    for line in crate::diff::diff_lines(&rev.content, current) {
+                                        match line {
+                                            crate::diff::DiffLine::Context(text) => {
+                                                ui.label(
+                                                    RichText::new(text)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(p.text_primary),
+                                                );
+                                            }
+                                            crate::diff::DiffLine::Removed(text) => {
+                                                egui::Frame::new()
+                                                    .fill(p.danger_soft)
+                                                    .corner_radius(egui::CornerRadius::same(4))
+                                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("- {text}"))
+                                                                .monospace()
+                                                                .size(12.0)
+                                                                .color(p.danger),
+                                                        );
+                                                    });
+                                            }
+                                            crate::diff::DiffLine::Added(text) => {
+                                                egui::Frame::new()
+                                                    .fill(p.success_soft)
+                                                    .corner_radius(egui::CornerRadius::same(4))
+                                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("+ {text}"))
+                                                                .monospace()
+                                                                .size(12.0)
+                                                                .color(p.success),
+                                                        );
+                                                    });
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "Links eine Revision auswählen, um den Unterschied zum aktuellen Stand zu sehen.",
+                                        )
+                                        .size(12.0)
+                                        .color(p.text_muted),
+                                    );
+                                }
+                            });
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if let Some(idx) = self.history_selected {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Wiederherstellen").color(p.text_on_accent),
+                                    )
+                                    .fill(p.accent)
+                                    .corner_radius(egui::CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
+                                restore_id = Some(self.history_revisions[idx].id);
+                            }
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(
+                                    "Die Wiederherstellung wird selbst als neue Revision versioniert.",
+                                )
+                                .size(11.0)
+                                .color(p.text_muted),
+                            );
+                        }
+                    });
+                }
+            });
+        if let Some(id) = restore_id {
+            self.restore_history_revision(id);
+        }
+        if !open {
+            self.history_open = false;
         }
     }
 
@@ -4413,6 +4654,7 @@ impl MindGridApp {
                 let mut action_edit_note: Option<Note> = None;
                 let mut action_open_editor: Option<Note> = None;
                 let mut action_export_note: Option<(Note, NoteExportFormat)> = None;
+                let mut action_history_note: Option<Note> = None;
 
                 egui::ScrollArea::vertical()
                     .id_salt("day_notes_scroll")
@@ -4958,6 +5200,25 @@ impl MindGridApp {
                                             Some((note.clone(), NoteExportFormat::Html));
                                         ui.close_menu();
                                     }
+                                    if custom_icon_button(
+                                        ui,
+                                        p,
+                                        UiIcon::Clock,
+                                        16.0,
+                                        None,
+                                        "Verlauf anzeigen",
+                                        Color32::TRANSPARENT,
+                                        p.bg_hover,
+                                        Stroke::NONE,
+                                        Stroke::NONE,
+                                        p.text_primary,
+                                        8,
+                                    )
+                                    .clicked()
+                                    {
+                                        action_history_note = Some(note.clone());
+                                        ui.close_menu();
+                                    }
                                         if custom_icon_button(
                                             ui,
                                             p,
@@ -5088,6 +5349,9 @@ impl MindGridApp {
                 }
                 if let Some((note, format)) = action_export_note {
                     self.handle_export_single_note(&note, format);
+                }
+                if let Some(note) = action_history_note {
+                    self.open_history_for_note(&note);
                 }
                 if let Some(note_id) = action_attach {
                     self.handle_add_attachments_to_note(note_id);
@@ -8622,6 +8886,7 @@ impl eframe::App for MindGridApp {
         self.render_note_editor_window(ctx, &p);
         self.render_update_dialog(ctx, &p);
         self.render_command_palette(ctx, &p);
+        self.render_history_window(ctx, &p);
         self.render_drop_hint(ctx, &p);
     }
 

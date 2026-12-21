@@ -7,6 +7,7 @@ mod code_editor;
 mod command_palette;
 mod config;
 mod db;
+mod diff;
 mod gdrive;
 mod gdrive_ui;
 mod icons;
