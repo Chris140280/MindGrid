@@ -79,6 +79,10 @@ fn default_chat_port() -> u16 {
     crate::chat::DEFAULT_CHAT_PORT
 }
 
+fn default_ollama_url() -> String {
+    crate::ollama::DEFAULT_OLLAMA_URL.to_string()
+}
+
 fn default_show_author() -> bool {
     true
 }
@@ -283,6 +287,12 @@ pub struct AppConfig {
     /// Zuletzt verbundener Chat-Host (IP:Port) als Verbindungsvorschlag.
     #[serde(default)]
     pub chat_last_host: String,
+    /// Basis-URL der lokalen Ollama-Instanz (KI-Assistent).
+    #[serde(default = "default_ollama_url")]
+    pub ollama_url: String,
+    /// Zuletzt verwendetes Ollama-Modell.
+    #[serde(default)]
+    pub ollama_model: String,
     #[serde(default)]
     pub backup: BackupConfig,
     /// Sicherung von Backups in Google Drive.
@@ -343,6 +353,8 @@ impl Default for AppConfig {
             show_mindmap: false,
             chat_port: default_chat_port(),
             chat_last_host: String::new(),
+            ollama_url: default_ollama_url(),
+            ollama_model: String::new(),
             backup: BackupConfig::default(),
             gdrive: GDriveConfig::default(),
             update_check: UpdateCheckMode::default(),

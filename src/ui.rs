@@ -32,6 +32,7 @@ use crate::models::{
     german_month_name, german_weekday_name, Appointment, Article, ArticleSummary, Attachment,
     AttachmentKind, DaySummary, Note, NoteRevision, SYMBOLS,
 };
+use crate::ollama::OllamaEvent;
 use crate::symbols::SymbolSetId;
 use crate::tag_cloud_ui;
 use crate::theme::{
@@ -97,6 +98,16 @@ pub struct MindGridApp {
     lansync_port_str: String,
     lansync_addr_str: String,
     lansync_busy: bool,
+
+    // KI-Assistent (lokale Ollama-Instanz)
+    ollama_open: bool,
+    ollama_models: Vec<String>,
+    ollama_prompt: String,
+    ollama_response: String,
+    ollama_status: String,
+    ollama_busy: bool,
+    ollama_rx: Option<std::sync::mpsc::Receiver<OllamaEvent>>,
+    ollama_models_rx: Option<std::sync::mpsc::Receiver<OllamaEvent>>,
 
     // Notiz-Historie (Verlaufs-Fenster)
     history_open: bool,
@@ -409,6 +420,14 @@ impl MindGridApp {
             lansync_port_str: DEFAULT_SYNC_PORT.to_string(),
             lansync_addr_str: format!("127.0.0.1:{DEFAULT_SYNC_PORT}"),
             lansync_busy: false,
+            ollama_open: false,
+            ollama_models: Vec::new(),
+            ollama_prompt: String::new(),
+            ollama_response: String::new(),
+            ollama_status: String::new(),
+            ollama_busy: false,
+            ollama_rx: None,
+            ollama_models_rx: None,
             history_open: false,
             history_note: None,
             history_revisions: Vec::new(),
@@ -2284,6 +2303,11 @@ impl MindGridApp {
                 "LAN-Sync öffnen",
                 "Notizen mit einer anderen MindGrid-Instanz im LAN abgleichen",
             ),
+            (
+                "ollama",
+                "KI-Assistent (Ollama) öffnen",
+                "Lokale KI: fragen, Tag zusammenfassen, Antwort als Notiz speichern",
+            ),
         ] {
             items.push(PaletteItem {
                 group: PaletteGroup::Action,
@@ -2391,6 +2415,7 @@ impl MindGridApp {
             "history_deleted" => self.open_history_deleted(),
             "graph" => self.open_graph_window(),
             "lansync" => self.open_lansync_window(),
+            "ollama" => self.open_ollama_window(),
             _ => {}
         }
     }
@@ -3333,6 +3358,316 @@ impl MindGridApp {
         if !open {
             self.stop_lansync_host();
             self.lansync_open = false;
+        }
+    }
+
+    /// Öffnet das KI-Fenster und lädt bei Bedarf die Modellliste.
+    fn open_ollama_window(&mut self) {
+        self.ollama_open = true;
+        if self.ollama_models.is_empty() && !self.ollama_busy {
+            self.refresh_ollama_models();
+        }
+    }
+
+    /// Lädt die Modellliste der Ollama-Instanz im Hintergrund-Thread.
+    fn refresh_ollama_models(&mut self) {
+        if self.ollama_busy {
+            self.ollama_status = "Es läuft bereits eine Anfrage …".to_string();
+            return;
+        }
+        let url = self.config.ollama_url.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("ollama-models".into())
+            .spawn(move || {
+                let _ = tx.send(OllamaEvent::Models(crate::ollama::list_models(&url)));
+            });
+        match spawn {
+            Ok(_) => {
+                self.ollama_models_rx = Some(rx);
+                self.ollama_busy = true;
+                self.ollama_status = "Modelle werden geladen …".to_string();
+            }
+            Err(e) => self.ollama_status = format!("Thread-Start fehlgeschlagen: {e}"),
+        }
+    }
+
+    /// Sendet den Prompt an die Ollama-Instanz (Hintergrund-Thread).
+    fn send_ollama_prompt(&mut self) {
+        let model = self.config.ollama_model.clone();
+        if model.is_empty() {
+            self.ollama_status = "Bitte ein Modell auswählen (ggf. Modelle laden).".to_string();
+            return;
+        }
+        let prompt = self.ollama_prompt.trim().to_string();
+        if prompt.is_empty() {
+            self.ollama_status = "Bitte eine Frage oder Anweisung eingeben.".to_string();
+            return;
+        }
+        if self.ollama_busy {
+            self.ollama_status = "Es läuft bereits eine Anfrage …".to_string();
+            return;
+        }
+        let url = self.config.ollama_url.clone();
+        let model_for_thread = model.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("ollama-generate".into())
+            .spawn(move || {
+                let _ = tx.send(OllamaEvent::Generated(crate::ollama::generate(
+                    &url,
+                    &model_for_thread,
+                    &prompt,
+                )));
+            });
+        match spawn {
+            Ok(_) => {
+                self.ollama_rx = Some(rx);
+                self.ollama_busy = true;
+                self.ollama_status = format!("„{model}“ arbeitet …");
+                self.ollama_response.clear();
+            }
+            Err(e) => self.ollama_status = format!("Thread-Start fehlgeschlagen: {e}"),
+        }
+    }
+
+    /// Baut aus den Notizen des ausgewählten Tages einen
+    /// Zusammenfassungs-Prompt und sendet ihn ab.
+    fn summarize_day_with_ollama(&mut self) {
+        if self.day_notes.is_empty() {
+            self.ollama_status = "Keine Notizen am ausgewählten Tag.".to_string();
+            return;
+        }
+        let date = self.selected_date.format("%d.%m.%Y");
+        let mut prompt = format!(
+            "Fasse die folgenden Notizen vom {date} kurz und strukturiert auf Deutsch \
+             zusammen. Gib die wichtigsten Punkte als kleine Aufzählung aus:\n\n"
+        );
+        for note in &self.day_notes {
+            let content: String = note.content.chars().take(500).collect();
+            prompt.push_str(&format!(
+                "- [{}] {}\n",
+                note.note_time.format("%H:%M"),
+                content
+            ));
+        }
+        self.ollama_prompt = prompt;
+        self.send_ollama_prompt();
+    }
+
+    /// Speichert die KI-Antwort als neue Notiz am ausgewählten Tag.
+    fn save_ollama_response_as_note(&mut self) {
+        let content = self.ollama_response.trim().to_string();
+        if content.is_empty() {
+            self.ollama_status = "Keine Antwort zum Speichern vorhanden.".to_string();
+            return;
+        }
+        let author = self.current_author.clone();
+        let date = self.selected_date;
+        let result = {
+            let Some(db) = self.db.as_mut() else {
+                self.set_status("Keine Datenbankverbindung aktiv.", true);
+                return;
+            };
+            db.insert_note(date, Local::now().time(), "💡", &content, &author, "")
+        };
+        match result {
+            Ok(_) => {
+                self.tags_dirty = true;
+                self.refresh_all();
+                self.set_status("KI-Antwort als Notiz gespeichert.", false);
+            }
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    /// Verarbeitet Ereignisse der KI-Threads (Modellliste + Generierung).
+    fn poll_ollama(&mut self) {
+        if let Some(rx) = self.ollama_models_rx.take() {
+            match rx.try_recv() {
+                Ok(OllamaEvent::Models(Ok(models))) => {
+                    self.ollama_models = models;
+                    // Vorwahl: gespeichertes Modell, sonst das erste der Liste.
+                    if !self.ollama_models.contains(&self.config.ollama_model) {
+                        if let Some(first) = self.ollama_models.first() {
+                            self.config.ollama_model = first.clone();
+                        }
+                    }
+                    self.ollama_status =
+                        format!("{} Modell(e) gefunden.", self.ollama_models.len());
+                    self.ollama_busy = false;
+                }
+                Ok(OllamaEvent::Models(Err(e))) => {
+                    self.ollama_status = e;
+                    self.ollama_busy = false;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.ollama_models_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ollama_busy = false;
+                }
+            }
+        }
+        if let Some(rx) = self.ollama_rx.take() {
+            match rx.try_recv() {
+                Ok(OllamaEvent::Generated(Ok(text))) => {
+                    self.ollama_response = text;
+                    self.ollama_status = "Fertig.".to_string();
+                    self.ollama_busy = false;
+                }
+                Ok(OllamaEvent::Generated(Err(e))) => {
+                    self.ollama_status = e;
+                    self.ollama_busy = false;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.ollama_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ollama_busy = false;
+                }
+            }
+        }
+    }
+
+    /// Rendert das KI-Fenster (Ollama-URL, Modellwahl, Prompt, Antwort).
+    fn render_ollama_window(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.ollama_open {
+            return;
+        }
+        let mut open = true;
+        let mut refresh_models = false;
+        let mut send = false;
+        let mut summarize = false;
+        let mut save_note = false;
+        egui::Window::new(RichText::new("KI-Assistent (Ollama)").strong())
+            .open(&mut open)
+            .collapsible(false)
+            .default_size(egui::vec2(580.0, 540.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Ollama-URL:").size(12.5).color(p.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.ollama_url)
+                            .desired_width(230.0),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new("Modelle laden")
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                        )
+                        .clicked()
+                    {
+                        refresh_models = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Modell:").size(12.5).color(p.text_muted));
+                    let selected = if self.config.ollama_model.is_empty() {
+                        "— bitte Modelle laden —".to_string()
+                    } else {
+                        self.config.ollama_model.clone()
+                    };
+                    egui::ComboBox::from_id_salt("ollama_model_combo")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for m in &self.ollama_models {
+                                ui.selectable_value(&mut self.config.ollama_model, m.clone(), m);
+                            }
+                        });
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Frage / Anweisung:")
+                        .size(12.5)
+                        .color(p.text_muted),
+                );
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.ollama_prompt)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("z. B. „Erkläre mir das Thema aus meinen Notizen …“"),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("Senden")
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                        )
+                        .clicked()
+                    {
+                        send = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("Tag zusammenfassen")
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                        )
+                        .clicked()
+                    {
+                        summarize = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("Als Notiz speichern")
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                        )
+                        .clicked()
+                    {
+                        save_note = true;
+                    }
+                });
+                if !self.ollama_status.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&self.ollama_status).size(11.5).color(
+                        if self.ollama_busy {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        },
+                    ));
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new("Antwort:").size(12.5).color(p.text_muted));
+                let response_text = if self.ollama_response.is_empty() {
+                    "—".to_string()
+                } else {
+                    self.ollama_response.clone()
+                };
+                egui::ScrollArea::vertical()
+                    .max_height(230.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(response_text)
+                                    .size(12.5)
+                                    .color(p.text_primary),
+                            )
+                            .selectable(true),
+                        );
+                    });
+            });
+        if refresh_models {
+            self.refresh_ollama_models();
+        }
+        if send {
+            self.send_ollama_prompt();
+        }
+        if summarize {
+            self.summarize_day_with_ollama();
+        }
+        if save_note {
+            self.save_ollama_response_as_note();
+        }
+        if !open {
+            self.ollama_open = false;
+            // URL und Modellwahl persistieren.
+            self.save_config_with_status();
         }
     }
 
@@ -9447,6 +9782,7 @@ impl eframe::App for MindGridApp {
         self.poll_update_check(ctx);
         self.poll_gdrive(ctx);
         self.poll_lansync();
+        self.poll_ollama();
         self.poll_update_download(ctx);
         self.handle_global_shortcuts(ctx);
         self.handle_dropped_files(ctx);
@@ -9500,6 +9836,7 @@ impl eframe::App for MindGridApp {
         self.render_history_window(ctx, &p);
         self.render_graph_window(ctx, &p);
         self.render_lansync_window(ctx, &p);
+        self.render_ollama_window(ctx, &p);
         self.render_drop_hint(ctx, &p);
     }
 

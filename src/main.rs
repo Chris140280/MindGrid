@@ -17,6 +17,7 @@ mod lansync;
 mod markdown;
 mod mindmap;
 mod models;
+mod ollama;
 #[cfg(test)]
 mod repro_tests;
 mod symbols;
