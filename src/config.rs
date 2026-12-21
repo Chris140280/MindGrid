@@ -291,6 +291,37 @@ pub struct AppConfig {
     /// Automatische Suche nach neuen Programm-Releases auf GitHub.
     #[serde(default)]
     pub update_check: UpdateCheckMode,
+    /// Notiz-Vorlagen für den Composer (Platzhalter: {datum}, {zeit}).
+    #[serde(default = "default_note_templates")]
+    pub note_templates: Vec<NoteTemplate>,
+}
+
+/// Eine Notiz-Vorlage (Name + Markdown-Text mit Platzhaltern).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteTemplate {
+    pub name: String,
+    pub body: String,
+}
+
+fn default_note_templates() -> Vec<NoteTemplate> {
+    vec![
+        NoteTemplate {
+            name: "Tagesplanung".to_string(),
+            body: "# Tagesplanung {datum}\n\n- [ ] \n- [ ] \n- [ ] \n\n## Notizen\n\n".to_string(),
+        },
+        NoteTemplate {
+            name: "Meeting".to_string(),
+            body: "# Meeting {datum} · {zeit}\n\n**Teilnehmer:** \n\n**Themen:**\n- \n\n**Ergebnisse / Aufgaben:**\n- [ ] \n".to_string(),
+        },
+        NoteTemplate {
+            name: "Ideen-Sammlung".to_string(),
+            body: "# Ideen {datum}\n\n- \n- \n- \n".to_string(),
+        },
+        NoteTemplate {
+            name: "Projekt-Status".to_string(),
+            body: "# Projekt-Status {datum}\n\n**Fortschritt:** \n\n**Offen:**\n- [ ] \n\n**Nächste Schritte:**\n- [ ] \n".to_string(),
+        },
+    ]
 }
 
 impl Default for AppConfig {
@@ -315,6 +346,7 @@ impl Default for AppConfig {
             backup: BackupConfig::default(),
             gdrive: GDriveConfig::default(),
             update_check: UpdateCheckMode::default(),
+            note_templates: default_note_templates(),
         }
     }
 }

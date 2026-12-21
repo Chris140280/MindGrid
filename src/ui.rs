@@ -2380,6 +2380,60 @@ impl MindGridApp {
             });
     }
 
+    /// Vorlage-Auswahl über dem Composer (inline und im Editor-Fenster).
+    fn render_template_picker(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        if self.config.note_templates.is_empty() {
+            return;
+        }
+        let names: Vec<String> = self
+            .config
+            .note_templates
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        let mut chosen: Option<usize> = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Vorlage:").size(12.0).color(p.text_muted));
+            egui::ComboBox::from_id_salt(ui.id().with("note_template_picker"))
+                .selected_text(RichText::new("auswählen …").size(12.0))
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    for (i, name) in names.iter().enumerate() {
+                        if ui.selectable_label(false, name).clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+        });
+        if let Some(i) = chosen {
+            self.apply_note_template(i);
+        }
+    }
+
+    /// Fügt eine Vorlage in den Composer ein; {datum} und {zeit} werden
+    /// ersetzt. Bei bereits vorhandenem Text wird angehängt.
+    fn apply_note_template(&mut self, index: usize) {
+        let Some(tpl) = self.config.note_templates.get(index).cloned() else {
+            return;
+        };
+        let body = tpl
+            .body
+            .replace(
+                "{datum}",
+                &self.selected_date.format("%d.%m.%Y").to_string(),
+            )
+            .replace("{zeit}", &Local::now().format("%H:%M").to_string());
+        if self.new_content.is_empty() {
+            self.new_content = body;
+        } else {
+            if !self.new_content.ends_with('\n') {
+                self.new_content.push('\n');
+            }
+            self.new_content.push_str(&body);
+        }
+        self.set_status(format!("Vorlage „{}“ eingefügt.", tpl.name), false);
+    }
+
     /// Debounce für die Suche: Erst ~300 ms nach der letzten Eingabe werden
     /// nur die Suchtreffer aktualisiert (statt bei jedem Tastendruck ein
     /// vollständiges `refresh_all` mit Texture-Verwerfen).
@@ -4150,6 +4204,8 @@ impl MindGridApp {
                         ui.add_space(10.0);
 
                         if self.new_code_language.is_empty() {
+                            self.render_template_picker(ui, p);
+                            ui.add_space(4.0);
                             Frame::new()
                                 .fill(p.bg_input)
                                 .stroke(Stroke::new(1.0_f32, p.border))
@@ -6853,6 +6909,8 @@ impl MindGridApp {
                     .show(ui, |ui| match target {
                 EditorWindowTarget::Composer => {
                     if self.new_code_language.is_empty() {
+                        self.render_template_picker(ui, p);
+                        ui.add_space(4.0);
                         let resp = ui.add(
                             egui::TextEdit::multiline(&mut self.new_content)
                                 .frame(false)
