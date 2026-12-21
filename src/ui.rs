@@ -167,6 +167,7 @@ pub struct MindGridApp {
     wiki_current_id: Option<i64>,
     wiki_current: Option<Article>,
     wiki_backlinks: Vec<ArticleSummary>,
+    wiki_note_backlinks: Vec<Note>,
     wiki_editing: bool,
     wiki_edit_title: String,
     wiki_edit_category: String,
@@ -422,6 +423,7 @@ impl MindGridApp {
             wiki_current_id: None,
             wiki_current: None,
             wiki_backlinks: Vec::new(),
+            wiki_note_backlinks: Vec::new(),
             wiki_editing: false,
             wiki_edit_title: String::new(),
             wiki_edit_category: String::new(),
@@ -1353,6 +1355,7 @@ impl MindGridApp {
             self.wiki_articles.clear();
             self.wiki_current = None;
             self.wiki_backlinks.clear();
+            self.wiki_note_backlinks.clear();
             self.wiki_attachments.clear();
             self.wiki_texture_cache.clear();
             return;
@@ -1371,6 +1374,10 @@ impl MindGridApp {
                     // lassen — als Statusmeldung melden.
                     match db.get_backlinks(&article.title) {
                         Ok(links) => self.wiki_backlinks = links,
+                        Err(e) => deferred_err = Some(e),
+                    }
+                    match db.get_notes_linking_to(&article.title) {
+                        Ok(notes) => self.wiki_note_backlinks = notes,
                         Err(e) => deferred_err = Some(e),
                     }
                     match db.get_attachments_for_article(id) {
@@ -1399,6 +1406,7 @@ impl MindGridApp {
                         self.wiki_current_id = None;
                         self.wiki_current = None;
                         self.wiki_backlinks.clear();
+                        self.wiki_note_backlinks.clear();
                         self.wiki_texture_cache.clear();
                         self.wiki_editing = false;
                     } else {
@@ -1409,6 +1417,7 @@ impl MindGridApp {
         } else {
             self.wiki_current = None;
             self.wiki_backlinks.clear();
+            self.wiki_note_backlinks.clear();
             self.wiki_attachments.clear();
             self.wiki_texture_cache.clear();
         }
@@ -1443,6 +1452,7 @@ impl MindGridApp {
         self.wiki_current = None;
         self.wiki_dirty = false;
         self.wiki_backlinks.clear();
+        self.wiki_note_backlinks.clear();
         self.wiki_attachments.clear();
         self.wiki_texture_cache.clear();
         self.wiki_show_symbol_popup = false;
@@ -6349,6 +6359,7 @@ impl MindGridApp {
         self.ensure_wiki_textures(&attachment_ids);
 
         let mut clicked_links: Vec<String> = Vec::new();
+        let mut clicked_note_dates: Vec<NaiveDate> = Vec::new();
         let mut clicked_attachments: Vec<i64> = Vec::new();
         render_wiki_body(
             ui,
@@ -6410,6 +6421,43 @@ impl MindGridApp {
             }
         }
 
+        // Notizen, die diesen Artikel über [[Titel]] verlinken.
+        let note_backlinks = self.wiki_note_backlinks.clone();
+        if !note_backlinks.is_empty() {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("In Notizen erwähnt")
+                    .size(13.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            for note in note_backlinks {
+                let preview: String = note
+                    .content
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(60)
+                    .collect();
+                let label = format!(
+                    "{} {} · {}",
+                    note.symbol,
+                    note.note_date.format("%d.%m.%Y"),
+                    preview
+                );
+                if ui
+                    .link(RichText::new(label).size(13.0).color(p.accent_text))
+                    .on_hover_text("Zur Notiz springen")
+                    .clicked()
+                {
+                    clicked_note_dates.push(note.note_date);
+                }
+            }
+        }
+
         // Anhänge des Artikels (Bilder, Dokumente, PDFs) mit Öffnen/Löschen.
         let mut open_attachment: Option<i64> = None;
         let mut delete_attachment: Option<i64> = None;
@@ -6456,6 +6504,11 @@ impl MindGridApp {
 
         for target in clicked_links {
             self.wiki_navigate(&target);
+        }
+        for date in clicked_note_dates {
+            // Notiz-Backlink angeklickt: zur Notizansicht springen.
+            self.set_main_view(false, false, false, false);
+            self.select_date(date);
         }
         for id in clicked_attachments {
             self.open_article_attachment(id);

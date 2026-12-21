@@ -1435,6 +1435,26 @@ impl NoteDb {
             .map_err(|e| format!("Artikel-Zeile konnte nicht gelesen werden: {e}"))
     }
 
+    /// Notizen, die einen Wiki-Artikel über [[Titel]] verlinken
+    /// (neueste zuerst, max. 50). Gleiches Matching wie get_backlinks.
+    pub fn get_notes_linking_to(&self, title: &str) -> Result<Vec<Note>, String> {
+        let pattern = format!("[[{}]]", title.trim());
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at
+                 FROM notes
+                 WHERE instr(lower_de(content), lower_de(?1)) > 0
+                 ORDER BY note_date DESC, note_time DESC LIMIT 50",
+            )
+            .map_err(|e| format!("Notiz-Backlink-Abfrage fehlgeschlagen: {e}"))?;
+        let rows = stmt
+            .query_map(params![pattern], Self::map_note_row)
+            .map_err(|e| format!("Notiz-Backlink-Abfrage fehlgeschlagen: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))
+    }
+
     pub fn delete_appointment(&mut self, id: i64) -> Result<(), String> {
         let affected = self
             .conn
@@ -2307,6 +2327,41 @@ mod tests {
         assert!(db
             .get_notes_with_tag("gibtsnicht")
             .expect("tag search 3")
+            .is_empty());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_notes_linking_to_article() {
+        let path = temp_db_path("notebacklinks");
+        let mut db = NoteDb::open(&path).expect("open db");
+        let d = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+        let t = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+        db.insert_note(
+            d,
+            t,
+            "📝",
+            "Siehe [[Rust (Programmiersprache)]] für Details",
+            "tester",
+            "",
+        )
+        .expect("insert");
+        db.insert_note(d, t, "📝", "Ohne Verweis", "tester", "")
+            .expect("insert");
+
+        let hits = db
+            .get_notes_linking_to("Rust (Programmiersprache)")
+            .expect("backlinks");
+        assert_eq!(hits.len(), 1);
+        // Case-insensitiv wie bei Artikel-Backlinks.
+        let hits = db
+            .get_notes_linking_to("rust (programmiersprache)")
+            .expect("backlinks case");
+        assert_eq!(hits.len(), 1);
+        assert!(db
+            .get_notes_linking_to("Gibts nicht")
+            .expect("backlinks none")
             .is_empty());
 
         let _ = fs::remove_file(&path);
