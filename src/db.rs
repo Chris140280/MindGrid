@@ -13,7 +13,15 @@ use crate::models::{
 pub struct NoteDb {
     conn: Connection,
     last_data_version: i64,
+    /// true, wenn der FTS5-Volltextindex notes_fts angelegt werden konnte.
+    /// Bei false fällt die Suche auf den LIKE-Pfad zurück.
+    fts_available: bool,
 }
+
+/// Schema-Version des FTS5-Index (gespeichert in PRAGMA user_version).
+/// Bei Änderungen an Tabelle/Triggern erhöhen, damit Bestandsdatenbanken
+/// einmalig migrieren.
+const FTS_SCHEMA_VERSION: i64 = 1;
 
 impl NoteDb {
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -208,10 +216,112 @@ impl NoteDb {
 
         let data_version = Self::query_data_version(&conn).unwrap_or(0);
 
+        // FTS5-Volltextindex für die Notizsuche. Schlägt das Anlegen fehl
+        // (z. B. SQLite ohne FTS5), läuft die Suche über den LIKE-Fallback.
+        let fts_available = match Self::setup_fts(&conn) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("FTS5-Index nicht verfügbar, Suche nutzt LIKE-Fallback: {e}");
+                let _ = conn.execute_batch("DROP TABLE IF EXISTS notes_fts;");
+                false
+            }
+        };
+
         Ok(Self {
             conn,
             last_data_version: data_version,
+            fts_available,
         })
+    }
+
+    /// Legt den FTS5-Index notes_fts samt Synchronisations-Triggern an und
+    /// indexiert bestehende Notizen nach. Die Trigger liegen in der
+    /// Datenbankdatei und feuern daher für JEDEN Client, der auf notes
+    /// schreibt — auch für ältere App-Versionen ohne FTS-Unterstützung.
+    ///
+    /// Versionsgesteuert über PRAGMA user_version: Solange die gespeicherte
+    /// Version aktuell ist UND die Tabelle existiert, ist dieser Aufruf rein
+    /// lesend. Das ist wichtig für den Multi-Client-Betrieb — ein schreibender
+    /// Setup-Lauf beim Öffnen würde bei allen anderen Clients eine scheinbare
+    /// externe Änderung (PRAGMA data_version) auslösen.
+    fn setup_fts(conn: &Connection) -> Result<(), String> {
+        let version: i64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .map_err(|e| format!("user_version konnte nicht gelesen werden: {e}"))?;
+        let table_exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'notes_fts'",
+                [],
+                |row| row.get::<_, i64>(0).map(|c| c > 0),
+            )
+            .map_err(|e| format!("FTS5-Tabellenprüfung fehlgeschlagen: {e}"))?;
+        if version >= FTS_SCHEMA_VERSION && table_exists {
+            return Ok(());
+        }
+
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts
+                 USING fts5(content, author, note_date);
+             DROP TRIGGER IF EXISTS notes_fts_ai;
+             DROP TRIGGER IF EXISTS notes_fts_ad;
+             DROP TRIGGER IF EXISTS notes_fts_au;
+             CREATE TRIGGER notes_fts_ai AFTER INSERT ON notes BEGIN
+                 INSERT INTO notes_fts(rowid, content, author, note_date)
+                 VALUES (new.id, new.content, new.author, new.note_date);
+             END;
+             CREATE TRIGGER notes_fts_ad AFTER DELETE ON notes BEGIN
+                 DELETE FROM notes_fts WHERE rowid = old.id;
+             END;
+             CREATE TRIGGER notes_fts_au AFTER UPDATE ON notes BEGIN
+                 DELETE FROM notes_fts WHERE rowid = old.id;
+                 INSERT INTO notes_fts(rowid, content, author, note_date)
+                 VALUES (new.id, new.content, new.author, new.note_date);
+             END;",
+        )
+        .map_err(|e| format!("FTS5-Index konnte nicht angelegt werden: {e}"))?;
+
+        // Bestandsdaten nachindexieren (idempotent).
+        conn.execute(
+            "INSERT INTO notes_fts(rowid, content, author, note_date)
+             SELECT id, content, author, note_date FROM notes
+             WHERE id NOT IN (SELECT rowid FROM notes_fts)",
+            [],
+        )
+        .map_err(|e| format!("FTS5-Nachindexierung fehlgeschlagen: {e}"))?;
+
+        if version < FTS_SCHEMA_VERSION {
+            conn.execute_batch(&format!("PRAGMA user_version = {FTS_SCHEMA_VERSION};"))
+                .map_err(|e| format!("user_version konnte nicht gesetzt werden: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Baut eine sichere FTS5-MATCH-Anfrage aus Nutzereingabe: Jeder Term
+    /// wird als quotierter Präfix-Begriff („wort“*) übernommen und mit AND
+    /// verknüpft — so sind Suche-beim-Tippen und Umlaute abgedeckt, und
+    /// Sonderzeichen der FTS5-Syntax (Anführungszeichen, *, AND, OR, NEAR,
+    /// Klammern) können keine Fehler mehr auslösen. None, wenn kein Term
+    /// Wortzeichen enthält (dann übernimmt der LIKE-Fallback).
+    fn build_fts_query(query: &str) -> Option<String> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .filter_map(|term| {
+                let cleaned: String = term
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(format!("\"{cleaned}\"*"))
+                }
+            })
+            .collect();
+        if terms.is_empty() {
+            None
+        } else {
+            Some(terms.join(" AND "))
+        }
     }
 
     fn query_data_version(conn: &Connection) -> Result<i64, String> {
@@ -532,6 +642,16 @@ impl NoteDb {
         const SEARCH_LIMIT: i64 = 200;
         let trimmed_query = query.trim();
         let has_query = !trimmed_query.is_empty();
+
+        // FTS5-Pfad: ranked Volltextsuche mit Präfix-Matching. Fallback auf
+        // den LIKE-Pfad, wenn FTS5 nicht verfügbar ist oder die Anfrage
+        // keine auswertbaren Wortzeichen enthält.
+        if self.fts_available && has_query {
+            if let Some(fts_query) = Self::build_fts_query(trimmed_query) {
+                return self.search_notes_fts(&fts_query, symbol_filter);
+            }
+        }
+
         let pattern = Self::escape_like_pattern(trimmed_query);
         let mut sql = String::from(
             "SELECT id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at
@@ -563,6 +683,43 @@ impl NoteDb {
             (false, None) => stmt.query_map([], Self::map_note_row),
         }
         .map_err(|e| format!("Suchausführung fehlgeschlagen: {e}"))?;
+
+        let mut result = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))?;
+        let has_more = result.len() as i64 > SEARCH_LIMIT;
+        result.truncate(SEARCH_LIMIT as usize);
+        Ok((result, has_more))
+    }
+
+    /// FTS5-Volltextsuche über den Index notes_fts (vom Aufrufer mit einer
+    /// bereits aufbereiteten MATCH-Anfrage aus build_fts_query).
+    fn search_notes_fts(
+        &self,
+        fts_query: &str,
+        symbol_filter: Option<&str>,
+    ) -> Result<(Vec<Note>, bool), String> {
+        const SEARCH_LIMIT: i64 = 200;
+        let mut sql = String::from(
+            "SELECT n.id, n.note_date, n.note_time, n.symbol, n.content, n.author, n.code_language, n.created_at, n.updated_at
+             FROM notes_fts JOIN notes n ON n.id = notes_fts.rowid
+             WHERE notes_fts MATCH ?1",
+        );
+        if symbol_filter.is_some() {
+            sql.push_str(" AND n.symbol = ?2");
+        }
+        sql.push_str(" ORDER BY rank LIMIT 201");
+
+        let mut stmt = self
+            .conn
+            .prepare_cached(&sql)
+            .map_err(|e| format!("FTS-Suche fehlgeschlagen: {e}"))?;
+
+        let rows = match symbol_filter {
+            Some(sym) => stmt.query_map(params![fts_query, sym], Self::map_note_row),
+            None => stmt.query_map(params![fts_query], Self::map_note_row),
+        }
+        .map_err(|e| format!("FTS-Suchausführung fehlgeschlagen: {e}"))?;
 
         let mut result = rows
             .collect::<Result<Vec<_>, _>>()
@@ -1576,6 +1733,70 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_fts_search_prefix_umlaut_and_sync() {
+        let path = temp_db_path("fts");
+        let mut db = NoteDb::open(&path).expect("open db");
+        assert!(
+            db.fts_available,
+            "FTS5 sollte in bundled SQLite verfügbar sein"
+        );
+
+        let d = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
+        let t = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
+        let id1 = db
+            .insert_note(d, t, "📝", "Über das Projekt gesprochen", "tester", "")
+            .expect("insert 1");
+        let id2 = db
+            .insert_note(d, t, "💡", "Fortschritt im Plan", "tester", "")
+            .expect("insert 2");
+
+        // Umlaut + Groß-/Kleinschreibung: „über“ findet „Über“.
+        let (hits, _) = db.search_notes("über", None).expect("search über");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id1);
+
+        // Präfix-Suche: „Fort“ findet „Fortschritt“.
+        let (hits, _) = db.search_notes("Fort", None).expect("search Fort");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id2);
+
+        // Mehrere Terme werden mit AND verknüpft.
+        let (hits, _) = db.search_notes("Über Projekt", None).expect("search AND");
+        assert_eq!(hits.len(), 1);
+        let (hits, _) = db
+            .search_notes("Über Fortschritt", None)
+            .expect("search AND miss");
+        assert_eq!(hits.len(), 0);
+
+        // Update synchronisiert den Index: alter Term verschwindet, neuer erscheint.
+        db.update_note(id1, d, t, "📝", "Neuer Inhalt ohne Bezug", "", None)
+            .expect("update");
+        let (hits, _) = db.search_notes("über", None).expect("search after update");
+        assert_eq!(hits.len(), 0);
+        let (hits, _) = db.search_notes("Neuer", None).expect("search new term");
+        assert_eq!(hits.len(), 1);
+
+        // Delete synchronisiert den Index ebenfalls.
+        db.delete_note(id2).expect("delete");
+        let (hits, _) = db.search_notes("Fort", None).expect("search after delete");
+        assert_eq!(hits.len(), 0);
+
+        // Symbolfilter funktioniert im FTS-Pfad.
+        let (hits, _) = db.search_notes("Neuer", Some("💡")).expect("search symbol");
+        assert_eq!(hits.len(), 0);
+        let (hits, _) = db
+            .search_notes("Neuer", Some("📝"))
+            .expect("search symbol 2");
+        assert_eq!(hits.len(), 1);
+
+        // Sonderzeichen der FTS5-Syntax lösen keine Fehler aus.
+        let _ = db.search_notes("\" OR NEAR/0", None).expect("syntax-safe");
+        let _ = db.search_notes("(((", None).expect("parens-safe");
+
+        let _ = fs::remove_file(&path);
+    }
 
     fn temp_db_path(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
