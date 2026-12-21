@@ -4,6 +4,7 @@ mod backup;
 mod chat;
 mod chat_ui;
 mod code_editor;
+mod command_palette;
 mod config;
 mod db;
 mod gdrive;

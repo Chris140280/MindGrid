@@ -13,6 +13,7 @@ use crate::backup::{self, BackupSelection};
 use crate::chat::{ChatClient, ChatServerHandle};
 use crate::chat_ui::ChatState;
 use crate::code_editor::{self, CodeColors};
+use crate::command_palette::{CommandPalette, PaletteGroup, PaletteItem, PaletteSelection};
 use crate::config::{
     config_file_path, AppConfig, BackupSchedule, OverviewSort, SearchSort, UpdateCheckMode,
 };
@@ -66,6 +67,9 @@ pub struct MindGridApp {
     search_query: String,
     symbol_filter: Option<String>,
     search_results: Vec<Note>,
+
+    // Befehlspalette (Strg+K)
+    command_palette: CommandPalette,
 
     // Tree expansion state
     expanded_years: BTreeSet<i32>,
@@ -345,6 +349,7 @@ impl MindGridApp {
             search_query: String::new(),
             symbol_filter: None,
             search_results: Vec::new(),
+            command_palette: CommandPalette::default(),
             expanded_years,
             expanded_months,
             show_settings: false,
@@ -2042,13 +2047,24 @@ impl MindGridApp {
             return;
         }
 
-        let (ctrl_f, f5, esc) = ctx.input(|i| {
+        let (ctrl_f, ctrl_k, f5, esc) = ctx.input(|i| {
             (
                 i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::K),
                 i.key_pressed(egui::Key::F5),
                 i.key_pressed(egui::Key::Escape),
             )
         });
+        if ctrl_k && !self.config.show_terminal {
+            // Im Terminal gehört Strg+K der Shell (Steuerzeichen).
+            self.command_palette.toggle();
+        }
+        if self.command_palette.is_open() {
+            // Die Palette hat Tastaturfokus: Esc/Enter/Pfeiltasten
+            // verarbeitet sie selbst — andere globale Kürzel sollen
+            // nicht mitfeuern (z. B. Esc = Bearbeitung verwerfen).
+            return;
+        }
         if esc && self.editing_id.is_some() {
             // Esc bricht den Inline-Editor ab (mit Bestätigung bei Änderungen).
             self.request_discard_note_edit();
@@ -2073,6 +2089,181 @@ impl MindGridApp {
                 self.set_status("Datenbank aktualisiert.", false);
             }
         }
+    }
+
+    /// Einträge für die Befehlspalette: Aktionen, neueste Notizen, Wiki-Artikel.
+    fn build_palette_items(&self) -> Vec<PaletteItem> {
+        let mut items = Vec::new();
+        for (id, title, subtitle) in [
+            (
+                "new_note",
+                "Neue Notiz",
+                "Editor-Fenster für eine neue Tagesnotiz öffnen",
+            ),
+            (
+                "export_day",
+                "Tag exportieren (.md)",
+                "Notizen des ausgewählten Tages als Markdown",
+            ),
+            (
+                "export_all",
+                "Alle Notizen exportieren (.md)",
+                "Gesamte Notizsammlung als Markdown",
+            ),
+            (
+                "export_zip",
+                "ZIP-Export",
+                "Notizen inkl. Anhänge als ZIP-Archiv",
+            ),
+            (
+                "refresh",
+                "Datenbank aktualisieren (F5)",
+                "Daten vom Datenträger neu laden",
+            ),
+            (
+                "view_notes",
+                "Ansicht: Notizen",
+                "Zur täglichen Notizansicht wechseln",
+            ),
+            (
+                "view_calendar",
+                "Ansicht: Kalender",
+                "Zur Kalenderansicht wechseln",
+            ),
+            (
+                "view_wiki",
+                "Ansicht: Wiki",
+                "Zur Wissensdatenbank wechseln",
+            ),
+            (
+                "view_mindmap",
+                "Ansicht: Mindmap",
+                "Zu den Projekt-Mindmaps wechseln",
+            ),
+            ("view_chat", "Ansicht: Chat", "Zum Team-Chat wechseln"),
+            (
+                "settings",
+                "Einstellungen öffnen",
+                "Theme, Datenbank, Sync und Backup",
+            ),
+            ("help", "Hilfe öffnen", "Tastaturkürzel und Bedienhinweise"),
+        ] {
+            items.push(PaletteItem {
+                group: PaletteGroup::Action,
+                id: id.to_string(),
+                title: title.to_string(),
+                subtitle: subtitle.to_string(),
+            });
+        }
+        if let Some(db) = self.db.as_ref() {
+            if let Ok(entries) = db.get_note_palette_entries(200) {
+                for e in entries {
+                    items.push(PaletteItem {
+                        group: PaletteGroup::Note,
+                        id: e.id.to_string(),
+                        title: if e.preview.trim().is_empty() {
+                            "(leere Notiz)".to_string()
+                        } else {
+                            e.preview.trim().to_string()
+                        },
+                        subtitle: format!(
+                            "{} {} · {}",
+                            e.symbol,
+                            e.date.format("%d.%m.%Y"),
+                            e.time.format("%H:%M")
+                        ),
+                    });
+                }
+            }
+            if let Ok(articles) = db.get_article_summaries() {
+                for a in articles {
+                    items.push(PaletteItem {
+                        group: PaletteGroup::Article,
+                        id: a.id.to_string(),
+                        title: a.title.clone(),
+                        subtitle: if a.category.is_empty() {
+                            "Wiki-Artikel".to_string()
+                        } else {
+                            format!("Wiki · {}", a.category)
+                        },
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    /// Rendert die Befehlspalette und führt die gewählte Aktion aus.
+    fn render_command_palette(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.command_palette.is_open() {
+            return;
+        }
+        let items = self.build_palette_items();
+        if let Some(sel) = self.command_palette.show(ctx, &items, p) {
+            self.handle_palette_selection(sel);
+        }
+    }
+
+    fn handle_palette_selection(&mut self, sel: PaletteSelection) {
+        match sel.group {
+            PaletteGroup::Action => self.run_palette_action(&sel.id),
+            PaletteGroup::Note => {
+                let Ok(id) = sel.id.parse::<i64>() else {
+                    return;
+                };
+                let note = self
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.get_note(id).ok().flatten());
+                match note {
+                    Some(note) => {
+                        self.select_date(note.note_date);
+                        self.begin_note_edit(&note);
+                        self.open_editor_window(EditorWindowTarget::EditNote(note.id));
+                    }
+                    None => self.set_status("Notiz konnte nicht geladen werden.", true),
+                }
+            }
+            PaletteGroup::Article => {
+                let Ok(id) = sel.id.parse::<i64>() else {
+                    return;
+                };
+                self.set_main_view(false, true, false, false);
+                self.wiki_open(id);
+            }
+        }
+    }
+
+    fn run_palette_action(&mut self, id: &str) {
+        match id {
+            "new_note" => self.open_editor_window(EditorWindowTarget::Composer),
+            "export_day" => self.handle_export_day(),
+            "export_all" => self.handle_export_all(),
+            "export_zip" => self.handle_export_zip(),
+            "refresh" => {
+                self.refresh_all();
+                self.set_status("Datenbank aktualisiert.", false);
+            }
+            "view_notes" => self.set_main_view(false, false, false, false),
+            "view_calendar" => self.set_main_view(true, false, false, false),
+            "view_wiki" => self.set_main_view(false, true, false, false),
+            "view_mindmap" => self.set_main_view(false, false, true, false),
+            "view_chat" => self.set_main_view(false, false, false, true),
+            "settings" => self.show_settings = true,
+            "help" => self.show_help = true,
+            _ => {}
+        }
+    }
+
+    /// Schaltet die Hauptansicht um (Kalender/Wiki/Mindmap/Chat; alles
+    /// false = Notizansicht) und speichert die Konfiguration.
+    fn set_main_view(&mut self, calendar: bool, wiki: bool, mindmap: bool, chat: bool) {
+        self.config.show_calendar = calendar;
+        self.config.show_wiki = wiki;
+        self.config.show_mindmap = mindmap;
+        self.config.show_chat = chat;
+        self.config.show_terminal = false;
+        self.save_config_with_status();
     }
 
     /// Debounce für die Suche: Erst ~300 ms nach der letzten Eingabe werden
@@ -8116,6 +8307,7 @@ impl eframe::App for MindGridApp {
         self.render_appointment_editor(ctx, &p);
         self.render_note_editor_window(ctx, &p);
         self.render_update_dialog(ctx, &p);
+        self.render_command_palette(ctx, &p);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

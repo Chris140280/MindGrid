@@ -23,6 +23,16 @@ pub struct NoteDb {
 /// einmalig migrieren.
 const FTS_SCHEMA_VERSION: i64 = 1;
 
+/// Kurzinfo einer Notiz für die Befehlspalette (ohne Volltext).
+#[derive(Debug, Clone)]
+pub struct NotePaletteEntry {
+    pub id: i64,
+    pub date: NaiveDate,
+    pub time: NaiveTime,
+    pub symbol: String,
+    pub preview: String,
+}
+
 impl NoteDb {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
@@ -727,6 +737,66 @@ impl NoteDb {
         let has_more = result.len() as i64 > SEARCH_LIMIT;
         result.truncate(SEARCH_LIMIT as usize);
         Ok((result, has_more))
+    }
+
+    /// Lädt eine einzelne Notiz anhand ihrer ID.
+    pub fn get_note(&self, id: i64) -> Result<Option<Note>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at
+                 FROM notes WHERE id = ?1",
+                params![id],
+                Self::map_note_row,
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(format!("Notiz konnte nicht geladen werden: {other}")),
+            })
+    }
+
+    /// Kurzinfo der neuesten Notizen für die Befehlspalette — ohne den
+    /// vollständigen Inhalt zu laden (Vorschau auf eine Zeile gekürzt).
+    pub fn get_note_palette_entries(&self, limit: i64) -> Result<Vec<NotePaletteEntry>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT id, note_date, note_time, symbol,
+                        substr(replace(content, char(10), ' '), 1, 80)
+                 FROM notes ORDER BY note_date DESC, note_time DESC, id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("Paletten-Abfrage fehlgeschlagen: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit], |row| {
+                let d_str: String = row.get(1)?;
+                let t_str: String = row.get(2)?;
+                let date = NaiveDate::parse_from_str(&d_str, "%Y-%m-%d").map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                let time = NaiveTime::parse_from_str(&t_str, "%H:%M:%S")
+                    .or_else(|_| NaiveTime::parse_from_str(&t_str, "%H:%M"))
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                Ok(NotePaletteEntry {
+                    id: row.get(0)?,
+                    date,
+                    time,
+                    symbol: row.get(3)?,
+                    preview: row.get(4)?,
+                })
+            })
+            .map_err(|e| format!("Paletten-Abfrage fehlgeschlagen: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))
     }
 
     pub fn get_all_notes(&self) -> Result<Vec<Note>, String> {
