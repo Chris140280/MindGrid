@@ -33,6 +33,10 @@ pub struct NotePaletteEntry {
     pub preview: String,
 }
 
+/// Rohdaten für den Wissensgraphen: Artikel als (id, titel, content) und
+/// Notizen als (id, datum, content).
+pub type GraphData = (Vec<(i64, String, String)>, Vec<(i64, NaiveDate, String)>);
+
 impl NoteDb {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
@@ -1494,6 +1498,55 @@ impl NoteDb {
             .map_err(|e| format!("Artikel konnten nicht geladen werden: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("Artikel-Zeile konnte nicht gelesen werden: {e}"))
+    }
+
+    /// Liefert die Daten für den Wissensgraphen: alle Artikel als
+    /// (id, titel, content) sowie die neuesten Notizen mit mindestens einem
+    /// „[[“-Verweis als (id, note_date, content) — auf 80 begrenzt, damit
+    /// der Graph nicht überflutet wird. Die eigentliche Knoten-/Kanten-
+    /// Logik liegt in knowledgegraph.rs.
+    pub fn get_knowledge_graph_data(&self) -> Result<GraphData, String> {
+        let mut article_stmt = self
+            .conn
+            .prepare("SELECT id, title, content FROM articles ORDER BY lower_de(title)")
+            .map_err(|e| format!("Graph-Artikel konnten nicht geladen werden: {e}"))?;
+        let articles = article_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("Graph-Artikel konnten nicht geladen werden: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Graph-Artikel-Zeile fehlerhaft: {e}"))?;
+
+        let mut note_stmt = self
+            .conn
+            .prepare(
+                "SELECT id, note_date, content FROM notes
+                 WHERE content LIKE '%[[%'
+                 ORDER BY note_date DESC, note_time DESC LIMIT 80",
+            )
+            .map_err(|e| format!("Graph-Notizen konnten nicht geladen werden: {e}"))?;
+        let notes = note_stmt
+            .query_map([], |row| {
+                let d_str: String = row.get(1)?;
+                let date = NaiveDate::parse_from_str(&d_str, "%Y-%m-%d").map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                Ok((row.get::<_, i64>(0)?, date, row.get::<_, String>(2)?))
+            })
+            .map_err(|e| format!("Graph-Notizen konnten nicht geladen werden: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Graph-Notiz-Zeile fehlerhaft: {e}"))?;
+
+        Ok((articles, notes))
     }
 
     /// Volltextsuche über Titel, Kategorie und Inhalt.
@@ -3259,6 +3312,34 @@ mod tests {
             .get_due_reminders("2099-01-01 00:00")
             .expect("due")
             .is_empty());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_knowledge_graph_data() {
+        let path = temp_db_path("graph_data");
+        let mut db = NoteDb::open(&path).expect("open db");
+
+        db.insert_article("Rust", "Siehe [[Ownership]]", "")
+            .expect("article 1");
+        db.insert_article("Ownership", "Gehört zu [[Rust]]", "")
+            .expect("article 2");
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let t = NaiveTime::from_hms_opt(8, 15, 0).unwrap();
+        db.insert_note(d, t, "📝", "Lernt [[Rust]]", "tester", "")
+            .expect("note with link");
+        db.insert_note(d, t, "📝", "Ganz ohne Verweis", "tester", "")
+            .expect("note without link");
+
+        let (articles, notes) = db.get_knowledge_graph_data().expect("graph data");
+        assert_eq!(articles.len(), 2);
+        assert_eq!(articles[0].1, "Ownership"); // alphabetisch (lower_de)
+                                                // Nur die Notiz mit [[[...] wird geliefert.
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].2, "Lernt [[Rust]]");
+        assert_eq!(notes[0].1, d);
 
         let _ = fs::remove_file(&path);
     }

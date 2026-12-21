@@ -22,6 +22,7 @@ use crate::gdrive::{GDriveTokens, RemoteFile};
 use crate::gdrive_ui::GDriveTaskMsg;
 use crate::icons::{paint_symbol_icon, paint_ui_icon, UiIcon};
 use crate::input_parse;
+use crate::knowledgegraph::{GraphAction, KnowledgeGraph};
 use crate::markdown::{
     export_all_to_markdown, export_day_to_markdown, export_note_to_html, export_note_to_markdown,
     export_notes_to_zip_bytes, import_markdown, import_markdown_zip, ImportedNote,
@@ -82,6 +83,10 @@ pub struct MindGridApp {
     new_reminder_str: String,
     edit_reminder_str: String,
     last_reminder_check: Instant,
+
+    // Wissensgraph (eigenes Fenster)
+    graph_open: bool,
+    graph: KnowledgeGraph,
 
     // Notiz-Historie (Verlaufs-Fenster)
     history_open: bool,
@@ -385,6 +390,8 @@ impl MindGridApp {
             new_reminder_str: String::new(),
             edit_reminder_str: String::new(),
             last_reminder_check: Instant::now(),
+            graph_open: false,
+            graph: KnowledgeGraph::default(),
             history_open: false,
             history_note: None,
             history_revisions: Vec::new(),
@@ -2250,6 +2257,11 @@ impl MindGridApp {
                 "Gelöschte Notizen wiederherstellen",
                 "Verlauf gelöschter Notizen öffnen",
             ),
+            (
+                "graph",
+                "Wissensgraph anzeigen",
+                "[[Verknüpfungen]] zwischen Wiki-Artikeln und Notizen als Graph",
+            ),
         ] {
             items.push(PaletteItem {
                 group: PaletteGroup::Action,
@@ -2355,6 +2367,7 @@ impl MindGridApp {
             "settings" => self.show_settings = true,
             "help" => self.show_help = true,
             "history_deleted" => self.open_history_deleted(),
+            "graph" => self.open_graph_window(),
             _ => {}
         }
     }
@@ -2962,6 +2975,111 @@ impl MindGridApp {
     }
 
     /// Verlaufs-Fenster: Revisionsliste links, Diff zum aktuellen Stand rechts.
+    /// Öffnet das Wissensgraph-Fenster und baut den Graphen aus den
+    /// aktuellen Wiki-Artikeln und verlinkten Notizen neu auf.
+    fn open_graph_window(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            self.set_status("Keine Datenbankverbindung aktiv.", true);
+            return;
+        };
+        match db.get_knowledge_graph_data() {
+            Ok((articles, notes)) => {
+                let center = egui::pos2(400.0, 300.0);
+                self.graph = KnowledgeGraph::build(&articles, &notes, center);
+                self.graph_open = true;
+                if self.graph.nodes.is_empty() {
+                    self.set_status(
+                        "Keine verknüpften Inhalte — mit [[Titel]]-Verweisen im Wiki verlinken.",
+                        false,
+                    );
+                }
+            }
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    /// Rendert das Wissensgraph-Fenster (Force-directed Graph der
+    /// [[Wikilink]]-Verknüpfungen zwischen Artikeln und Notizen).
+    fn render_graph_window(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.graph_open {
+            return;
+        }
+        let mut open = true;
+        let mut action = GraphAction::None;
+        let node_count = self.graph.nodes.len();
+        let edge_count = self.graph.edges.len();
+        egui::Window::new(RichText::new("Wissensgraph").strong())
+            .open(&mut open)
+            .collapsible(false)
+            .default_size(egui::vec2(860.0, 560.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{node_count} Knoten · {edge_count} Verknüpfungen"))
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new("Neu aufbauen")
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                        )
+                        .clicked()
+                    {
+                        let center = egui::pos2(400.0, 300.0);
+                        if let Some(db) = self.db.as_ref() {
+                            match db.get_knowledge_graph_data() {
+                                Ok((articles, notes)) => {
+                                    self.graph = KnowledgeGraph::build(&articles, &notes, center);
+                                }
+                                Err(e) => self.set_status(e, true),
+                            }
+                        }
+                    }
+                });
+                ui.label(
+                    crate::knowledgegraph::hint_text()
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+                ui.add_space(4.0);
+                action = self.graph.render(ui, p);
+                ui.add_space(4.0);
+                if let Some(info) = self.graph.selected_info() {
+                    ui.label(RichText::new(info).size(12.0).color(p.text_primary));
+                }
+            });
+        self.graph_open = open;
+        match action {
+            GraphAction::OpenArticle(id) => {
+                self.graph_open = false;
+                // In die Wiki-Ansicht wechseln und den Artikel öffnen.
+                self.config.show_wiki = true;
+                self.config.show_calendar = false;
+                self.config.show_chat = false;
+                self.config.show_terminal = false;
+                self.config.show_mindmap = false;
+                self.save_config_with_status();
+                self.wiki_open(id);
+            }
+            GraphAction::OpenNote(_id, date) => {
+                self.graph_open = false;
+                self.config.show_wiki = false;
+                self.config.show_calendar = false;
+                self.config.show_chat = false;
+                self.config.show_terminal = false;
+                self.config.show_mindmap = false;
+                self.save_config_with_status();
+                self.select_date(date);
+                self.set_status(
+                    format!("Zur Notiz vom {} gesprungen.", date.format("%d.%m.%Y")),
+                    false,
+                );
+            }
+            GraphAction::None => {}
+        }
+    }
+
     fn render_history_window(&mut self, ctx: &egui::Context, p: &ThemePalette) {
         if !self.history_open {
             return;
@@ -9123,6 +9241,7 @@ impl eframe::App for MindGridApp {
         self.render_update_dialog(ctx, &p);
         self.render_command_palette(ctx, &p);
         self.render_history_window(ctx, &p);
+        self.render_graph_window(ctx, &p);
         self.render_drop_hint(ctx, &p);
     }
 
@@ -10051,7 +10170,7 @@ fn preview_toggle_key(kind: &str, id: i64) -> i64 {
 }
 
 /// Extrahiert alle eindeutigen `[[Wikilink]]`-Ziele aus einem Text (in Reihenfolge).
-fn extract_wikilinks(content: &str) -> Vec<String> {
+pub(crate) fn extract_wikilinks(content: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut rest = content;
     while let Some(start) = rest.find("[[") {
