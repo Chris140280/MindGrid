@@ -33,6 +33,16 @@ pub struct NoteRevision {
     pub revised_at: String,
 }
 
+/// Eine Nachricht im KI-Chat-Verlauf (persistiert in ki_messages).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KiMessage {
+    pub id: i64,
+    /// "user" oder "assistant".
+    pub role: String,
+    pub content: String,
+    pub created_at: String,
+}
+
 /// Ein Termin im Kalender.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Appointment {

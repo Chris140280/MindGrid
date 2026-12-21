@@ -6,8 +6,8 @@ use std::path::Path;
 
 use crate::markdown::ImportedNote;
 use crate::models::{
-    Appointment, Article, ArticleSummary, Attachment, AttachmentKind, DaySummary, MindmapNode,
-    MindmapPresence, Note, NoteRevision, Project,
+    Appointment, Article, ArticleSummary, Attachment, AttachmentKind, DaySummary, KiMessage,
+    MindmapNode, MindmapPresence, Note, NoteRevision, Project,
 };
 
 pub struct NoteDb {
@@ -21,7 +21,7 @@ pub struct NoteDb {
 /// Schema-Version (gespeichert in PRAGMA user_version). Stufe 1: FTS5-Index,
 /// Stufe 2: Notiz-Historie. Bei weiteren Schema-Änderungen erhöhen, damit
 /// Bestandsdatenbanken einmalig migrieren.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Kurzinfo einer Notiz für die Befehlspalette (ohne Volltext).
 #[derive(Debug, Clone)]
@@ -273,7 +273,13 @@ impl NoteDb {
         let fts_exists = table_exists("notes_fts")?;
         let history_exists = table_exists("note_revisions")?;
         let reminders_exists = table_exists("note_reminders")?;
-        if version >= SCHEMA_VERSION && fts_exists && history_exists && reminders_exists {
+        let ki_exists = table_exists("ki_messages")?;
+        if version >= SCHEMA_VERSION
+            && fts_exists
+            && history_exists
+            && reminders_exists
+            && ki_exists
+        {
             return Ok(true);
         }
 
@@ -301,6 +307,13 @@ impl NoteDb {
         if version < 3 || !reminders_exists {
             if let Err(e) = Self::setup_reminder_table(conn) {
                 eprintln!("Erinnerungen nicht verfügbar: {e}");
+            }
+        }
+
+        // Stufe 4: KI-Chat-Verlauf (Fehler → ohne KI-Persistenz weiterarbeiten).
+        if version < 4 || !ki_exists {
+            if let Err(e) = Self::setup_ki_table(conn) {
+                eprintln!("KI-Chat-Verlauf nicht verfügbar: {e}");
             }
         }
 
@@ -414,6 +427,20 @@ impl NoteDb {
                  ON note_reminders(remind_at);",
         )
         .map_err(|e| format!("Erinnerungs-Schema konnte nicht angelegt werden: {e}"))
+    }
+
+    /// KI-Chat-Verlauf: persistente Speicherung der Konversation mit dem
+    /// lokalen Modell (eine fortlaufende Konversation pro Installation).
+    fn setup_ki_table(conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ki_messages (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 role TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );",
+        )
+        .map_err(|e| format!("KI-Schema konnte nicht angelegt werden: {e}"))
     }
 
     /// Baut eine sichere FTS5-MATCH-Anfrage aus Nutzereingabe: Jeder Term
@@ -1643,6 +1670,45 @@ impl NoteDb {
             }
             Some(_) => Ok(false),
         }
+    }
+
+    /// Hängt eine KI-Chat-Nachricht an den persistenten Verlauf an.
+    pub fn add_ki_message(&self, role: &str, content: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO ki_messages (role, content, created_at) VALUES (?1, ?2, ?3)",
+                params![role, content, Self::now_str()],
+            )
+            .map_err(|e| format!("KI-Nachricht konnte nicht gespeichert werden: {e}"))?;
+        Ok(())
+    }
+
+    /// Lädt den KI-Chat-Verlauf (älteste zuerst).
+    pub fn get_ki_messages(&self) -> Result<Vec<KiMessage>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, role, content, created_at FROM ki_messages ORDER BY id")
+            .map_err(|e| format!("KI-Verlauf konnte nicht geladen werden: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(KiMessage {
+                    id: row.get(0)?,
+                    role: row.get(1)?,
+                    content: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })
+            .map_err(|e| format!("KI-Verlauf konnte nicht geladen werden: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("KI-Verlaufszeile fehlerhaft: {e}"))
+    }
+
+    /// Löscht den gesamten KI-Chat-Verlauf.
+    pub fn clear_ki_messages(&self) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM ki_messages", [])
+            .map_err(|e| format!("KI-Verlauf konnte nicht gelöscht werden: {e}"))?;
+        Ok(())
     }
 
     /// Volltextsuche über Titel, Kategorie und Inhalt.
@@ -3481,6 +3547,30 @@ mod tests {
 
         let _ = fs::remove_file(&path_a);
         let _ = fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn test_ki_messages_roundtrip_and_clear() {
+        let path = temp_db_path("ki_messages");
+        let db = NoteDb::open(&path).expect("open db");
+
+        assert!(db.get_ki_messages().expect("load").is_empty());
+
+        db.add_ki_message("user", "Hallo KI").expect("add user");
+        db.add_ki_message("assistant", "Hallo Mensch!")
+            .expect("add assistant");
+
+        let msgs = db.get_ki_messages().expect("load");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].content, "Hallo KI");
+        assert_eq!(msgs[1].role, "assistant");
+        assert!(msgs[0].id < msgs[1].id, "Reihenfolge muss stabil sein");
+
+        db.clear_ki_messages().expect("clear");
+        assert!(db.get_ki_messages().expect("load").is_empty());
+
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

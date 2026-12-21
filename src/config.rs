@@ -281,6 +281,9 @@ pub struct AppConfig {
     /// true = Projekt-/Mindmap-Ansicht (hat Vorrang vor Terminal/Chat/Wiki/Kalender/Notizen).
     #[serde(default)]
     pub show_mindmap: bool,
+    /// true = KI-Chat-Ansicht (lokales Ollama-Modell).
+    #[serde(default)]
+    pub show_ki: bool,
     /// TCP-Port des Team-Chats (Host und Client-Verbindungen).
     #[serde(default = "default_chat_port")]
     pub chat_port: u16,
@@ -351,6 +354,7 @@ impl Default for AppConfig {
             show_chat: false,
             show_terminal: false,
             show_mindmap: false,
+            show_ki: false,
             chat_port: default_chat_port(),
             chat_last_host: String::new(),
             ollama_url: default_ollama_url(),

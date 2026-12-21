@@ -1,7 +1,7 @@
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use eframe::egui::{
-    self, pos2, Align, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense, Stroke,
-    Vec2,
+    self, pos2, Align, Align2, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense,
+    Stroke, Vec2,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -30,9 +30,9 @@ use crate::markdown::{
 };
 use crate::models::{
     german_month_name, german_weekday_name, Appointment, Article, ArticleSummary, Attachment,
-    AttachmentKind, DaySummary, Note, NoteRevision, SYMBOLS,
+    AttachmentKind, DaySummary, KiMessage, Note, NoteRevision, SYMBOLS,
 };
-use crate::ollama::OllamaEvent;
+use crate::ollama::ChatMessage;
 use crate::symbols::SymbolSetId;
 use crate::tag_cloud_ui;
 use crate::theme::{
@@ -99,15 +99,27 @@ pub struct MindGridApp {
     lansync_addr_str: String,
     lansync_busy: bool,
 
-    // KI-Assistent (lokale Ollama-Instanz)
-    ollama_open: bool,
-    ollama_models: Vec<String>,
-    ollama_prompt: String,
-    ollama_response: String,
-    ollama_status: String,
-    ollama_busy: bool,
-    ollama_rx: Option<std::sync::mpsc::Receiver<OllamaEvent>>,
-    ollama_models_rx: Option<std::sync::mpsc::Receiver<OllamaEvent>>,
+    // KI-Chat (lokale Ollama-Instanz, eigene Hauptansicht)
+    ki_messages: Vec<KiMessage>,
+    ki_input: String,
+    ki_status: String,
+    ki_busy: bool,
+    ki_loaded: bool,
+    ki_confirm_clear: bool,
+    ki_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    ki_models: Vec<String>,
+    ki_models_rx: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
+
+    // KI-Einstellungen (Tab „KI“ in den Einstellungen)
+    ki_settings_loaded: bool,
+    ki_settings_status: String,
+    ki_settings_models: Vec<(String, String)>,
+    ki_settings_rx: Option<std::sync::mpsc::Receiver<KiSettingsEvent>>,
+    ki_settings_tx: Option<std::sync::mpsc::Sender<KiSettingsEvent>>,
+    ki_pull_input: String,
+    ki_pull_log: Vec<String>,
+    ki_pending_remove: Option<String>,
+    ki_settings_busy: bool,
 
     // Notiz-Historie (Verlaufs-Fenster)
     history_open: bool,
@@ -420,14 +432,24 @@ impl MindGridApp {
             lansync_port_str: DEFAULT_SYNC_PORT.to_string(),
             lansync_addr_str: format!("127.0.0.1:{DEFAULT_SYNC_PORT}"),
             lansync_busy: false,
-            ollama_open: false,
-            ollama_models: Vec::new(),
-            ollama_prompt: String::new(),
-            ollama_response: String::new(),
-            ollama_status: String::new(),
-            ollama_busy: false,
-            ollama_rx: None,
-            ollama_models_rx: None,
+            ki_messages: Vec::new(),
+            ki_input: String::new(),
+            ki_status: String::new(),
+            ki_busy: false,
+            ki_loaded: false,
+            ki_confirm_clear: false,
+            ki_rx: None,
+            ki_models: Vec::new(),
+            ki_models_rx: None,
+            ki_settings_loaded: false,
+            ki_settings_status: String::new(),
+            ki_settings_models: Vec::new(),
+            ki_settings_rx: None,
+            ki_settings_tx: None,
+            ki_pull_input: String::new(),
+            ki_pull_log: Vec::new(),
+            ki_pending_remove: None,
+            ki_settings_busy: false,
             history_open: false,
             history_note: None,
             history_revisions: Vec::new(),
@@ -2305,8 +2327,8 @@ impl MindGridApp {
             ),
             (
                 "ollama",
-                "KI-Assistent (Ollama) öffnen",
-                "Lokale KI: fragen, Tag zusammenfassen, Antwort als Notiz speichern",
+                "KI-Chat öffnen",
+                "Zur Chat-Ansicht mit lokalem KI-Modell (Ollama) wechseln",
             ),
         ] {
             items.push(PaletteItem {
@@ -2415,7 +2437,7 @@ impl MindGridApp {
             "history_deleted" => self.open_history_deleted(),
             "graph" => self.open_graph_window(),
             "lansync" => self.open_lansync_window(),
-            "ollama" => self.open_ollama_window(),
+            "ollama" => self.open_ki_view(),
             _ => {}
         }
     }
@@ -2427,6 +2449,18 @@ impl MindGridApp {
         self.config.show_wiki = wiki;
         self.config.show_mindmap = mindmap;
         self.config.show_chat = chat;
+        self.config.show_ki = false;
+        self.config.show_terminal = false;
+        self.save_config_with_status();
+    }
+
+    /// Wechselt in die KI-Chat-Ansicht (Palette-Aktion).
+    fn open_ki_view(&mut self) {
+        self.config.show_ki = true;
+        self.config.show_calendar = false;
+        self.config.show_wiki = false;
+        self.config.show_chat = false;
+        self.config.show_mindmap = false;
         self.config.show_terminal = false;
         self.save_config_with_status();
     }
@@ -3361,81 +3395,170 @@ impl MindGridApp {
         }
     }
 
-    /// Öffnet das KI-Fenster und lädt bei Bedarf die Modellliste.
-    fn open_ollama_window(&mut self) {
-        self.ollama_open = true;
-        if self.ollama_models.is_empty() && !self.ollama_busy {
-            self.refresh_ollama_models();
+    // ---------- KI-Chat (lokale Ollama-Instanz, eigene Hauptansicht) ----------
+
+    /// Lädt den persistenten KI-Chat-Verlauf aus der Datenbank.
+    fn ki_load_history(&mut self) {
+        match self.db.as_ref() {
+            Some(db) => match db.get_ki_messages() {
+                Ok(msgs) => self.ki_messages = msgs,
+                Err(e) => self.ki_status = e,
+            },
+            None => self.ki_messages.clear(),
         }
     }
 
-    /// Lädt die Modellliste der Ollama-Instanz im Hintergrund-Thread.
-    fn refresh_ollama_models(&mut self) {
-        if self.ollama_busy {
-            self.ollama_status = "Es läuft bereits eine Anfrage …".to_string();
+    /// Lädt die Modellliste für die Kopfzeile der KI-Ansicht (Thread).
+    fn ki_load_models(&mut self) {
+        if self.ki_models_rx.is_some() {
             return;
         }
         let url = self.config.ollama_url.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawn = std::thread::Builder::new()
-            .name("ollama-models".into())
+            .name("ki-models".into())
             .spawn(move || {
-                let _ = tx.send(OllamaEvent::Models(crate::ollama::list_models(&url)));
+                let _ = tx.send(crate::ollama::list_models(&url));
             });
         match spawn {
-            Ok(_) => {
-                self.ollama_models_rx = Some(rx);
-                self.ollama_busy = true;
-                self.ollama_status = "Modelle werden geladen …".to_string();
-            }
-            Err(e) => self.ollama_status = format!("Thread-Start fehlgeschlagen: {e}"),
+            Ok(_) => self.ki_models_rx = Some(rx),
+            Err(e) => self.ki_status = format!("Thread-Start fehlgeschlagen: {e}"),
         }
     }
 
-    /// Sendet den Prompt an die Ollama-Instanz (Hintergrund-Thread).
-    fn send_ollama_prompt(&mut self) {
+    /// Sendet die aktuelle Eingabe als Chat-Nachricht an das Modell.
+    /// Der Verlauf (letzte 20 Nachrichten) geht als Kontext mit.
+    fn ki_send(&mut self) {
+        let content = self.ki_input.trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        if self.ki_busy {
+            self.ki_status = "Das Modell arbeitet noch …".to_string();
+            return;
+        }
         let model = self.config.ollama_model.clone();
         if model.is_empty() {
-            self.ollama_status = "Bitte ein Modell auswählen (ggf. Modelle laden).".to_string();
+            self.ki_status =
+                "Bitte in den Einstellungen (Tab „KI“) ein Modell auswählen.".to_string();
             return;
         }
-        let prompt = self.ollama_prompt.trim().to_string();
-        if prompt.is_empty() {
-            self.ollama_status = "Bitte eine Frage oder Anweisung eingeben.".to_string();
-            return;
+        // Nutzer-Nachricht persistent speichern und anzeigen.
+        if let Some(db) = self.db.as_ref() {
+            if let Err(e) = db.add_ki_message("user", &content) {
+                self.ki_status = e;
+                return;
+            }
         }
-        if self.ollama_busy {
-            self.ollama_status = "Es läuft bereits eine Anfrage …".to_string();
-            return;
-        }
+        self.ki_messages.push(KiMessage {
+            id: 0,
+            role: "user".to_string(),
+            content,
+            created_at: String::new(),
+        });
+        self.ki_input.clear();
+
+        // Kontext: letzte 20 Nachrichten in chronologischer Reihenfolge.
+        let history: Vec<ChatMessage> = self
+            .ki_messages
+            .iter()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| ChatMessage {
+                role: m.role.clone(),
+                content: m.content.clone(),
+            })
+            .collect();
+
         let url = self.config.ollama_url.clone();
         let model_for_thread = model.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawn = std::thread::Builder::new()
-            .name("ollama-generate".into())
+            .name("ki-chat".into())
             .spawn(move || {
-                let _ = tx.send(OllamaEvent::Generated(crate::ollama::generate(
-                    &url,
-                    &model_for_thread,
-                    &prompt,
-                )));
+                let _ = tx.send(crate::ollama::chat(&url, &model_for_thread, &history));
             });
         match spawn {
             Ok(_) => {
-                self.ollama_rx = Some(rx);
-                self.ollama_busy = true;
-                self.ollama_status = format!("„{model}“ arbeitet …");
-                self.ollama_response.clear();
+                self.ki_rx = Some(rx);
+                self.ki_busy = true;
+                self.ki_status = format!("„{model}“ antwortet …");
             }
-            Err(e) => self.ollama_status = format!("Thread-Start fehlgeschlagen: {e}"),
+            Err(e) => self.ki_status = format!("Thread-Start fehlgeschlagen: {e}"),
         }
     }
 
-    /// Baut aus den Notizen des ausgewählten Tages einen
-    /// Zusammenfassungs-Prompt und sendet ihn ab.
-    fn summarize_day_with_ollama(&mut self) {
+    /// Verarbeitet Ereignisse der KI-Threads (Modellliste + Chat-Antwort).
+    fn poll_ki(&mut self) {
+        if let Some(rx) = self.ki_models_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(models)) => {
+                    self.ki_models = models;
+                    if !self.ki_models.contains(&self.config.ollama_model) {
+                        if let Some(first) = self.ki_models.first() {
+                            self.config.ollama_model = first.clone();
+                        }
+                    }
+                }
+                Ok(Err(e)) => self.ki_status = e,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.ki_models_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.ki_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(text)) => {
+                    if let Some(db) = self.db.as_ref() {
+                        if let Err(e) = db.add_ki_message("assistant", &text) {
+                            self.ki_status = e;
+                        }
+                    }
+                    self.ki_messages.push(KiMessage {
+                        id: 0,
+                        role: "assistant".to_string(),
+                        content: text,
+                        created_at: String::new(),
+                    });
+                    self.ki_status.clear();
+                    self.ki_busy = false;
+                }
+                Ok(Err(e)) => {
+                    self.ki_status = e;
+                    self.ki_busy = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.ki_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ki_busy = false;
+                }
+            }
+        }
+    }
+
+    /// Löscht den gesamten KI-Chat-Verlauf (UI fragt vorher nach).
+    fn ki_clear_history(&mut self) {
+        if let Some(db) = self.db.as_ref() {
+            match db.clear_ki_messages() {
+                Ok(()) => {
+                    self.ki_messages.clear();
+                    self.ki_status = "Verlauf gelöscht.".to_string();
+                }
+                Err(e) => self.ki_status = e,
+            }
+        }
+    }
+
+    /// Füllt die Eingabe mit einem Zusammenfassungs-Prompt für den
+    /// ausgewählten Tag (Notizen bis 500 Zeichen pro Notiz).
+    fn ki_summarize_day(&mut self) {
         if self.day_notes.is_empty() {
-            self.ollama_status = "Keine Notizen am ausgewählten Tag.".to_string();
+            self.ki_status = "Keine Notizen am ausgewählten Tag.".to_string();
             return;
         }
         let date = self.selected_date.format("%d.%m.%Y");
@@ -3451,15 +3574,14 @@ impl MindGridApp {
                 content
             ));
         }
-        self.ollama_prompt = prompt;
-        self.send_ollama_prompt();
+        self.ki_input = prompt;
+        self.ki_status.clear();
     }
 
-    /// Speichert die KI-Antwort als neue Notiz am ausgewählten Tag.
-    fn save_ollama_response_as_note(&mut self) {
-        let content = self.ollama_response.trim().to_string();
+    /// Speichert eine Assistenten-Antwort als Notiz am ausgewählten Tag.
+    fn ki_save_message_as_note(&mut self, content: &str) {
+        let content = content.trim().to_string();
         if content.is_empty() {
-            self.ollama_status = "Keine Antwort zum Speichern vorhanden.".to_string();
             return;
         }
         let author = self.current_author.clone();
@@ -3481,126 +3603,43 @@ impl MindGridApp {
         }
     }
 
-    /// Verarbeitet Ereignisse der KI-Threads (Modellliste + Generierung).
-    fn poll_ollama(&mut self) {
-        if let Some(rx) = self.ollama_models_rx.take() {
-            match rx.try_recv() {
-                Ok(OllamaEvent::Models(Ok(models))) => {
-                    self.ollama_models = models;
-                    // Vorwahl: gespeichertes Modell, sonst das erste der Liste.
-                    if !self.ollama_models.contains(&self.config.ollama_model) {
-                        if let Some(first) = self.ollama_models.first() {
-                            self.config.ollama_model = first.clone();
-                        }
-                    }
-                    self.ollama_status =
-                        format!("{} Modell(e) gefunden.", self.ollama_models.len());
-                    self.ollama_busy = false;
-                }
-                Ok(OllamaEvent::Models(Err(e))) => {
-                    self.ollama_status = e;
-                    self.ollama_busy = false;
-                }
-                Ok(_) => {}
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.ollama_models_rx = Some(rx);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.ollama_busy = false;
-                }
-            }
+    /// Rendert die KI-Chat-Ansicht (eigene Hauptansicht wie der Team-Chat):
+    /// Kopfzeile mit Modellwahl, Nachrichtenverlauf als Blasen, Eingabe unten.
+    fn render_ki_chat_view(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.ki_loaded {
+            self.ki_loaded = true;
+            self.ki_load_history();
+            self.ki_load_models();
         }
-        if let Some(rx) = self.ollama_rx.take() {
-            match rx.try_recv() {
-                Ok(OllamaEvent::Generated(Ok(text))) => {
-                    self.ollama_response = text;
-                    self.ollama_status = "Fertig.".to_string();
-                    self.ollama_busy = false;
-                }
-                Ok(OllamaEvent::Generated(Err(e))) => {
-                    self.ollama_status = e;
-                    self.ollama_busy = false;
-                }
-                Ok(_) => {}
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.ollama_rx = Some(rx);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.ollama_busy = false;
-                }
-            }
-        }
-    }
-
-    /// Rendert das KI-Fenster (Ollama-URL, Modellwahl, Prompt, Antwort).
-    fn render_ollama_window(&mut self, ctx: &egui::Context, p: &ThemePalette) {
-        if !self.ollama_open {
-            return;
-        }
-        let mut open = true;
-        let mut refresh_models = false;
-        let mut send = false;
+        let mut clear_confirmed = false;
         let mut summarize = false;
-        let mut save_note = false;
-        egui::Window::new(RichText::new("KI-Assistent (Ollama)").strong())
-            .open(&mut open)
-            .collapsible(false)
-            .default_size(egui::vec2(580.0, 540.0))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Ollama-URL:").size(12.5).color(p.text_muted));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.config.ollama_url)
-                            .desired_width(230.0),
-                    );
-                    if ui
-                        .add(
-                            egui::Button::new("Modelle laden")
-                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
-                        )
-                        .clicked()
-                    {
-                        refresh_models = true;
-                    }
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Modell:").size(12.5).color(p.text_muted));
-                    let selected = if self.config.ollama_model.is_empty() {
-                        "— bitte Modelle laden —".to_string()
-                    } else {
-                        self.config.ollama_model.clone()
-                    };
-                    egui::ComboBox::from_id_salt("ollama_model_combo")
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            for m in &self.ollama_models {
-                                ui.selectable_value(&mut self.config.ollama_model, m.clone(), m);
-                            }
-                        });
-                });
-                ui.add_space(6.0);
+        let mut reload_models = false;
+        let mut send = false;
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Kopfzeile.
+            ui.horizontal(|ui| {
+                draw_ui_icon(ui, 20.0, UiIcon::MessageCircle, Some(p.accent));
                 ui.label(
-                    RichText::new("Frage / Anweisung:")
-                        .size(12.5)
+                    RichText::new("KI-Chat")
+                        .size(16.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.label(
+                    RichText::new("lokal via Ollama – Daten verlassen den Rechner nicht")
+                        .size(11.5)
                         .color(p.text_muted),
                 );
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.ollama_prompt)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("z. B. „Erkläre mir das Thema aus meinen Notizen …“"),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new("Senden")
+                            egui::Button::new("Verlauf löschen")
                                 .corner_radius(CornerRadius::same(RADIUS_BTN)),
                         )
                         .clicked()
                     {
-                        send = true;
+                        self.ki_confirm_clear = true;
                     }
                     if ui
                         .add(
@@ -3613,61 +3652,584 @@ impl MindGridApp {
                     }
                     if ui
                         .add(
-                            egui::Button::new("Als Notiz speichern")
+                            egui::Button::new("Modelle neu laden")
                                 .corner_radius(CornerRadius::same(RADIUS_BTN)),
                         )
                         .clicked()
                     {
-                        save_note = true;
+                        reload_models = true;
+                    }
+                    let selected = if self.config.ollama_model.is_empty() {
+                        "— Modell wählen —".to_string()
+                    } else {
+                        self.config.ollama_model.clone()
+                    };
+                    egui::ComboBox::from_id_salt("ki_model_combo")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for m in &self.ki_models {
+                                ui.selectable_value(
+                                    &mut self.config.ollama_model,
+                                    m.clone(),
+                                    m,
+                                );
+                            }
+                        });
+                });
+            });
+            ui.add_space(4.0);
+            if !self.ki_status.is_empty() {
+                ui.label(
+                    RichText::new(&self.ki_status)
+                        .size(11.5)
+                        .color(if self.ki_busy { p.accent } else { p.danger }),
+                );
+                ui.add_space(2.0);
+            }
+            ui.separator();
+
+            // Eingabebereich unten (fest).
+            egui::TopBottomPanel::bottom("ki_chat_input")
+                .show_inside(ui, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut self.ki_input)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(
+                                    "Nachricht an das lokale Modell … (Enter = senden, Shift+Enter = neue Zeile)",
+                                ),
+                        );
+                        if resp.has_focus()
+                            && ui.input(|i| {
+                                i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                            })
+                        {
+                            send = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new("Senden")
+                                    .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                            )
+                            .clicked()
+                        {
+                            send = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                });
+
+            // Nachrichtenverlauf.
+            egui::ScrollArea::vertical()
+                .id_salt("ki_chat_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if self.ki_messages.is_empty() {
+                        ui.add_space(20.0);
+                        ui.label(
+                            RichText::new(
+                                "Noch keine Nachrichten. Stelle eine Frage an dein lokales Modell – \
+                                 oder nutze „Tag zusammenfassen“ für eine Zusammenfassung der Tagesnotizen.",
+                            )
+                            .size(12.5)
+                            .color(p.text_muted),
+                        );
+                    }
+                    let mut save_idx: Option<usize> = None;
+                    for (i, msg) in self.ki_messages.iter().enumerate() {
+                        let own = msg.role == "user";
+                        ui.horizontal(|ui| {
+                            if own {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(Align::TOP),
+                                    |ui| {
+                                        Frame::new()
+                                            .fill(p.accent_soft)
+                                            .stroke(Stroke::new(1.0_f32, p.accent_border))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(10, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_max_width(
+                                                    (ui.available_width() * 0.7).max(260.0),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&msg.content)
+                                                        .size(13.5)
+                                                        .color(p.text_primary),
+                                                );
+                                            });
+                                    },
+                                );
+                            } else {
+                                Frame::new()
+                                    .fill(p.bg_card)
+                                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(
+                                            (ui.available_width() * 0.7).max(260.0),
+                                        );
+                                        ui.label(
+                                            RichText::new("Assistent")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(p.accent_text),
+                                        );
+                                        ui.label(
+                                            RichText::new(&msg.content)
+                                                .size(13.5)
+                                                .color(p.text_primary),
+                                        );
+                                        ui.add_space(3.0);
+                                        if ui
+                                            .small_button("💾 Als Notiz speichern")
+                                            .on_hover_text(
+                                                "Antwort als Notiz am ausgewählten Tag ablegen",
+                                            )
+                                            .clicked()
+                                        {
+                                            save_idx = Some(i);
+                                        }
+                                    });
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                    if let Some(i) = save_idx {
+                        let content = self.ki_messages[i].content.clone();
+                        self.ki_save_message_as_note(&content);
                     }
                 });
-                if !self.ollama_status.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&self.ollama_status).size(11.5).color(
-                        if self.ollama_busy {
-                            p.accent
-                        } else {
-                            p.text_muted
-                        },
-                    ));
-                }
-                ui.add_space(6.0);
-                ui.separator();
-                ui.label(RichText::new("Antwort:").size(12.5).color(p.text_muted));
-                let response_text = if self.ollama_response.is_empty() {
-                    "—".to_string()
-                } else {
-                    self.ollama_response.clone()
-                };
-                egui::ScrollArea::vertical()
-                    .max_height(230.0)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(response_text)
-                                    .size(12.5)
-                                    .color(p.text_primary),
-                            )
-                            .selectable(true),
-                        );
-                    });
-            });
-        if refresh_models {
-            self.refresh_ollama_models();
+        });
+
+        if summarize {
+            self.ki_summarize_day();
+        }
+        if reload_models {
+            self.ki_load_models();
         }
         if send {
-            self.send_ollama_prompt();
+            self.ki_send();
         }
-        if summarize {
-            self.summarize_day_with_ollama();
+        // Bestätigungsdialog zum Löschen des Verlaufs.
+        if self.ki_confirm_clear {
+            let mut confirmed = false;
+            let mut cancelled = false;
+            egui::Window::new("Verlauf löschen?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label("Der gesamte KI-Chat-Verlauf wird endgültig gelöscht.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Löschen").clicked() {
+                            confirmed = true;
+                        }
+                        if ui.button("Abbrechen").clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if confirmed {
+                self.ki_confirm_clear = false;
+                clear_confirmed = true;
+            }
+            if cancelled {
+                self.ki_confirm_clear = false;
+            }
         }
-        if save_note {
-            self.save_ollama_response_as_note();
+        if clear_confirmed {
+            self.ki_clear_history();
         }
-        if !open {
-            self.ollama_open = false;
-            // URL und Modellwahl persistieren.
+    }
+
+    // ---------- KI-Einstellungen (Tab „KI“) ----------
+
+    /// Liefert den Sender des KI-Einstellungs-Channels (legt ihn bei
+    /// erster Nutzung an), damit mehrere Threads denselben Channel nutzen.
+    fn ki_settings_channel(&mut self) -> std::sync::mpsc::Sender<KiSettingsEvent> {
+        if self.ki_settings_rx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.ki_settings_tx = Some(tx);
+            self.ki_settings_rx = Some(rx);
+        }
+        self.ki_settings_tx
+            .as_ref()
+            .expect("channel gerade angelegt")
+            .clone()
+    }
+
+    /// Prüft den Ollama-Status und lädt die Modellliste (beide Thread).
+    fn ki_settings_refresh(&mut self) {
+        let tx = self.ki_settings_channel();
+        let url = self.config.ollama_url.clone();
+        let tx2 = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("ki-status".into())
+            .spawn(move || {
+                let _ = tx.send(KiSettingsEvent::Status(crate::ollama::version(&url)));
+            });
+        let _ = std::thread::Builder::new()
+            .name("ki-models-cli".into())
+            .spawn(move || {
+                let _ = tx2.send(KiSettingsEvent::Models(crate::ollama::list_models_cli()));
+            });
+    }
+
+    /// Lädt nur die Modellliste neu (nach Pull/Remove).
+    fn ki_settings_refresh_models(&mut self) {
+        let tx = self.ki_settings_channel();
+        let _ = std::thread::Builder::new()
+            .name("ki-models-cli".into())
+            .spawn(move || {
+                let _ = tx.send(KiSettingsEvent::Models(crate::ollama::list_models_cli()));
+            });
+    }
+
+    /// Startet „ollama serve“ im Hintergrund und prüft nach 3 s den Status.
+    fn ki_settings_start_serve(&mut self) {
+        if self.ki_settings_busy {
+            return;
+        }
+        self.ki_settings_busy = true;
+        let tx = self.ki_settings_channel();
+        let _ = std::thread::Builder::new()
+            .name("ki-serve".into())
+            .spawn(move || {
+                let _ = tx.send(KiSettingsEvent::ServeStarted(crate::ollama::start_serve()));
+            });
+    }
+
+    /// Lädt ein Modell über „ollama pull“ herunter (Fortschritt ins Log).
+    fn ki_settings_pull(&mut self) {
+        let model = self.ki_pull_input.trim().to_string();
+        if model.is_empty() {
+            self.ki_pull_log
+                .push("Bitte einen Modellnamen eingeben (z. B. llama3.2).".to_string());
+            return;
+        }
+        if self.ki_settings_busy {
+            self.ki_pull_log
+                .push("Es läuft bereits eine KI-Aktion …".to_string());
+            return;
+        }
+        self.ki_settings_busy = true;
+        self.ki_pull_log
+            .push(format!("Lade Modell „{model}“ herunter …"));
+        let tx = self.ki_settings_channel();
+        let log_tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("ki-pull".into())
+            .spawn(move || {
+                // Fortschrittszeilen der CLI weiterreichen.
+                let (log_sender, log_receiver) = std::sync::mpsc::channel::<String>();
+                let forward = log_tx.clone();
+                let fwd = std::thread::Builder::new()
+                    .name("ki-pull-log".into())
+                    .spawn(move || {
+                        while let Ok(line) = log_receiver.recv() {
+                            if forward.send(KiSettingsEvent::PullLog(line)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                let result = crate::ollama::pull_model(&model, &log_sender);
+                drop(log_sender);
+                let _ = fwd.map(|h| h.join());
+                let _ = log_tx.send(KiSettingsEvent::Pulled(result));
+            });
+    }
+
+    /// Löscht ein Modell über „ollama rm“ (nach Bestätigung im UI).
+    fn ki_settings_remove(&mut self, model: &str) {
+        if self.ki_settings_busy {
+            return;
+        }
+        self.ki_settings_busy = true;
+        let tx = self.ki_settings_channel();
+        let model = model.to_string();
+        let _ = std::thread::Builder::new()
+            .name("ki-remove".into())
+            .spawn(move || {
+                let _ = tx.send(KiSettingsEvent::Removed(crate::ollama::remove_model(
+                    &model,
+                )));
+            });
+    }
+
+    /// Verarbeitet Ereignisse der KI-Einstellungs-Threads.
+    fn poll_ki_settings(&mut self) {
+        let Some(rx) = self.ki_settings_rx.take() else {
+            return;
+        };
+        let mut events = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            events.push(e);
+        }
+        self.ki_settings_rx = Some(rx);
+
+        let mut refresh_models = false;
+        for e in events {
+            match e {
+                KiSettingsEvent::Status(Ok(v)) => {
+                    self.ki_settings_status = format!("läuft (Version {v})");
+                }
+                KiSettingsEvent::Status(Err(e)) => {
+                    self.ki_settings_status = format!("nicht erreichbar — {e}");
+                }
+                KiSettingsEvent::Models(Ok(models)) => {
+                    self.ki_settings_models = models;
+                }
+                KiSettingsEvent::Models(Err(e)) => {
+                    self.ki_pull_log.push(format!("Modellliste: {e}"));
+                }
+                KiSettingsEvent::ServeStarted(Ok(())) => {
+                    self.ki_settings_busy = false;
+                    self.ki_settings_status = "wird gestartet …".to_string();
+                    // Verzögerte Statusprüfung, damit „serve“ hochfahren kann.
+                    let tx = self.ki_settings_channel();
+                    let url = self.config.ollama_url.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("ki-serve-check".into())
+                        .spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                            let _ = tx.send(KiSettingsEvent::Status(crate::ollama::version(&url)));
+                        });
+                }
+                KiSettingsEvent::ServeStarted(Err(e)) => {
+                    self.ki_settings_busy = false;
+                    self.ki_settings_status = e;
+                }
+                KiSettingsEvent::PullLog(line) => {
+                    self.ki_pull_log.push(line);
+                    if self.ki_pull_log.len() > 200 {
+                        let excess = self.ki_pull_log.len() - 200;
+                        self.ki_pull_log.drain(0..excess);
+                    }
+                }
+                KiSettingsEvent::Pulled(Ok(())) => {
+                    self.ki_settings_busy = false;
+                    self.ki_pull_log.push("Download abgeschlossen.".to_string());
+                    refresh_models = true;
+                }
+                KiSettingsEvent::Pulled(Err(e)) => {
+                    self.ki_settings_busy = false;
+                    self.ki_pull_log.push(format!("Fehler: {e}"));
+                }
+                KiSettingsEvent::Removed(Ok(msg)) => {
+                    self.ki_settings_busy = false;
+                    self.ki_pull_log.push(msg);
+                    refresh_models = true;
+                }
+                KiSettingsEvent::Removed(Err(e)) => {
+                    self.ki_settings_busy = false;
+                    self.ki_pull_log.push(format!("Fehler: {e}"));
+                }
+            }
+        }
+        if refresh_models {
+            self.ki_settings_refresh_models();
+        }
+    }
+
+    /// Rendert den KI-Tab in den Einstellungen: Ollama-Status und Start,
+    /// installierte Modelle (Standard setzen / löschen) und Modell-Download.
+    fn render_ki_settings_tab(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        if !self.ki_settings_loaded {
+            self.ki_settings_loaded = true;
+            self.ki_settings_refresh();
+        }
+        let mut start_serve = false;
+        let mut refresh = false;
+        let mut pull = false;
+        let mut remove_model: Option<String> = None;
+        let mut confirm_remove: Option<String> = None;
+        let mut cancel_remove = false;
+        let mut set_default: Option<String> = None;
+
+        // Status-Block.
+        ui.horizontal(|ui| {
+            draw_ui_icon(ui, 22.0, UiIcon::Smile, Some(p.accent));
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Ollama (lokale KI)")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                let running = self.ki_settings_status.starts_with("läuft");
+                ui.label(
+                    RichText::new(if self.ki_settings_status.is_empty() {
+                        "Status wird geprüft …".to_string()
+                    } else {
+                        format!("Status: {}", self.ki_settings_status)
+                    })
+                    .size(12.0)
+                    .color(if running { p.success } else { p.text_muted }),
+                );
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new("Ollama starten")
+                        .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                )
+                .on_hover_text(
+                    "Startet „ollama serve“ im Hintergrund (Ollama muss installiert sein)",
+                )
+                .clicked()
+            {
+                start_serve = true;
+            }
+            if ui
+                .add(
+                    egui::Button::new("Erneut prüfen")
+                        .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                )
+                .clicked()
+            {
+                refresh = true;
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Ollama-URL:").size(12.5).color(p.text_muted));
+            ui.add(egui::TextEdit::singleline(&mut self.config.ollama_url).desired_width(240.0));
+        });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Installierte Modelle.
+        ui.label(
+            RichText::new("Installierte Modelle")
+                .size(13.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+        if self.ki_settings_models.is_empty() {
+            ui.label(
+                RichText::new("Keine Modelle gefunden — lade unten ein Modell herunter.")
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+        }
+        let models_snapshot = self.ki_settings_models.clone();
+        for (name, size) in &models_snapshot {
+            ui.horizontal(|ui| {
+                let is_default = self.config.ollama_model == *name;
+                ui.label(RichText::new(format!("{name}  ({size})")).size(12.5).color(
+                    if is_default {
+                        p.accent_text
+                    } else {
+                        p.text_primary
+                    },
+                ));
+                if is_default {
+                    ui.label(RichText::new("★ Standard").size(11.0).color(p.accent));
+                } else if ui.small_button("Als Standard").clicked() {
+                    set_default = Some(name.clone());
+                }
+                if ui.small_button("Löschen").clicked() {
+                    remove_model = Some(name.clone());
+                }
+            });
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Modell-Download.
+        ui.label(
+            RichText::new("Modell herunterladen")
+                .size(13.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Modellname:").size(12.5).color(p.text_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.ki_pull_input)
+                    .desired_width(180.0)
+                    .hint_text("z. B. llama3.2, mistral, qwen2.5"),
+            );
+            if ui
+                .add(
+                    egui::Button::new("Herunterladen")
+                        .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                )
+                .clicked()
+            {
+                pull = true;
+            }
+        });
+        ui.add_space(4.0);
+        if !self.ki_pull_log.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("ki_pull_log")
+                .max_height(140.0)
+                .show(ui, |ui| {
+                    for line in &self.ki_pull_log {
+                        ui.label(RichText::new(line).size(11.0).color(p.text_muted));
+                    }
+                });
+        }
+
+        // Aktionen nach dem UI-Bau ausführen.
+        if start_serve {
+            self.ki_settings_start_serve();
+        }
+        if refresh {
+            self.ki_settings_refresh();
+        }
+        if pull {
+            self.ki_settings_pull();
+        }
+        if let Some(name) = set_default {
+            self.config.ollama_model = name;
             self.save_config_with_status();
+        }
+        if let Some(name) = remove_model {
+            self.ki_pending_remove = Some(name);
+        }
+        // Lösch-Bestätigung als eigene Zeile.
+        if let Some(name) = self.ki_pending_remove.clone() {
+            ui.add_space(6.0);
+            Frame::new()
+                .fill(p.danger_soft)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Modell „{name}“ wirklich löschen?"))
+                                .size(12.0)
+                                .color(p.text_primary),
+                        );
+                        if ui.small_button("Ja, löschen").clicked() {
+                            confirm_remove = Some(name.clone());
+                        }
+                        if ui.small_button("Abbrechen").clicked() {
+                            cancel_remove = true;
+                        }
+                    });
+                });
+        }
+        if let Some(name) = confirm_remove {
+            self.ki_pending_remove = None;
+            self.ki_settings_remove(&name);
+        }
+        if cancel_remove {
+            self.ki_pending_remove = None;
         }
     }
 
@@ -4323,6 +4885,7 @@ impl MindGridApp {
                         Calendar,
                         Wiki,
                         Chat,
+                        Ki,
                         Projects,
                         Terminal,
                     }
@@ -4332,6 +4895,8 @@ impl MindGridApp {
                         ViewMode::Wiki
                     } else if self.config.show_chat {
                         ViewMode::Chat
+                    } else if self.config.show_ki {
+                        ViewMode::Ki
                     } else if self.config.show_mindmap {
                         ViewMode::Projects
                     } else if self.config.show_terminal {
@@ -4363,6 +4928,12 @@ impl MindGridApp {
                             UiIcon::MessageCircle,
                             "Chat",
                             "Team-Chat im lokalen Netzwerk",
+                        ),
+                        (
+                            ViewMode::Ki,
+                            UiIcon::Smile,
+                            "KI-Chat",
+                            "Chat mit lokalem KI-Modell (Ollama)",
                         ),
                         (
                             ViewMode::Projects,
@@ -4410,6 +4981,7 @@ impl MindGridApp {
                                 self.config.show_chat = false;
                                 self.config.show_terminal = false;
                                 self.config.show_mindmap = false;
+                                self.config.show_ki = false;
                                 self.save_config_with_status();
                             }
                             ViewMode::Calendar => {
@@ -4418,6 +4990,7 @@ impl MindGridApp {
                                 self.config.show_chat = false;
                                 self.config.show_terminal = false;
                                 self.config.show_mindmap = false;
+                                self.config.show_ki = false;
                                 self.save_config_with_status();
                                 let selected = self.selected_date;
                                 self.select_date(selected);
@@ -4428,6 +5001,7 @@ impl MindGridApp {
                                 self.config.show_chat = false;
                                 self.config.show_terminal = false;
                                 self.config.show_mindmap = false;
+                                self.config.show_ki = false;
                                 self.save_config_with_status();
                                 self.refresh_wiki();
                             }
@@ -4437,6 +5011,7 @@ impl MindGridApp {
                                 self.config.show_wiki = false;
                                 self.config.show_terminal = false;
                                 self.config.show_mindmap = false;
+                                self.config.show_ki = false;
                                 self.save_config_with_status();
                             }
                             ViewMode::Projects => {
@@ -4445,6 +5020,7 @@ impl MindGridApp {
                                 self.config.show_wiki = false;
                                 self.config.show_chat = false;
                                 self.config.show_terminal = false;
+                                self.config.show_ki = false;
                                 self.save_config_with_status();
                             }
                             ViewMode::Terminal => {
@@ -4452,6 +5028,16 @@ impl MindGridApp {
                                 self.config.show_calendar = false;
                                 self.config.show_wiki = false;
                                 self.config.show_chat = false;
+                                self.config.show_mindmap = false;
+                                self.config.show_ki = false;
+                                self.save_config_with_status();
+                            }
+                            ViewMode::Ki => {
+                                self.config.show_ki = true;
+                                self.config.show_calendar = false;
+                                self.config.show_wiki = false;
+                                self.config.show_chat = false;
+                                self.config.show_terminal = false;
                                 self.config.show_mindmap = false;
                                 self.save_config_with_status();
                             }
@@ -4464,6 +5050,7 @@ impl MindGridApp {
                         // Suche in der Top-Bar (nur in Notizen-/Kalender-Ansicht)
                         if !self.config.show_wiki
                             && !self.config.show_chat
+                            && !self.config.show_ki
                             && !self.config.show_mindmap
                             && !self.config.show_terminal
                         {
@@ -9009,6 +9596,7 @@ impl MindGridApp {
 
                     }
                     SettingsTab::Drive => self.render_drive_tab(ui, p),
+                    SettingsTab::Ki => self.render_ki_settings_tab(ui, p),
                     SettingsTab::ImportExport => {
                         ui.add_space(4.0);
                         ui.label(
@@ -9323,6 +9911,17 @@ enum SettingsTab {
     ImportExport,
     Design,
     Updates,
+    Ki,
+}
+
+/// Ereignisse der KI-Einstellungs-Threads (Status, Modelle, Pull, Remove).
+enum KiSettingsEvent {
+    Status(Result<String, String>),
+    Models(Result<Vec<(String, String)>, String>),
+    ServeStarted(Result<(), String>),
+    PullLog(String),
+    Pulled(Result<(), String>),
+    Removed(Result<String, String>),
 }
 
 impl SettingsTab {
@@ -9334,6 +9933,7 @@ impl SettingsTab {
         (SettingsTab::ImportExport, "Import/Export"),
         (SettingsTab::Design, "Design"),
         (SettingsTab::Updates, "Updates"),
+        (SettingsTab::Ki, "KI"),
     ];
 }
 
@@ -9782,7 +10382,8 @@ impl eframe::App for MindGridApp {
         self.poll_update_check(ctx);
         self.poll_gdrive(ctx);
         self.poll_lansync();
-        self.poll_ollama();
+        self.poll_ki();
+        self.poll_ki_settings();
         self.poll_update_download(ctx);
         self.handle_global_shortcuts(ctx);
         self.handle_dropped_files(ctx);
@@ -9798,6 +10399,8 @@ impl eframe::App for MindGridApp {
             self.render_mindmap_view(ctx, &p);
         } else if self.config.show_chat {
             self.render_chat_view(ctx, &p);
+        } else if self.config.show_ki {
+            self.render_ki_chat_view(ctx, &p);
         } else if self.config.show_terminal {
             // Terminal laeuft im eigenen Fenster; das Hauptfenster zeigt die
             // klassische Notiz-Ansicht.
@@ -9836,7 +10439,6 @@ impl eframe::App for MindGridApp {
         self.render_history_window(ctx, &p);
         self.render_graph_window(ctx, &p);
         self.render_lansync_window(ctx, &p);
-        self.render_ollama_window(ctx, &p);
         self.render_drop_hint(ctx, &p);
     }
 
