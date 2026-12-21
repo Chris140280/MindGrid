@@ -21,6 +21,7 @@ use crate::db::NoteDb;
 use crate::gdrive::{GDriveTokens, RemoteFile};
 use crate::gdrive_ui::GDriveTaskMsg;
 use crate::icons::{paint_symbol_icon, paint_ui_icon, UiIcon};
+use crate::input_parse;
 use crate::markdown::{
     export_all_to_markdown, export_day_to_markdown, export_note_to_html, export_note_to_markdown,
     export_notes_to_zip_bytes, import_markdown, import_markdown_zip, ImportedNote,
@@ -30,6 +31,7 @@ use crate::models::{
     AttachmentKind, DaySummary, Note, NoteRevision, SYMBOLS,
 };
 use crate::symbols::SymbolSetId;
+use crate::tag_cloud_ui;
 use crate::theme::{
     apply_theme, AccentId, ThemeId, ThemePalette, BTN_MIN_SIZE, FONT_PANEL_HEADING, FONT_TREE_ROW,
     FONT_TREE_ROW_SUB, RADIUS_BTN, RADIUS_BTN_SMALL,
@@ -72,8 +74,8 @@ pub struct MindGridApp {
     on_this_day: Vec<Note>,
 
     // #Hashtag-Filter und Tag-Cloud
-    active_tag: Option<String>,
-    tag_cloud: Vec<(String, usize)>,
+    pub(crate) active_tag: Option<String>,
+    pub(crate) tag_cloud: Vec<(String, usize)>,
     tags_dirty: bool,
 
     // Erinnerungen (Windows-Toast)
@@ -884,34 +886,6 @@ impl MindGridApp {
         self.refresh_appointments();
     }
 
-    fn parse_time_input(raw: &str) -> Result<NaiveTime, String> {
-        let trimmed = raw.trim();
-        // Leere Eingabe im Pflichtfeld ist ein Validierungsfehler; die
-        // Exit-Pfade fallen beim Speichern beim Beenden selbst auf die
-        // aktuelle Zeit zurück.
-        if trimmed.is_empty() {
-            return Err("Bitte eine Uhrzeit angeben (Format HH:MM, z. B. 09:30).".to_string());
-        }
-        NaiveTime::parse_from_str(trimmed, "%H:%M:%S")
-            .or_else(|_| NaiveTime::parse_from_str(trimmed, "%H:%M"))
-            .map_err(|_| "Ungültige Uhrzeit (Format HH:MM, z. B. 09:30).".to_string())
-    }
-
-    /// Validiert eine Erinnerungs-Eingabe („JJJJ-MM-TT HH:MM“, lokal).
-    /// Leer bedeutet „keine Erinnerung“ (Ok(None)).
-    fn parse_reminder_input(raw: &str) -> Result<Option<String>, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M")
-            .map(|dt| Some(dt.format("%Y-%m-%d %H:%M").to_string()))
-            .map_err(|_| {
-                "Erinnerung: Format „JJJJ-MM-TT HH:MM“ erwartet (z. B. 2026-12-24 18:00)."
-                    .to_string()
-            })
-    }
-
     fn save_new_note(&mut self) {
         self.tags_dirty = true;
         let content = self.new_content.trim().to_string();
@@ -919,7 +893,7 @@ impl MindGridApp {
             self.set_status("Bitte einen Notiztext eingeben.", true);
             return;
         }
-        let time = match Self::parse_time_input(&self.new_time_str) {
+        let time = match input_parse::parse_time_input(&self.new_time_str) {
             Ok(t) => t,
             Err(e) => {
                 self.composer_invalid_time = true;
@@ -928,7 +902,7 @@ impl MindGridApp {
             }
         };
         self.composer_invalid_time = false;
-        let reminder = match Self::parse_reminder_input(&self.new_reminder_str) {
+        let reminder = match input_parse::parse_reminder_input(&self.new_reminder_str) {
             Ok(r) => r,
             Err(e) => {
                 self.set_status(e, true);
@@ -1121,7 +1095,7 @@ impl MindGridApp {
             self.set_status("Notiztext darf nicht leer sein.", true);
             return false;
         }
-        let time = match Self::parse_time_input(&self.edit_time_str) {
+        let time = match input_parse::parse_time_input(&self.edit_time_str) {
             Ok(t) => t,
             Err(e) => {
                 self.edit_invalid_time = true;
@@ -1130,7 +1104,7 @@ impl MindGridApp {
             }
         };
         // Ungültige Datumseingabe: Speichern abbrechen statt still umzubuchen.
-        let date = match Self::parse_date_input(&self.edit_date_str) {
+        let date = match input_parse::parse_date_input(&self.edit_date_str) {
             Ok(d) => d,
             Err(e) => {
                 self.edit_invalid_date = true;
@@ -1140,7 +1114,7 @@ impl MindGridApp {
         };
         self.edit_invalid_time = false;
         self.edit_invalid_date = false;
-        let reminder = match Self::parse_reminder_input(&self.edit_reminder_str) {
+        let reminder = match input_parse::parse_reminder_input(&self.edit_reminder_str) {
             Ok(r) => r,
             Err(e) => {
                 self.set_status(e, true);
@@ -1283,23 +1257,6 @@ impl MindGridApp {
         });
     }
 
-    /// Parst eine Datums-Eingabe (JJJJ-MM-TT oder TT.MM.JJJJ).
-    fn parse_date_input(raw: &str) -> Result<NaiveDate, String> {
-        let trimmed = raw.trim();
-        NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-            .or_else(|_| NaiveDate::parse_from_str(trimmed, "%d.%m.%Y"))
-            .map_err(|_| "Ungültiges Datum (Format JJJJ-MM-TT, z. B. 2026-03-15).".to_string())
-    }
-
-    /// Parst eine optionale Zeit-Eingabe; leer = None (für Endzeiten).
-    fn parse_optional_time(raw: &str) -> Result<Option<NaiveTime>, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        Self::parse_time_input(trimmed).map(Some)
-    }
-
     /// Speichert den Termin aus dem Editor-Fenster (neu oder aktualisiert).
     fn save_appointment_draft(&mut self) {
         let Some(draft) = self.appointment_draft.clone() else {
@@ -1310,21 +1267,21 @@ impl MindGridApp {
             self.set_status("Bitte einen Termin-Titel eingeben.", true);
             return;
         }
-        let date = match Self::parse_date_input(&draft.date_str) {
+        let date = match input_parse::parse_date_input(&draft.date_str) {
             Ok(d) => d,
             Err(e) => {
                 self.set_status(e, true);
                 return;
             }
         };
-        let start = match Self::parse_time_input(&draft.start_str) {
+        let start = match input_parse::parse_time_input(&draft.start_str) {
             Ok(t) => t,
             Err(e) => {
                 self.set_status(e, true);
                 return;
             }
         };
-        let end = match Self::parse_optional_time(&draft.end_str) {
+        let end = match input_parse::parse_optional_time(&draft.end_str) {
             Ok(t) => t,
             Err(e) => {
                 self.set_status(e, true);
@@ -1694,8 +1651,8 @@ impl MindGridApp {
         if content.is_empty() {
             return;
         }
-        let time =
-            Self::parse_time_input(&self.new_time_str).unwrap_or_else(|_| Local::now().time());
+        let time = input_parse::parse_time_input(&self.new_time_str)
+            .unwrap_or_else(|_| Local::now().time());
         let symbol = self.new_symbol.clone();
         let code_language = self.new_code_language.clone();
         let author = self.current_author.clone();
@@ -1754,15 +1711,15 @@ impl MindGridApp {
             self.editing_id = None;
             return;
         }
-        let time =
-            Self::parse_time_input(&self.edit_time_str).unwrap_or_else(|_| Local::now().time());
+        let time = input_parse::parse_time_input(&self.edit_time_str)
+            .unwrap_or_else(|_| Local::now().time());
         let symbol = self.edit_symbol.clone();
         let code_language = self.edit_code_language.clone();
         let expected = Some(self.edit_updated_at.as_str()).filter(|s| !s.is_empty());
         if let Some(db) = self.db.as_mut() {
             // Ungültige Datumseingabe: Notiz bleibt auf ihrem bisherigen Tag
             // statt still auf den angezeigten Tag verschoben zu werden.
-            let date = match Self::parse_date_input(&self.edit_date_str) {
+            let date = match input_parse::parse_date_input(&self.edit_date_str) {
                 Ok(d) => Some(d),
                 Err(_) => db.get_note_date(id).unwrap_or(None),
             };
@@ -1831,14 +1788,14 @@ impl MindGridApp {
         if title.is_empty() {
             return;
         }
-        let Ok(date) = Self::parse_date_input(&draft.date_str) else {
+        let Ok(date) = input_parse::parse_date_input(&draft.date_str) else {
             return;
         };
         // Leere/ungültige Startzeit: beim Beenden auf die aktuelle Zeit
         // zurückfallen statt den Entwurf zu verwerfen.
         let start =
-            Self::parse_time_input(&draft.start_str).unwrap_or_else(|_| Local::now().time());
-        let end = Self::parse_optional_time(&draft.end_str)
+            input_parse::parse_time_input(&draft.start_str).unwrap_or_else(|_| Local::now().time());
+        let end = input_parse::parse_optional_time(&draft.end_str)
             .ok()
             .flatten()
             .filter(|end| *end > start);
@@ -2583,57 +2540,9 @@ impl MindGridApp {
 
     /// Tag-Cloud im linken Panel: häufigste #Hashtags mit Anzahl.
     /// Klick toggelt den Tag-Filter.
-    fn render_tag_cloud(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        if self.tag_cloud.is_empty() && self.active_tag.is_none() {
-            return;
-        }
-        ui.horizontal(|ui| {
-            draw_ui_icon(ui, 15.0, UiIcon::Hash, Some(p.text_muted));
-            ui.label(
-                RichText::new("Tags")
-                    .size(13.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
-        });
-        ui.add_space(4.0);
-        let mut clicked_tag: Option<String> = None;
-        let active = self.active_tag.clone();
-        let cloud = self.tag_cloud.clone();
-        egui::ScrollArea::vertical()
-            .id_salt("tag_cloud_scroll")
-            .max_height(160.0)
-            .show(ui, |ui| {
-                // Aktiver Tag zuerst — mit ✕ zum Abschalten.
-                if let Some(tag) = &active {
-                    if ui
-                        .selectable_label(true, format!("#{tag}  ✕"))
-                        .on_hover_text("Tag-Filter entfernen")
-                        .clicked()
-                    {
-                        clicked_tag = Some(tag.clone());
-                    }
-                }
-                for (tag, count) in &cloud {
-                    if active.as_deref() == Some(tag.as_str()) {
-                        continue;
-                    }
-                    if ui
-                        .selectable_label(false, format!("#{tag}  ({count})"))
-                        .clicked()
-                    {
-                        clicked_tag = Some(tag.clone());
-                    }
-                }
-            });
-        if let Some(tag) = clicked_tag {
-            self.toggle_tag_filter(&tag);
-        }
-    }
-
     /// Aktiviert/deaktiviert den Tag-Filter. Suchtext und Symbolfilter
     /// werden dabei geleert (die Filter schließen sich gegenseitig aus).
-    fn toggle_tag_filter(&mut self, tag: &str) {
+    pub(crate) fn toggle_tag_filter(&mut self, tag: &str) {
         if self.active_tag.as_deref() == Some(tag) {
             self.active_tag = None;
         } else {
@@ -4059,7 +3968,7 @@ impl MindGridApp {
                 ui.separator();
 
                 // Tag-Cloud (#Hashtags aus den Notizinhalten).
-                self.render_tag_cloud(ui, p);
+                tag_cloud_ui::render_tag_cloud(self, ui, p);
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -11300,24 +11209,24 @@ fn render_document_chip(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_attachment_ids, find_attachment_ref, MindGridApp};
+    use super::{extract_attachment_ids, find_attachment_ref};
     use chrono::NaiveTime;
 
     #[test]
     fn test_parse_time_input_validation() {
         assert_eq!(
-            MindGridApp::parse_time_input("09:30").unwrap(),
+            crate::input_parse::parse_time_input("09:30").unwrap(),
             NaiveTime::from_hms_opt(9, 30, 0).unwrap()
         );
         assert_eq!(
-            MindGridApp::parse_time_input("14:05:45").unwrap(),
+            crate::input_parse::parse_time_input("14:05:45").unwrap(),
             NaiveTime::from_hms_opt(14, 5, 45).unwrap()
         );
-        assert!(MindGridApp::parse_time_input("25:00").is_err());
-        assert!(MindGridApp::parse_time_input("14.30").is_err());
+        assert!(crate::input_parse::parse_time_input("25:00").is_err());
+        assert!(crate::input_parse::parse_time_input("14.30").is_err());
         // Leere/Whitespace-Eingabe im Pflichtfeld ist ein Validierungsfehler.
-        assert!(MindGridApp::parse_time_input("").is_err());
-        assert!(MindGridApp::parse_time_input("   ").is_err());
+        assert!(crate::input_parse::parse_time_input("").is_err());
+        assert!(crate::input_parse::parse_time_input("   ").is_err());
     }
 
     #[test]

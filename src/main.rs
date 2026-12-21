@@ -11,12 +11,14 @@ mod diff;
 mod gdrive;
 mod gdrive_ui;
 mod icons;
+mod input_parse;
 mod markdown;
 mod mindmap;
 mod models;
 #[cfg(test)]
 mod repro_tests;
 mod symbols;
+mod tag_cloud_ui;
 mod tags;
 mod terminal;
 mod terminal_ui;
