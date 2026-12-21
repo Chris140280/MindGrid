@@ -12,6 +12,55 @@ pub fn export_day_to_markdown(date: NaiveDate, notes: &[Note]) -> String {
     write_day_markdown(date, &refs)
 }
 
+/// Exportiert eine einzelne Notiz als Markdown-Dokument
+/// (gleicher Kopf-Aufbau wie der Tagesexport).
+pub fn export_note_to_markdown(note: &Note) -> String {
+    let weekday = german_weekday_name(note.note_date.weekday());
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# {} ({})\n\n",
+        note.note_date.format("%Y-%m-%d"),
+        weekday
+    ));
+    let time_str = note.note_time.format("%H:%M");
+    if note.author.is_empty() {
+        out.push_str(&format!("## {} {}\n\n", time_str, note.symbol));
+    } else {
+        out.push_str(&format!(
+            "## {} {} ({})\n\n",
+            time_str, note.symbol, note.author
+        ));
+    }
+    out.push_str(note.content.trim());
+    out.push('\n');
+    out
+}
+
+/// Exportiert eine einzelne Notiz als eigenständiges HTML-Dokument.
+/// Der Inhalt wird HTML-escaped und mit erhaltenen Zeilenumbrüchen
+/// (white-space: pre-wrap) dargestellt.
+pub fn export_note_to_html(note: &Note) -> String {
+    fn esc(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+    let weekday = german_weekday_name(note.note_date.weekday());
+    let date_de = note.note_date.format("%d.%m.%Y").to_string();
+    let time = note.note_time.format("%H:%M").to_string();
+    let symbol = esc(&note.symbol);
+    let author = if note.author.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", esc(&note.author))
+    };
+    let content = esc(note.content.trim());
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"de\">\n<head>\n<meta charset=\"utf-8\">\n<title>Notiz {date_de} {symbol}</title>\n<style>\nbody {{ font-family: 'Segoe UI', sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; color: #1a1a1a; line-height: 1.6; }}\nh1 {{ font-size: 20px; color: #555; }}\n.meta {{ color: #777; font-size: 14px; margin-bottom: 24px; }}\n.content {{ white-space: pre-wrap; }}\n</style>\n</head>\n<body>\n<h1>Notiz vom {date_de} ({weekday})</h1>\n<div class=\"meta\">{time} {symbol}{author}</div>\n<div class=\"content\">{content}</div>\n</body>\n</html>\n"
+    )
+}
+
 /// Kern der Tagesexport-Formatierung, funktioniert mit geliehenen Notizen.
 fn write_day_markdown(date: NaiveDate, notes: &[&Note]) -> String {
     let mut out = String::new();
@@ -620,6 +669,33 @@ pub fn import_markdown_zip<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_single_note_export_markdown_and_html() {
+        let note = Note {
+            id: 1,
+            note_date: NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+            note_time: NaiveTime::from_hms_opt(10, 30, 0).unwrap(),
+            symbol: "💡".to_string(),
+            content: "Zeile 1\nZeile <2> & \"3\"".to_string(),
+            code_language: String::new(),
+            author: "tester".to_string(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let md = export_note_to_markdown(&note);
+        assert!(md.contains("# 2026-03-15"));
+        assert!(md.contains("## 10:30 💡 (tester)"));
+        assert!(md.contains("Zeile 1\nZeile <2> & \"3\""));
+
+        let html = export_note_to_html(&note);
+        assert!(html.contains("<html lang=\"de\">"));
+        assert!(html.contains("Notiz vom 15.03.2026"));
+        // HTML-Escaping: keine rohen Tags aus dem Inhalt.
+        assert!(html.contains("Zeile &lt;2&gt; &amp; &quot;3&quot;"));
+        assert!(!html.contains("Zeile <2>"));
+    }
 
     #[test]
     fn test_markdown_roundtrip() {

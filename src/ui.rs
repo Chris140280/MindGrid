@@ -22,8 +22,8 @@ use crate::gdrive::{GDriveTokens, RemoteFile};
 use crate::gdrive_ui::GDriveTaskMsg;
 use crate::icons::{paint_symbol_icon, paint_ui_icon, UiIcon};
 use crate::markdown::{
-    export_all_to_markdown, export_day_to_markdown, export_notes_to_zip_bytes, import_markdown,
-    import_markdown_zip, ImportedNote,
+    export_all_to_markdown, export_day_to_markdown, export_note_to_html, export_note_to_markdown,
+    export_notes_to_zip_bytes, import_markdown, import_markdown_zip, ImportedNote,
 };
 use crate::models::{
     german_month_name, german_weekday_name, Appointment, Article, ArticleSummary, Attachment,
@@ -67,6 +67,9 @@ pub struct MindGridApp {
     search_query: String,
     symbol_filter: Option<String>,
     search_results: Vec<Note>,
+
+    // „An diesem Tag“: Notizen aus vergangenen Jahren zum ausgewählten Datum
+    on_this_day: Vec<Note>,
 
     // Befehlspalette (Strg+K)
     command_palette: CommandPalette,
@@ -297,6 +300,13 @@ enum PasteTarget {
     Edit,
 }
 
+/// Format für den Einzelnotiz-Export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteExportFormat {
+    Markdown,
+    Html,
+}
+
 impl MindGridApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         cleanup_stale_attachment_temp_dirs();
@@ -349,6 +359,7 @@ impl MindGridApp {
             search_query: String::new(),
             symbol_filter: None,
             search_results: Vec::new(),
+            on_this_day: Vec::new(),
             command_palette: CommandPalette::default(),
             expanded_years,
             expanded_months,
@@ -673,6 +684,15 @@ impl MindGridApp {
             if let Ok(total) = db.total_note_count() {
                 self.total_notes = total;
             }
+            // „An diesem Tag“: Notizen zum gleichen Monats-/Tagestag aus
+            // vergangenen Jahren.
+            self.on_this_day = db
+                .get_notes_on_this_day(
+                    self.selected_date.month(),
+                    self.selected_date.day(),
+                    self.selected_date.year(),
+                )
+                .unwrap_or_default();
             self.note_attachments.clear();
             // Bild-Texturen nur für den aktuell sichtbaren Tag vorhalten;
             // sonst wächst der Speicher mit jedem betrachteten Bild.
@@ -2760,6 +2780,31 @@ impl MindGridApp {
         }
     }
 
+    /// Exportiert eine einzelne Notiz als Markdown oder HTML über einen
+    /// Speichern-Dialog (Kontextmenü der Notizkarte).
+    fn handle_export_single_note(&mut self, note: &Note, format: NoteExportFormat) {
+        let (ext, filter, data) = match format {
+            NoteExportFormat::Markdown => ("md", "Markdown-Datei", export_note_to_markdown(note)),
+            NoteExportFormat::Html => ("html", "HTML-Datei", export_note_to_html(note)),
+        };
+        let default_name = format!(
+            "Notiz_{}_{}.{ext}",
+            note.note_date.format("%Y-%m-%d"),
+            note.note_time.format("%H%M")
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter, &[ext])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        match fs::write(&path, data) {
+            Ok(_) => self.set_status(format!("Exportiert: {}", path.display()), false),
+            Err(e) => self.set_status(format!("Export fehlgeschlagen: {e}"), true),
+        }
+    }
+
     fn handle_export_all(&mut self) {
         let Some(db) = self.db.as_ref() else {
             return;
@@ -4367,6 +4412,7 @@ impl MindGridApp {
                 let mut action_delete_attachment: Option<i64> = None;
                 let mut action_edit_note: Option<Note> = None;
                 let mut action_open_editor: Option<Note> = None;
+                let mut action_export_note: Option<(Note, NoteExportFormat)> = None;
 
                 egui::ScrollArea::vertical()
                     .id_salt("day_notes_scroll")
@@ -4872,6 +4918,46 @@ impl MindGridApp {
                                             action_copy = Some(note.content.clone());
                                             ui.close_menu();
                                         }
+                                    if custom_icon_button(
+                                        ui,
+                                        p,
+                                        UiIcon::ExportDay,
+                                        16.0,
+                                        None,
+                                        "Als Markdown exportieren (.md)",
+                                        Color32::TRANSPARENT,
+                                        p.bg_hover,
+                                        Stroke::NONE,
+                                        Stroke::NONE,
+                                        p.text_primary,
+                                        8,
+                                    )
+                                    .clicked()
+                                    {
+                                        action_export_note =
+                                            Some((note.clone(), NoteExportFormat::Markdown));
+                                        ui.close_menu();
+                                    }
+                                    if custom_icon_button(
+                                        ui,
+                                        p,
+                                        UiIcon::Document,
+                                        16.0,
+                                        None,
+                                        "Als HTML exportieren (.html)",
+                                        Color32::TRANSPARENT,
+                                        p.bg_hover,
+                                        Stroke::NONE,
+                                        Stroke::NONE,
+                                        p.text_primary,
+                                        8,
+                                    )
+                                    .clicked()
+                                    {
+                                        action_export_note =
+                                            Some((note.clone(), NoteExportFormat::Html));
+                                        ui.close_menu();
+                                    }
                                         if custom_icon_button(
                                             ui,
                                             p,
@@ -4931,6 +5017,58 @@ impl MindGridApp {
                         }
                     });
 
+                // „An diesem Tag“ — Notizen aus vergangenen Jahren.
+                if !self.on_this_day.is_empty() {
+                    ui.add_space(18.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    let month = german_month_name(self.selected_date.month());
+                    ui.label(
+                        RichText::new(format!(
+                            "An diesem Tag · {}. {month}",
+                            self.selected_date.day()
+                        ))
+                        .size(15.0)
+                        .strong()
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(6.0);
+                    let entries = self.on_this_day.clone();
+                    for note in &entries {
+                        let years_ago = self.selected_date.year() - note.note_date.year();
+                        let preview: String = note
+                            .content
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(80)
+                            .collect();
+                        let label = format!(
+                            "{} {} · vor {} {} — {}",
+                            note.symbol,
+                            note.note_date.format("%d.%m.%Y"),
+                            years_ago,
+                            if years_ago == 1 { "Jahr" } else { "Jahren" },
+                            preview
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(label).size(12.5).color(p.text_primary),
+                                )
+                                .fill(p.bg_card)
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .on_hover_text("Zu diesem Tag springen")
+                            .clicked()
+                        {
+                            self.select_date(note.note_date);
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
+
                 if let Some(pending) = action_delete {
                     self.pending_note_delete = Some(pending);
                 }
@@ -4947,6 +5085,9 @@ impl MindGridApp {
                 if let Some(text) = action_copy {
                     ctx.copy_text(text);
                     self.set_status("Notiz in die Zwischenablage kopiert.", false);
+                }
+                if let Some((note, format)) = action_export_note {
+                    self.handle_export_single_note(&note, format);
                 }
                 if let Some(note_id) = action_attach {
                     self.handle_add_attachments_to_note(note_id);

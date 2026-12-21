@@ -739,6 +739,34 @@ impl NoteDb {
         Ok((result, has_more))
     }
 
+    /// Notizen am gleichen Monats-/Tagestag in vergangenen Jahren
+    /// („An diesem Tag“), neueste zuerst.
+    pub fn get_notes_on_this_day(
+        &self,
+        month: u32,
+        day: u32,
+        before_year: i32,
+    ) -> Result<Vec<Note>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at
+                 FROM notes
+                 WHERE substr(note_date, 6, 2) = ?1 AND substr(note_date, 9, 2) = ?2
+                   AND CAST(substr(note_date, 1, 4) AS INTEGER) < ?3
+                 ORDER BY note_date DESC, note_time DESC LIMIT 50",
+            )
+            .map_err(|e| format!("An-diesem-Tag-Abfrage fehlgeschlagen: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![format!("{month:02}"), format!("{day:02}"), before_year],
+                Self::map_note_row,
+            )
+            .map_err(|e| format!("An-diesem-Tag-Abfrage fehlgeschlagen: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Zeilenfehler: {e}"))
+    }
+
     /// Lädt eine einzelne Notiz anhand ihrer ID.
     pub fn get_note(&self, id: i64) -> Result<Option<Note>, String> {
         self.conn
@@ -1864,6 +1892,57 @@ mod tests {
         // Sonderzeichen der FTS5-Syntax lösen keine Fehler aus.
         let _ = db.search_notes("\" OR NEAR/0", None).expect("syntax-safe");
         let _ = db.search_notes("(((", None).expect("parens-safe");
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_notes_on_this_day() {
+        let path = temp_db_path("onthisday");
+        let mut db = NoteDb::open(&path).expect("open db");
+        let t = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+        db.insert_note(
+            NaiveDate::from_ymd_opt(2024, 3, 15).unwrap(),
+            t,
+            "📝",
+            "Vor zwei Jahren",
+            "tester",
+            "",
+        )
+        .expect("insert");
+        db.insert_note(
+            NaiveDate::from_ymd_opt(2025, 3, 15).unwrap(),
+            t,
+            "📝",
+            "Vor einem Jahr",
+            "tester",
+            "",
+        )
+        .expect("insert");
+        // Anderer Tag und das eigene Jahr sollen nicht erscheinen.
+        db.insert_note(
+            NaiveDate::from_ymd_opt(2024, 3, 16).unwrap(),
+            t,
+            "📝",
+            "Anderer Tag",
+            "tester",
+            "",
+        )
+        .expect("insert");
+        db.insert_note(
+            NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+            t,
+            "📝",
+            "Heute",
+            "tester",
+            "",
+        )
+        .expect("insert");
+
+        let hits = db.get_notes_on_this_day(3, 15, 2026).expect("query");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].content, "Vor einem Jahr"); // neueste zuerst
+        assert_eq!(hits[1].content, "Vor zwei Jahren");
 
         let _ = fs::remove_file(&path);
     }
