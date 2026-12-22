@@ -758,7 +758,12 @@ impl NoteDb {
 
     /// Schreibt eine Lösch-Marke; ein vorhandener neuerer Eintrag bleibt
     /// erhalten (MAX über die uniformen ISO-Strings).
-    fn upsert_tombstone(&self, note_id: i64, deleted_at: &str, created_at: &str) -> Result<(), String> {
+    fn upsert_tombstone(
+        &self,
+        note_id: i64,
+        deleted_at: &str,
+        created_at: &str,
+    ) -> Result<(), String> {
         self.conn
             .execute(
                 "INSERT INTO sync_tombstones (note_id, deleted_at, created_at) VALUES (?1, ?2, ?3)
@@ -1078,10 +1083,10 @@ impl NoteDb {
         }
 
         // Die Wiederherstellung hebt eine evt. vorhandene Lösch-Marke auf.
-        if let Err(e) = self
-            .conn
-            .execute("DELETE FROM sync_tombstones WHERE note_id = ?1", params![rev.0])
-        {
+        if let Err(e) = self.conn.execute(
+            "DELETE FROM sync_tombstones WHERE note_id = ?1",
+            params![rev.0],
+        ) {
             eprintln!("Sync-Tombstone konnte nicht entfernt werden: {e}");
         }
 
@@ -1871,9 +1876,10 @@ impl NoteDb {
             match self.merge_sync_tombstone(tombstone) {
                 Ok(true) => outcome.deleted += 1,
                 Ok(false) => {}
-                Err(e) => outcome
-                    .errors
-                    .push(format!("Lösch-Marke {} übersprungen: {e}", tombstone.note_id)),
+                Err(e) => outcome.errors.push(format!(
+                    "Lösch-Marke {} übersprungen: {e}",
+                    tombstone.note_id
+                )),
             }
         }
         for note in notes {
@@ -3782,9 +3788,7 @@ mod tests {
 
         // Stand von A nach B syncen.
         let snapshot = db_a.get_all_notes_for_sync().expect("export");
-        let outcome = db_b
-            .merge_sync_batch(&snapshot, &[])
-            .expect("batch merge");
+        let outcome = db_b.merge_sync_batch(&snapshot, &[]).expect("batch merge");
         assert_eq!(outcome.merged, 1);
         assert!(outcome.errors.is_empty());
         assert!(db_b.get_note(id).expect("get").is_some());

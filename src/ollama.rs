@@ -153,19 +153,10 @@ fn ollama_candidates() -> Vec<std::path::PathBuf> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let local = std::path::Path::new(&local);
         out.push(local.join("Programs").join("Ollama").join(&exe_name));
-        out.push(
-            local
-                .join("Microsoft")
-                .join("WindowsApps")
-                .join(&exe_name),
-        );
+        out.push(local.join("Microsoft").join("WindowsApps").join(&exe_name));
     }
     if let Ok(pf) = std::env::var("PROGRAMFILES") {
-        out.push(
-            std::path::Path::new(&pf)
-                .join("Ollama")
-                .join(&exe_name),
-        );
+        out.push(std::path::Path::new(&pf).join("Ollama").join(&exe_name));
     }
     out
 }
