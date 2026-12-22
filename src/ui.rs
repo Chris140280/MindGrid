@@ -3513,9 +3513,10 @@ impl MindGridApp {
         if let Some(rx) = self.ki_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(text)) => {
+                    let mut db_error: Option<String> = None;
                     if let Some(db) = self.db.as_ref() {
                         if let Err(e) = db.add_ki_message("assistant", &text) {
-                            self.ki_status = e;
+                            db_error = Some(e);
                         }
                     }
                     self.ki_messages.push(KiMessage {
@@ -3524,7 +3525,12 @@ impl MindGridApp {
                         content: text,
                         created_at: String::new(),
                     });
-                    self.ki_status.clear();
+                    // Ein Speicherfehler darf nicht vom anschließenden
+                    // clear() überschrieben werden.
+                    match db_error {
+                        Some(e) => self.ki_status = e,
+                        None => self.ki_status.clear(),
+                    }
                     self.ki_busy = false;
                 }
                 Ok(Err(e)) => {
@@ -3898,11 +3904,16 @@ impl MindGridApp {
         }
         self.ki_settings_busy = true;
         let tx = self.ki_settings_channel();
-        let _ = std::thread::Builder::new()
+        let spawn = std::thread::Builder::new()
             .name("ki-serve".into())
             .spawn(move || {
                 let _ = tx.send(KiSettingsEvent::ServeStarted(crate::ollama::start_serve()));
             });
+        if let Err(e) = spawn {
+            // Ohne Terminal-Event würde das Busy-Flag dauerhaft hängen.
+            self.ki_settings_busy = false;
+            self.ki_settings_status = format!("Thread-Start fehlgeschlagen: {e}");
+        }
     }
 
     /// Lädt ein Modell über „ollama pull“ herunter (Fortschritt ins Log).
@@ -3923,7 +3934,7 @@ impl MindGridApp {
             .push(format!("Lade Modell „{model}“ herunter …"));
         let tx = self.ki_settings_channel();
         let log_tx = tx.clone();
-        let _ = std::thread::Builder::new()
+        let spawn = std::thread::Builder::new()
             .name("ki-pull".into())
             .spawn(move || {
                 // Fortschrittszeilen der CLI weiterreichen.
@@ -3943,6 +3954,12 @@ impl MindGridApp {
                 let _ = fwd.map(|h| h.join());
                 let _ = log_tx.send(KiSettingsEvent::Pulled(result));
             });
+        if let Err(e) = spawn {
+            // Ohne Terminal-Event würde das Busy-Flag dauerhaft hängen.
+            self.ki_settings_busy = false;
+            self.ki_pull_log
+                .push(format!("Thread-Start fehlgeschlagen: {e}"));
+        }
     }
 
     /// Löscht ein Modell über „ollama rm“ (nach Bestätigung im UI).
@@ -3953,13 +3970,19 @@ impl MindGridApp {
         self.ki_settings_busy = true;
         let tx = self.ki_settings_channel();
         let model = model.to_string();
-        let _ = std::thread::Builder::new()
+        let spawn = std::thread::Builder::new()
             .name("ki-remove".into())
             .spawn(move || {
                 let _ = tx.send(KiSettingsEvent::Removed(crate::ollama::remove_model(
                     &model,
                 )));
             });
+        if let Err(e) = spawn {
+            // Ohne Terminal-Event würde das Busy-Flag dauerhaft hängen.
+            self.ki_settings_busy = false;
+            self.ki_pull_log
+                .push(format!("Thread-Start fehlgeschlagen: {e}"));
+        }
     }
 
     /// Verarbeitet Ereignisse der KI-Einstellungs-Threads.

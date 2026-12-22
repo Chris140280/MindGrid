@@ -18,6 +18,16 @@ pub struct NoteDb {
     fts_available: bool,
 }
 
+/// Ergebnis eines Sync-Batch-Merges: Anzahl geänderter Notizen,
+/// Anzahl durch Tombstones gelöschter Notizen und übersprungene
+/// fehlerhafte Datensätze.
+#[derive(Debug, Default)]
+pub struct SyncMergeOutcome {
+    pub merged: usize,
+    pub deleted: usize,
+    pub errors: Vec<String>,
+}
+
 /// Schema-Version (gespeichert in PRAGMA user_version). Stufe 1: FTS5-Index,
 /// Stufe 2: Notiz-Historie. Bei weiteren Schema-Änderungen erhöhen, damit
 /// Bestandsdatenbanken einmalig migrieren.
@@ -87,6 +97,11 @@ impl NoteDb {
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_notes_date_time ON notes(note_date, note_time);
+            CREATE TABLE IF NOT EXISTS sync_tombstones (
+                note_id INTEGER PRIMARY KEY,
+                deleted_at TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT ''
+            );
             CREATE TABLE IF NOT EXISTS attachments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
@@ -681,6 +696,17 @@ impl NoteDb {
     }
 
     pub fn delete_note(&mut self, id: i64) -> Result<(), String> {
+        // created_at vor dem Löschen sichern: Es ist das Identitätsmerkmal
+        // des Tombstones (schützt fremde Notizen bei ID-Kollisionen).
+        let created_at: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT created_at FROM notes WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Notiz konnte nicht geladen werden: {e}"))?;
         let affected = self
             .conn
             .execute("DELETE FROM notes WHERE id = ?1", params![id])
@@ -688,16 +714,61 @@ impl NoteDb {
         if affected == 0 {
             return Err("Notiz wurde bereits von einem anderen Client gelöscht.".into());
         }
+        if let Some(created_at) = created_at {
+            self.record_tombstone(id, &created_at);
+        }
         Ok(())
     }
 
     pub fn delete_notes_for_date(&mut self, date: NaiveDate) -> Result<usize, String> {
         let date_str = date.format("%Y-%m-%d").to_string();
+        // IDs und created_at vor dem Löschen sichern (für Tombstones).
+        let ids: Vec<(i64, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, created_at FROM notes WHERE note_date = ?1")
+                .map_err(|e| format!("Notiz-IDs konnten nicht geladen werden: {e}"))?;
+            let rows = stmt
+                .query_map(params![date_str], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("Notiz-IDs konnten nicht geladen werden: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Notiz-ID-Zeile fehlerhaft: {e}"))?
+        };
         let deleted = self
             .conn
             .execute("DELETE FROM notes WHERE note_date = ?1", params![date_str])
             .map_err(|e| format!("Notizen des Tages konnten nicht gelöscht werden: {e}"))?;
+        for (id, created_at) in ids {
+            self.record_tombstone(id, &created_at);
+        }
         Ok(deleted)
+    }
+
+    /// Zeichnet eine Löschung als Tombstone für den LAN-Sync auf, damit
+    /// gelöschte Notizen nicht durch einen späteren Sync wiederauferstehen.
+    /// Fehler werden nur protokolliert: Das Löschen selbst ist bereits
+    /// erfolgt und darf nicht nachträglich als fehlgeschlagen gemeldet werden.
+    fn record_tombstone(&self, id: i64, created_at: &str) {
+        if let Err(e) = self.upsert_tombstone(id, &Self::now_str(), created_at) {
+            eprintln!("Sync-Tombstone für Notiz {id} konnte nicht geschrieben werden: {e}");
+        }
+    }
+
+    /// Schreibt eine Lösch-Marke; ein vorhandener neuerer Eintrag bleibt
+    /// erhalten (MAX über die uniformen ISO-Strings).
+    fn upsert_tombstone(&self, note_id: i64, deleted_at: &str, created_at: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO sync_tombstones (note_id, deleted_at, created_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(note_id) DO UPDATE SET
+                     deleted_at = MAX(deleted_at, excluded.deleted_at),
+                     created_at = excluded.created_at",
+                params![note_id, deleted_at, created_at],
+            )
+            .map_err(|e| format!("Sync-Tombstone konnte nicht geschrieben werden: {e}"))?;
+        Ok(())
     }
 
     pub fn get_notes_for_date(
@@ -1004,6 +1075,14 @@ impl NoteDb {
                     params![rev.0, rev.1, rev.2, rev.3, rev.4, rev.5, rev.6, now],
                 )
                 .map_err(|e| format!("Wiederherstellen fehlgeschlagen: {e}"))?;
+        }
+
+        // Die Wiederherstellung hebt eine evt. vorhandene Lösch-Marke auf.
+        if let Err(e) = self
+            .conn
+            .execute("DELETE FROM sync_tombstones WHERE note_id = ?1", params![rev.0])
+        {
+            eprintln!("Sync-Tombstone konnte nicht entfernt werden: {e}");
         }
 
         self.get_note(rev.0)?
@@ -1582,7 +1661,7 @@ impl NoteDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, note_date, note_time, symbol, content, author, code_language, updated_at
+                "SELECT id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at
                  FROM notes ORDER BY id",
             )
             .map_err(|e| format!("Sync-Export konnte nicht vorbereitet werden: {e}"))?;
@@ -1596,7 +1675,8 @@ impl NoteDb {
                     content: row.get(4)?,
                     author: row.get(5)?,
                     code_language: row.get(6)?,
-                    updated_at: row.get(7)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
                 })
             })
             .map_err(|e| format!("Sync-Export fehlgeschlagen: {e}"))?;
@@ -1617,6 +1697,34 @@ impl NoteDb {
             .or_else(|_| NaiveTime::parse_from_str(&note.note_time, "%H:%M"))
             .map_err(|e| format!("Ungültige Sync-Zeit: {e}"))?;
 
+        // Tombstone-Schutz: Eine lokal gelöschte Notiz nicht wiederbeleben,
+        // es sei denn, der eingehende Stand ist neuer als die Löschung.
+        // Identität wird über created_at geprüft, damit der Tombstone bei
+        // ID-Kollisionen keine fremde Notiz trifft (oder blockiert).
+        let tombstone: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT deleted_at, created_at FROM sync_tombstones WHERE note_id = ?1",
+                params![note.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Sync-Tombstone-Prüfung fehlgeschlagen: {e}"))?;
+        if let Some((deleted_at, tomb_created_at)) = tombstone {
+            if note.created_at == tomb_created_at {
+                if note.updated_at <= deleted_at {
+                    return Ok(false);
+                }
+                // Neuerer Stand derselben Notiz → Marke obsolet.
+                self.conn
+                    .execute(
+                        "DELETE FROM sync_tombstones WHERE note_id = ?1",
+                        params![note.id],
+                    )
+                    .map_err(|e| format!("Sync-Tombstone konnte nicht entfernt werden: {e}"))?;
+            }
+        }
+
         let local_updated: Option<String> = self
             .conn
             .query_row(
@@ -1633,7 +1741,7 @@ impl NoteDb {
                     .execute(
                         "INSERT INTO notes
                              (id, note_date, note_time, symbol, content, author, code_language, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                         params![
                             note.id,
                             note.note_date,
@@ -1642,6 +1750,7 @@ impl NoteDb {
                             note.content,
                             note.author,
                             note.code_language,
+                            note.created_at,
                             note.updated_at
                         ],
                     )
@@ -1670,6 +1779,115 @@ impl NoteDb {
             }
             Some(_) => Ok(false),
         }
+    }
+
+    /// Exportiert die lokalen Lösch-Marken (Tombstones) für den LAN-Sync.
+    pub fn get_sync_tombstones(&self) -> Result<Vec<crate::lansync::SyncTombstone>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT note_id, deleted_at, created_at FROM sync_tombstones ORDER BY note_id")
+            .map_err(|e| format!("Tombstone-Export konnte nicht vorbereitet werden: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(crate::lansync::SyncTombstone {
+                    note_id: row.get(0)?,
+                    deleted_at: row.get(1)?,
+                    created_at: row.get(2)?,
+                })
+            })
+            .map_err(|e| format!("Tombstone-Export fehlgeschlagen: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Tombstone-Export-Zeile fehlerhaft: {e}"))
+    }
+
+    /// Wendet eine empfangene Lösch-Marke an (Last-Writer-Wins inklusive
+    /// Löschungen). Gibt true zurück, wenn eine lokale Notiz gelöscht wurde.
+    /// Greift nur, wenn die `created_at` übereinstimmt (Identität) — bei
+    /// ID-Kollisionen bleibt eine fremde Notiz unangetastet. Ist die lokale
+    /// Notiz neuer als die Löschung, gewinnt die Notiz; fehlt sie lokal,
+    /// wird die Marke nur aufgezeichnet, damit kein alter Stand später
+    /// wiederaufersteht.
+    pub fn merge_sync_tombstone(
+        &self,
+        tombstone: &crate::lansync::SyncTombstone,
+    ) -> Result<bool, String> {
+        let local: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT updated_at, created_at FROM notes WHERE id = ?1",
+                params![tombstone.note_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Sync-Prüfung fehlgeschlagen: {e}"))?;
+        match local {
+            Some((updated_at, created_at))
+                if created_at == tombstone.created_at && updated_at <= tombstone.deleted_at =>
+            {
+                self.conn
+                    .execute(
+                        "DELETE FROM notes WHERE id = ?1",
+                        params![tombstone.note_id],
+                    )
+                    .map_err(|e| format!("Sync-Löschung fehlgeschlagen: {e}"))?;
+                self.upsert_tombstone(
+                    tombstone.note_id,
+                    &tombstone.deleted_at,
+                    &tombstone.created_at,
+                )?;
+                Ok(true)
+            }
+            Some(_) => Ok(false),
+            None => {
+                self.upsert_tombstone(
+                    tombstone.note_id,
+                    &tombstone.deleted_at,
+                    &tombstone.created_at,
+                )?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Merge't einen kompletten empfangenen Sync-Stand in EINER Transaktion.
+    /// Einzelne fehlerhafte Datensätze werden übersprungen und in
+    /// `errors` gemeldet, statt den ganzen Sync abzubrechen. Zuerst werden
+    /// die Tombstones angewendet, dann die Notizen.
+    pub fn merge_sync_batch(
+        &self,
+        notes: &[crate::lansync::SyncNote],
+        tombstones: &[crate::lansync::SyncTombstone],
+    ) -> Result<SyncMergeOutcome, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("Sync-Transaktion konnte nicht gestartet werden: {e}"))?;
+        let mut outcome = SyncMergeOutcome {
+            merged: 0,
+            deleted: 0,
+            errors: Vec::new(),
+        };
+        for tombstone in tombstones {
+            match self.merge_sync_tombstone(tombstone) {
+                Ok(true) => outcome.deleted += 1,
+                Ok(false) => {}
+                Err(e) => outcome
+                    .errors
+                    .push(format!("Lösch-Marke {} übersprungen: {e}", tombstone.note_id)),
+            }
+        }
+        for note in notes {
+            match self.merge_sync_note(note) {
+                Ok(true) => outcome.merged += 1,
+                Ok(false) => {}
+                Err(e) => outcome
+                    .errors
+                    .push(format!("Notiz {} übersprungen: {e}", note.id)),
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("Sync-Transaktion konnte nicht abgeschlossen werden: {e}"))?;
+        Ok(outcome)
     }
 
     /// Hängt eine KI-Chat-Nachricht an den persistenten Verlauf an.
@@ -3544,6 +3762,66 @@ mod tests {
         assert!(!db_b.merge_sync_note(&snapshot1[0]).expect("merge"));
         let in_b3 = db_b.get_note(id).expect("get").expect("exists");
         assert_eq!(in_b3.content, "Version 2");
+
+        let _ = fs::remove_file(&path_a);
+        let _ = fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn test_sync_tombstones_propagate_deletes_and_prevent_resurrection() {
+        let path_a = temp_db_path("tomb_a");
+        let path_b = temp_db_path("tomb_b");
+        let mut db_a = NoteDb::open(&path_a).expect("open a");
+        let db_b = NoteDb::open(&path_b).expect("open b");
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let t = NaiveTime::from_hms_opt(8, 15, 0).unwrap();
+        let id = db_a
+            .insert_note(d, t, "📝", "flüchtig", "tester", "")
+            .expect("insert");
+
+        // Stand von A nach B syncen.
+        let snapshot = db_a.get_all_notes_for_sync().expect("export");
+        let outcome = db_b
+            .merge_sync_batch(&snapshot, &[])
+            .expect("batch merge");
+        assert_eq!(outcome.merged, 1);
+        assert!(outcome.errors.is_empty());
+        assert!(db_b.get_note(id).expect("get").is_some());
+
+        // A löscht die Notiz → Tombstone entsteht.
+        db_a.delete_note(id).expect("delete");
+        let tombstones = db_a.get_sync_tombstones().expect("tombstones");
+        assert_eq!(tombstones.len(), 1);
+        assert_eq!(tombstones[0].note_id, id);
+
+        // B übernimmt die Löschung per Batch-Merge.
+        let outcome = db_b
+            .merge_sync_batch(&[], &tombstones)
+            .expect("tombstone merge");
+        assert_eq!(outcome.deleted, 1);
+        assert!(db_b.get_note(id).expect("get").is_none());
+
+        // Resurrection-Schutz: B schickt seinen alten Stand (von vor der
+        // Löschung) an A — A darf die Notiz NICHT wieder einfügen.
+        let outcome = db_a
+            .merge_sync_batch(&snapshot, &[])
+            .expect("resurrection attempt");
+        assert_eq!(outcome.merged, 0);
+        assert!(db_a.get_note(id).expect("get").is_none());
+
+        // Umgekehrt: Ein NEUERER Stand als die Löschung gewinnt (LWW) und
+        // räumt den Tombstone ab.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut newer = snapshot[0].clone();
+        newer.updated_at = NoteDb::now_str();
+        newer.content = "neuere Version".to_string();
+        assert!(db_a.merge_sync_note(&newer).expect("newer merge"));
+        assert_eq!(
+            db_a.get_note(id).expect("get").expect("exists").content,
+            "neuere Version"
+        );
+        assert!(db_a.get_sync_tombstones().expect("tombstones").is_empty());
 
         let _ = fs::remove_file(&path_a);
         let _ = fs::remove_file(&path_b);

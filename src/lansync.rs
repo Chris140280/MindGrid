@@ -6,6 +6,12 @@
 //! (SyncMsg::Hello) und merge'n last-writer-wins über `updated_at`
 //! (uniformes ISO-Format, lexikografisch vergleichbarer String).
 //! Anhänge und Wiki-Artikel sind in v1 bewusst NICHT enthalten.
+//! Löschungen werden über Tombstones (Tabelle `sync_tombstones`) propagiert:
+//! Eine gelöschte Notiz ersteht nicht wieder auf — es sei denn, die
+//! Gegenstelle hat einen NEUEREN Stand; dann gewinnt dieser per LWW.
+//! Tombstones wirken nur auf Notizen mit passender `created_at`
+//! (Identitätsmerkmal), sodass ID-Kollisionen keine fremden Notizen
+//! löschen.
 //! Bekannte Grenze: kollidierende Notiz-IDs zweier Instanzen werden per
 //! LWW aufgelöst (der neuere Stand gewinnt) — eine Instanz-IDs-Namespace
 //! wäre eine Erweiterung für eine spätere Version.
@@ -38,7 +44,25 @@ pub struct SyncNote {
     pub content: String,
     pub author: String,
     pub code_language: String,
+    /// Erstellungszeitpunkt — dient zusammen mit der ID als
+    /// Identitätsmerkmal, damit Tombstones bei ID-Kollisionen nicht
+    /// fremde Notizen treffen. `#[serde(default)]` hält das Format zu
+    /// älteren Peers kompatibel (dort leer).
+    #[serde(default)]
+    pub created_at: String,
     pub updated_at: String,
+}
+
+/// Eine Lösch-Marke (Tombstone) im Sync-Austauschformat: Verhindert, dass
+/// eine gelöschte Notiz durch einen alten Stand der Gegenstelle
+/// wiederaufersteht. Wirkt nur auf Notizen mit passender `created_at`
+/// (Identität), nicht auf fremde Notizen mit kollidierender ID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncTombstone {
+    pub note_id: i64,
+    pub deleted_at: String,
+    #[serde(default)]
+    pub created_at: String,
 }
 
 /// Protokoll-Nachrichten (eine JSON-Zeile pro Nachricht).
@@ -48,6 +72,10 @@ pub enum SyncMsg {
     Hello {
         instance: String,
         notes: Vec<SyncNote>,
+        /// Lösch-Marken; `#[serde(default)]` hält das Protokoll zu älteren
+        /// Peer-Versionen ohne dieses Feld kompatibel.
+        #[serde(default)]
+        deleted: Vec<SyncTombstone>,
     },
     /// Abschluss-Meldung des Hosts an den Client.
     Done { received: usize, merged: usize },
@@ -70,10 +98,15 @@ fn log(events: &Sender<SyncEvent>, msg: String) {
 /// Liest genau eine Protokoll-Zeile (mit Größenlimit gegen DoS).
 fn read_msg(reader: &mut BufReader<TcpStream>) -> Result<SyncMsg, String> {
     let mut line = String::new();
-    let mut limited = reader.by_ref().take(MAX_SYNC_BYTES as u64 + 1);
+    // +2: Zeileninhalt bis MAX_SYNC_BYTES plus Newline ist noch zulässig;
+    // erst wenn das Limit ohne Zeilenende erreicht wird, ist die
+    // Nachricht zu groß (vermeidet einen Off-by-one am Limit).
+    let mut limited = reader.by_ref().take(MAX_SYNC_BYTES as u64 + 2);
     match limited.read_line(&mut line) {
         Ok(0) => Err("Verbindung wurde geschlossen.".to_string()),
-        Ok(n) if n > MAX_SYNC_BYTES => Err("Nachricht überschreitet das Größenlimit.".to_string()),
+        Ok(n) if n > MAX_SYNC_BYTES + 1 => {
+            Err("Nachricht überschreitet das Größenlimit.".to_string())
+        }
         Ok(_) => {
             serde_json::from_str(line.trim()).map_err(|e| format!("Ungültige Sync-Nachricht: {e}"))
         }
@@ -86,18 +119,6 @@ fn write_msg(stream: &mut TcpStream, msg: &SyncMsg) -> Result<(), String> {
     stream
         .write_all(format!("{line}\n").as_bytes())
         .map_err(|e| format!("Senden fehlgeschlagen: {e}"))
-}
-
-/// Merge't empfangene Notizen in die lokale DB (last-writer-wins).
-/// Gibt die Anzahl tatsächlich geänderter Notizen zurück.
-fn merge_received(db: &NoteDb, notes: &[SyncNote]) -> Result<usize, String> {
-    let mut merged = 0usize;
-    for note in notes {
-        if db.merge_sync_note(note)? {
-            merged += 1;
-        }
-    }
-    Ok(merged)
 }
 
 /// Host-Modus: Lauscht auf `port` und bedient eingehende Sync-Verbindungen
@@ -175,6 +196,9 @@ fn serve_connection(
         .map_err(|e| format!("Socket-Konfiguration fehlgeschlagen: {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    // Write-Timeout, damit ein hängender Peer den (sequenziellen) Host
+    // nicht dauerhaft blockiert.
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let mut reader = BufReader::new(
         stream
             .try_clone()
@@ -184,10 +208,15 @@ fn serve_connection(
     let db = NoteDb::open(db_path)?;
     // Eigener Stand VOR dem Merge (saubere Tausch-Semantik).
     let own_notes = db.get_all_notes_for_sync()?;
+    let own_tombstones = db.get_sync_tombstones()?;
 
     // 1) Hello der Gegenstelle empfangen und merge'n.
-    let (peer_instance, peer_notes) = match read_msg(&mut reader)? {
-        SyncMsg::Hello { instance, notes } => (instance, notes),
+    let (peer_instance, peer_notes, peer_tombstones) = match read_msg(&mut reader)? {
+        SyncMsg::Hello {
+            instance,
+            notes,
+            deleted,
+        } => (instance, notes, deleted),
         SyncMsg::Done { .. } => return Err("Unerwartete Done-Nachricht.".to_string()),
     };
     log(
@@ -197,10 +226,17 @@ fn serve_connection(
             peer_notes.len()
         ),
     );
-    let merged = merge_received(&db, &peer_notes)?;
+    let outcome = db.merge_sync_batch(&peer_notes, &peer_tombstones)?;
+    for warning in &outcome.errors {
+        log(events, format!("Sync-Warnung: {warning}"));
+    }
+    let merged = outcome.merged + outcome.deleted;
     log(
         events,
-        format!("{merged} Notiz(en) übernommen/aktualisiert."),
+        format!(
+            "{} Notiz(en) übernommen/aktualisiert, {} gelöscht.",
+            outcome.merged, outcome.deleted
+        ),
     );
 
     // 2) Eigener Stand zurückschicken (Host) bzw. Done erwarten (Client).
@@ -210,6 +246,7 @@ fn serve_connection(
             &SyncMsg::Hello {
                 instance: instance.to_string(),
                 notes: own_notes,
+                deleted: own_tombstones,
             },
         )?;
         write_msg(
@@ -261,6 +298,9 @@ fn run_client_inner(
         .map_err(|e| format!("Socket-Konfiguration fehlgeschlagen: {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    // Write-Timeout, damit ein hängender Peer den (sequenziellen) Host
+    // nicht dauerhaft blockiert.
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let mut reader = BufReader::new(
         stream
             .try_clone()
@@ -270,17 +310,23 @@ fn run_client_inner(
 
     let db = NoteDb::open(db_path)?;
     let own_notes = db.get_all_notes_for_sync()?;
+    let own_tombstones = db.get_sync_tombstones()?;
     write_msg(
         &mut stream,
         &SyncMsg::Hello {
             instance: instance.to_string(),
             notes: own_notes,
+            deleted: own_tombstones,
         },
     )?;
 
     // Hello des Hosts empfangen und merge'n.
-    let (peer_instance, peer_notes) = match read_msg(&mut reader)? {
-        SyncMsg::Hello { instance, notes } => (instance, notes),
+    let (peer_instance, peer_notes, peer_tombstones) = match read_msg(&mut reader)? {
+        SyncMsg::Hello {
+            instance,
+            notes,
+            deleted,
+        } => (instance, notes, deleted),
         SyncMsg::Done { .. } => return Err("Unerwartete Done-Nachricht.".to_string()),
     };
     log(
@@ -290,7 +336,11 @@ fn run_client_inner(
             peer_notes.len()
         ),
     );
-    let merged = merge_received(&db, &peer_notes)?;
+    let outcome = db.merge_sync_batch(&peer_notes, &peer_tombstones)?;
+    for warning in &outcome.errors {
+        log(events, format!("Sync-Warnung: {warning}"));
+    }
+    let merged = outcome.merged + outcome.deleted;
 
     // Done des Hosts abwarten (mit dessen Merge-Statistik).
     match read_msg(&mut reader)? {
@@ -339,6 +389,7 @@ mod tests {
             content: "Test mit Umlauten: äöü".to_string(),
             author: "tester".to_string(),
             code_language: String::new(),
+            created_at: "2026-12-06 08:00:00.000".to_string(),
             updated_at: "2026-12-06 08:15:00.000".to_string(),
         };
         let json = serde_json::to_string(&note).expect("serialize");
@@ -351,14 +402,37 @@ mod tests {
         let msg = SyncMsg::Hello {
             instance: "PC-A".to_string(),
             notes: vec![],
+            deleted: vec![SyncTombstone {
+                note_id: 7,
+                deleted_at: "2026-12-06 08:15:00.000".to_string(),
+                created_at: "2026-12-06 08:00:00.000".to_string(),
+            }],
         };
         let json = serde_json::to_string(&msg).expect("serialize");
         let back: SyncMsg = serde_json::from_str(&json).expect("deserialize");
         match back {
-            SyncMsg::Hello { instance, notes } => {
+            SyncMsg::Hello {
+                instance,
+                notes,
+                deleted,
+            } => {
                 assert_eq!(instance, "PC-A");
                 assert!(notes.is_empty());
+                assert_eq!(deleted.len(), 1);
+                assert_eq!(deleted[0].note_id, 7);
             }
+            _ => panic!("falsche Variante"),
+        }
+    }
+
+    /// Abwärtskompatibilität: Ein Hello OHNE `deleted`-Feld (ältere
+    /// Peer-Version) muss noch lesbar sein.
+    #[test]
+    fn sync_msg_hello_without_deleted_field_is_accepted() {
+        let json = r#"{"Hello":{"instance":"PC-alt","notes":[]}}"#;
+        let back: SyncMsg = serde_json::from_str(json).expect("deserialize");
+        match back {
+            SyncMsg::Hello { deleted, .. } => assert!(deleted.is_empty()),
             _ => panic!("falsche Variante"),
         }
     }
@@ -457,6 +531,83 @@ mod tests {
         assert!(
             contents_b.contains(&"Notiz von B"),
             "B hat eigene Notiz: {contents_b:?}"
+        );
+
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    /// Führt einen vollständigen Host/Client-Sync zwischen zwei DB-Dateien
+    /// aus (Host = erste Datei, Client = zweite).
+    fn sync_round(path_host: &Path, path_client: &Path) {
+        // Freien Port finden (kurz binden und wieder freigeben).
+        let port = {
+            let l = TcpListener::bind(("127.0.0.1", 0)).expect("bind 0");
+            l.local_addr().expect("addr").port()
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (host_tx, _host_rx) = std::sync::mpsc::channel();
+        let host_shutdown = Arc::clone(&shutdown);
+        let host_path = path_host.to_path_buf();
+        let host = thread::spawn(move || {
+            run_host(port, host_path, "PC-A".to_string(), host_tx, host_shutdown);
+        });
+        thread::sleep(Duration::from_millis(400));
+
+        let (client_tx, _client_rx) = std::sync::mpsc::channel();
+        run_client(
+            format!("127.0.0.1:{port}"),
+            path_client.to_path_buf(),
+            "PC-B".to_string(),
+            client_tx,
+        );
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = host.join();
+    }
+
+    /// End-to-End: Eine auf dem Host gelöschte Notiz muss nach dem nächsten
+    /// Sync auch auf dem Client verschwunden sein — und auf dem Host nicht
+    /// durch den (noch alten) Stand des Clients wiederauferstehen.
+    #[test]
+    fn deletion_propagates_and_does_not_resurrect() {
+        let path_a = temp_path("del_a");
+        let path_b = temp_path("del_b");
+
+        // Notiz auf A anlegen.
+        let note_id = {
+            let mut db_a = NoteDb::open(&path_a).expect("open a");
+            let d = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+            let t = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
+            db_a.insert_note(d, t, "📝", "flüchtige Notiz", "a", "")
+                .expect("insert")
+        };
+
+        // Runde 1: Sync → B bekommt die Notiz.
+        sync_round(&path_a, &path_b);
+        {
+            let db_b = NoteDb::open(&path_b).expect("open b");
+            assert_eq!(db_b.get_all_notes_for_sync().expect("export b").len(), 1);
+        }
+
+        // A löscht die Notiz.
+        {
+            let mut db_a = NoteDb::open(&path_a).expect("reopen a");
+            db_a.delete_note(note_id).expect("delete");
+        }
+
+        // Runde 2: Sync → B muss die Notiz verlieren, A sie nicht
+        // zurückbekommen (B schickt seinen alten Stand noch mit).
+        sync_round(&path_a, &path_b);
+        let db_a = NoteDb::open(&path_a).expect("reopen a");
+        let db_b = NoteDb::open(&path_b).expect("reopen b");
+        assert!(
+            db_a.get_all_notes_for_sync().expect("export a").is_empty(),
+            "A darf die gelöschte Notiz nicht wiederbekommen"
+        );
+        assert!(
+            db_b.get_all_notes_for_sync().expect("export b").is_empty(),
+            "B muss die Löschung übernehmen"
         );
 
         let _ = std::fs::remove_file(&path_a);

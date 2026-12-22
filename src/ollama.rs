@@ -143,29 +143,28 @@ fn ollama_command() -> Command {
 /// Installationsorte unter Windows.
 fn ollama_candidates() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
+    let exe_name = format!("ollama{}", std::env::consts::EXE_SUFFIX);
     if let Ok(path_var) = std::env::var("PATH") {
-        for dir in path_var.split(';') {
-            if dir.is_empty() {
-                continue;
-            }
-            out.push(std::path::Path::new(dir).join("ollama.exe"));
+        // split_paths ist portabel („；“ unter Windows, „:“ unter Unix).
+        for dir in std::env::split_paths(&path_var) {
+            out.push(dir.join(&exe_name));
         }
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let local = std::path::Path::new(&local);
-        out.push(local.join("Programs").join("Ollama").join("ollama.exe"));
+        out.push(local.join("Programs").join("Ollama").join(&exe_name));
         out.push(
             local
                 .join("Microsoft")
                 .join("WindowsApps")
-                .join("ollama.exe"),
+                .join(&exe_name),
         );
     }
     if let Ok(pf) = std::env::var("PROGRAMFILES") {
         out.push(
             std::path::Path::new(&pf)
                 .join("Ollama")
-                .join("ollama.exe"),
+                .join(&exe_name),
         );
     }
     out
@@ -241,6 +240,25 @@ pub fn pull_model(model: &str, log: &Sender<String>) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("„ollama pull“ konnte nicht gestartet werden: {e}"))?;
 
+    // stderr parallel in einem eigenen Thread lesen: Würden wir erst
+    // stdout bis EOF lesen und stderr danach, könnte ein Kindprozess,
+    // dessen stderr-Pipe-Puffer voll läuft, beim Schreiben blockieren —
+    // während wir beim Lesen von stdout blockieren. Klassischer
+    // Pipe-Deadlock.
+    let stderr_log = log.clone();
+    let stderr_thread = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                match line {
+                    Ok(l) => {
+                        let _ = stderr_log.send(l);
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    });
+
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines() {
             match line {
@@ -251,16 +269,8 @@ pub fn pull_model(model: &str, log: &Sender<String>) -> Result<(), String> {
             }
         }
     }
-    // stderr nachziehen, damit der Puffer nicht voll läuft und blockiert.
-    if let Some(stderr) = child.stderr.take() {
-        for line in BufReader::new(stderr).lines() {
-            match line {
-                Ok(l) => {
-                    let _ = log.send(l);
-                }
-                Err(_) => break,
-            }
-        }
+    if let Some(handle) = stderr_thread {
+        let _ = handle.join();
     }
     let status = child
         .wait()
