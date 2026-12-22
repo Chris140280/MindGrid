@@ -45,13 +45,16 @@ pub fn create_backup(
     if !selection.include_db && !selection.include_settings {
         return Err("Bitte mindestens Datenbank oder Einstellungen zum Sichern auswählen.".into());
     }
+    eprintln!("DIAG C1 create_backup entry backup_dir={:?}", backup_dir);
     fs::create_dir_all(backup_dir)
         .map_err(|e| format!("Backup-Verzeichnis konnte nicht erstellt werden: {e}"))?;
+    eprintln!("DIAG C2 backup_dir created");
 
     // Millisekunden-Auflösung plus create_new (siehe Helper): Zwei Backups in
     // derselben Sekunde überschreiben sich nicht mehr gegenseitig.
     let stamp = Local::now().format("%Y%m%d-%H%M%S%.3f").to_string();
     let (zip_path, file) = create_backup_archive_file(backup_dir, &stamp)?;
+    eprintln!("DIAG C3 zip file created: {:?}", zip_path);
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
@@ -67,7 +70,9 @@ pub fn create_backup(
                     db_path.display()
                 ));
             }
+            eprintln!("DIAG C4 snapshot_database start");
             let snap = snapshot_database(db_path, backup_dir, &stamp)?;
+            eprintln!("DIAG C5 snapshot done: {:?}", snap);
             snapshot = Some(snap.clone());
             let entry = db_path
                 .file_name()
@@ -77,8 +82,10 @@ pub fn create_backup(
                 .map_err(|e| format!("ZIP-Eintrag konnte nicht erstellt werden: {e}"))?;
             let mut src = fs::File::open(&snap)
                 .map_err(|e| format!("Datenbank-Snapshot konnte nicht gelesen werden: {e}"))?;
+            eprintln!("DIAG C6 zip start_file done, copying");
             std::io::copy(&mut src, &mut zip)
                 .map_err(|e| format!("Datenbank-Snapshot konnte nicht gepackt werden: {e}"))?;
+            eprintln!("DIAG C7 copy done");
         }
         if selection.include_settings {
             let bytes = fs::read(config_path)
@@ -91,6 +98,7 @@ pub fn create_backup(
         Ok(())
     })();
 
+    eprintln!("DIAG C8 zip.finish start");
     let finish = zip
         .finish()
         .map(|_| ())
@@ -107,6 +115,7 @@ pub fn create_backup(
         return Err(e);
     }
 
+    eprintln!("DIAG C9 prune_backups start");
     if let Err(e) = prune_backups(backup_dir, keep_count) {
         // Aufräumen ist unkritisch — das Backup selbst ist bereits fertig.
         return Err(format!(
@@ -148,16 +157,20 @@ fn create_backup_archive_file(
 /// Erzeugt eine konsistente SQLite-Kopie über `VACUUM INTO` (lies-only-Verbindung).
 fn snapshot_database(db_path: &Path, backup_dir: &Path, stamp: &str) -> Result<PathBuf, String> {
     let snapshot = backup_dir.join(format!(".snapshot-{stamp}.db"));
+    eprintln!("DIAG S1 snapshot entry db={:?} snap={:?}", db_path, snapshot);
     let _ = fs::remove_file(&snapshot);
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("Datenbank konnte nicht (lesend) geöffnet werden: {e}"))?;
+    eprintln!("DIAG S2 db opened read-only");
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| format!("SQLite PRAGMA-Konfiguration fehlgeschlagen: {e}"))?;
+    eprintln!("DIAG S3 VACUUM INTO start");
     conn.execute(
         "VACUUM INTO ?1",
         params![snapshot.to_string_lossy().as_ref()],
     )
     .map_err(|e| format!("Datenbank-Snapshot fehlgeschlagen: {e}"))?;
+    eprintln!("DIAG S4 VACUUM INTO done");
     Ok(snapshot)
 }
 
@@ -205,8 +218,10 @@ pub fn restore_backup(
     fallback_db_target: &Path,
     config_path: &Path,
 ) -> Result<RestoreReport, String> {
+    eprintln!("DIAG R1 restore_backup entry zip={:?}", zip_path);
     let file = fs::File::open(zip_path)
         .map_err(|e| format!("Backup-Archiv konnte nicht geöffnet werden: {e}"))?;
+    eprintln!("DIAG R2 zip opened");
     let mut archive = ZipArchive::new(file)
         .map_err(|e| format!("Backup-Archiv konnte nicht gelesen werden: {e}"))?;
 
@@ -221,6 +236,7 @@ pub fn restore_backup(
             }
         }
     }
+    eprintln!("DIAG R3 names collected: {:?}", names);
     let db_entry = names.iter().find(|n| {
         let lower = n.to_lowercase();
         lower.ends_with(".db") || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3")
@@ -253,8 +269,11 @@ pub fn restore_backup(
         config_restored: false,
     };
     if let Some(name) = db_entry {
+        eprintln!("DIAG R4 ensure_plausible start target={:?}", db_target);
         ensure_plausible_db_target(&db_target, fallback_db_target)?;
+        eprintln!("DIAG R5 restore_db_entry start name={:?}", name);
         restore_db_entry(&mut archive, name, &db_target)?;
+        eprintln!("DIAG R6 restore_db_entry done");
         report.db_path = Some(db_target);
     }
     if let Some(bytes) = config_bytes {
@@ -323,13 +342,16 @@ fn write_config_atomic(config_path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// `PRAGMA quick_check` (read-only). Bei Fehler wird der Restore abgebrochen
 /// und das Original bleibt unangetastet.
 fn check_database_integrity(path: &Path) -> Result<(), String> {
+    eprintln!("DIAG K1 integrity entry path={:?}", path);
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("Wiederhergestellte Datenbank konnte nicht geöffnet werden: {e}"))?;
+    eprintln!("DIAG K2 integrity db opened");
     let result: String = conn
         .query_row("PRAGMA quick_check;", [], |row| row.get(0))
         .map_err(|e| {
             format!("Integritätsprüfung der wiederhergestellten Datenbank fehlgeschlagen: {e}")
         })?;
+    eprintln!("DIAG K3 quick_check result={:?}", result);
     if result != "ok" {
         return Err(format!(
             "Die Datenbank im Archiv ist beschädigt (quick_check: „{result}“) — Wiederherstellung abgebrochen, die bestehende Datenbank bleibt unverändert."
@@ -368,6 +390,7 @@ fn restore_db_entry<R: Read + std::io::Seek>(
                 .map_err(|e| format!("Datenbank-Verzeichnis konnte nicht erstellt werden: {e}"))?;
         }
     }
+    eprintln!("DIAG D1 restore_db_entry entry target={:?}", target);
     let tmp = target.with_extension("restore.tmp");
     let _ = fs::remove_file(&tmp);
     {
@@ -377,12 +400,15 @@ fn restore_db_entry<R: Read + std::io::Seek>(
         let mut dst = fs::File::create(&tmp).map_err(|e| {
             format!("Temporäre Wiederherstellungsdatei konnte nicht erstellt werden: {e}")
         })?;
+        eprintln!("DIAG D2 extracting to {:?}", tmp);
         std::io::copy(&mut src, &mut dst)
             .map_err(|e| format!("Datenbank konnte aus dem Archiv extrahiert werden: {e}"))?;
+        eprintln!("DIAG D3 extract done");
     }
 
     // Vor dem Tausch die extrahierte Datei prüfen — ein beschädigtes oder
     // präpariertes Archiv darf die produktive Datenbank nicht ersetzen.
+    eprintln!("DIAG D4 integrity check start");
     if let Err(e) = check_database_integrity(&tmp) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -391,8 +417,10 @@ fn restore_db_entry<R: Read + std::io::Seek>(
     // Bestehende Datei sichern — mit eindeutigem Namen, damit eine ältere
     // .bak (einzige verbleibende Original-Kopie nach einem Fehlschlag) nie
     // kommentarlos überschrieben oder gelöscht wird.
+    eprintln!("DIAG D5 integrity ok");
     let bak = unique_backup_path(target);
     let had_original = target.exists();
+    eprintln!("DIAG D6 bak={:?} had_original={}", bak, had_original);
     if had_original {
         fs::rename(target, &bak).map_err(|e| {
             format!(
@@ -401,6 +429,7 @@ fn restore_db_entry<R: Read + std::io::Seek>(
             )
         })?;
     }
+    eprintln!("DIAG D7 rename tmp->target start");
     if let Err(e) = fs::rename(&tmp, target) {
         // Rollback: die gesicherte Original-Datei zurückholen — ohne sie würde
         // `Connection::open` beim nächsten Verbindungsversuch eine LEERE
@@ -419,10 +448,12 @@ fn restore_db_entry<R: Read + std::io::Seek>(
             "Datenbank konnte nicht wiederhergestellt werden: {e}"
         ));
     }
+    eprintln!("DIAG D8 rename done");
     // Restore erfolgreich — die .bak-Sicherung aufräumen.
     if had_original {
         let _ = fs::remove_file(&bak);
     }
+    eprintln!("DIAG D9 restore_db_entry END");
     Ok(())
 }
 
@@ -657,8 +688,10 @@ mod tests {
     #[test]
     fn backup_roundtrip_restores_database_and_config() {
         let dir = std::env::temp_dir().join(format!("mindgrid-backup-test-{}", std::process::id()));
+        eprintln!("DIAG T0 temp_dir={:?}", std::env::temp_dir());
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        eprintln!("DIAG T1 dir created: {:?}", dir);
         let db_path = dir.join("mindgrid.db");
         let config_path = dir.join("config.json");
         let backup_dir = dir.join("backups");
@@ -670,9 +703,12 @@ mod tests {
                  INSERT INTO notes (content) VALUES ('vor dem Backup');",
             )
             .unwrap();
+        eprintln!("DIAG T2 db created+filled");
         fs::write(&config_path, r#"{"db_path": "X"}"#).unwrap();
+        eprintln!("DIAG T3 config written");
 
         // Backup mit Auswahl "nur Datenbank" — Einstellungen dürfen fehlen.
+        eprintln!("DIAG T4 create_backup start");
         let zip_path = create_backup(
             Some(&db_path),
             &config_path,
@@ -684,6 +720,7 @@ mod tests {
             5,
         )
         .unwrap();
+        eprintln!("DIAG T5 create_backup done: {:?}", zip_path);
         assert!(zip_path.exists());
 
         // Nach dem Backup geänderte Daten — Restore muss den alten Stand zurückbringen.
@@ -696,11 +733,15 @@ mod tests {
             )
             .unwrap();
         drop(setup);
+        eprintln!("DIAG T6 setup dropped");
 
+        eprintln!("DIAG T7 restore_backup start");
         let report = restore_backup(&zip_path, &db_path, &config_path).unwrap();
+        eprintln!("DIAG T8 restore_backup done");
         assert_eq!(report.db_path, Some(db_path.clone()));
         assert!(!report.config_restored);
 
+        eprintln!("DIAG T9 reopen db");
         let conn = Connection::open(&db_path).unwrap();
         let count: i64 = conn
             .query_row(
@@ -722,7 +763,10 @@ mod tests {
             .all(|e| { !e.file_name().to_string_lossy().contains("pre-restore") }));
 
         // Aufbewahrung: nur ein Archiv vorhanden, nichts zu löschen.
+        eprintln!("DIAG T10 queries done");
         prune_backups(&backup_dir, 1).unwrap();
+        eprintln!("DIAG T11 prune done");
         let _ = fs::remove_dir_all(&dir);
+        eprintln!("DIAG T12 TEST END");
     }
 }

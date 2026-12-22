@@ -1,16 +1,10 @@
-# CI für Pull Requests und Pushes auf den Hauptbranch.
-#
-# Prüft Formatierung, Clippy (Warnungen = Fehler) und die Testsuite,
-# damit Regressionen früh auffallen — bevor ein Release-Tag gebaut wird.
-
 name: CI
 
 on:
   pull_request:
   push:
     branches:
-      - main
-      - master
+      - ci-diag
 
 permissions:
   contents: read
@@ -22,19 +16,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Rust-Toolchain installieren (inkl. clippy und rustfmt)
+      - name: Rust-Toolchain installieren
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
 
       - name: Cargo-Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Format prüfen
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Tests ausführen
-        run: cargo test --locked -- --no-capture --test-threads=1
+      - name: Nur backup_roundtrip mit DIAG-Checkpoints
+        run: cargo test --locked backup_roundtrip -- --no-capture --test-threads=1
