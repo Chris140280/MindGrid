@@ -288,7 +288,8 @@ pub struct AppConfig {
     /// true = KI-Chat-Ansicht (lokales Ollama-Modell).
     #[serde(default)]
     pub show_ki: bool,
-    /// true = KI-Chat zusätzlich als linke Seitenleiste auf der Startseite.
+    /// true = KI-Chat zusätzlich als rechte Seitenleiste auf der Startseite
+    /// (die Übersichts-Seitenleiste bleibt links).
     #[serde(default = "default_ki_sidebar")]
     pub ki_sidebar: bool,
     /// TCP-Port des Team-Chats (Host und Client-Verbindungen).

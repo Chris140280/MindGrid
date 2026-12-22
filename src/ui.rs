@@ -3856,12 +3856,13 @@ impl MindGridApp {
         }
     }
 
-    // ---------- KI-Chat als linke Seitenleiste (Startseite) ----------
+    // ---------- KI-Chat als rechte Seitenleiste (Startseite) ----------
 
-    /// Rendert den KI-Chat als kompakte linke Seitenleiste auf der
-    /// Startseite. Nutzt denselben Zustand wie die große KI-Chat-Ansicht
-    /// (Verlauf, Eingabe, Modellwahl) — beide Sichten teilen sich das
-    /// Gespräch und den Versand über `ki_send`.
+    /// Rendert den KI-Chat als kompakte rechte Seitenleiste auf der
+    /// Startseite (die Übersichts-Seitenleiste bleibt links). Nutzt
+    /// denselben Zustand wie die große KI-Chat-Ansicht (Verlauf, Eingabe,
+    /// Modellwahl) — beide Sichten teilen sich das Gespräch und den
+    /// Versand über `ki_send`.
     fn render_ki_sidebar(&mut self, ctx: &egui::Context, p: &ThemePalette) {
         if !self.ki_loaded {
             self.ki_loaded = true;
@@ -3873,10 +3874,16 @@ impl MindGridApp {
         let mut reload_models = false;
         let mut hide = false;
 
-        egui::SidePanel::left("ki_sidebar_panel")
+        egui::SidePanel::right("ki_sidebar_panel")
             .default_width(300.0)
             .width_range(230.0..=520.0)
             .resizable(true)
+            .frame(
+                Frame::new()
+                    .fill(p.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .inner_margin(Margin::same(14)),
+            )
             .show(ctx, |ui| {
                 // Kopfzeile.
                 ui.horizontal(|ui| {
