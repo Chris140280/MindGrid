@@ -126,10 +126,55 @@ pub fn chat(url: &str, model: &str, messages: &[ChatMessage]) -> Result<String, 
 // Prozess-Steuerung (ollama CLI) — blockierend, nur aus Threads aufrufen
 // ---------------------------------------------------------------------------
 
+/// Baut einen Command für die ollama-CLI. GUI-Prozesse haben mitunter einen
+/// anderen PATH als das Terminal — daher wird die Exe zusätzlich über die
+/// bekannten Installationsorte aufgelöst, bevor auf den nackten Namen
+/// zurückgefallen wird (dessen Fehler dann sichtbar bleibt).
+fn ollama_command() -> Command {
+    for candidate in ollama_candidates() {
+        if candidate.is_file() {
+            return Command::new(candidate);
+        }
+    }
+    Command::new("ollama")
+}
+
+/// Kandidaten für die ollama.exe: erst PATH-Einträge, dann bekannte
+/// Installationsorte unter Windows.
+fn ollama_candidates() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(';') {
+            if dir.is_empty() {
+                continue;
+            }
+            out.push(std::path::Path::new(dir).join("ollama.exe"));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let local = std::path::Path::new(&local);
+        out.push(local.join("Programs").join("Ollama").join("ollama.exe"));
+        out.push(
+            local
+                .join("Microsoft")
+                .join("WindowsApps")
+                .join("ollama.exe"),
+        );
+    }
+    if let Ok(pf) = std::env::var("PROGRAMFILES") {
+        out.push(
+            std::path::Path::new(&pf)
+                .join("Ollama")
+                .join("ollama.exe"),
+        );
+    }
+    out
+}
+
 /// Startet „ollama serve“ als losgelösten Hintergrundprozess.
 /// Gibt sofort zurück; der Dienst läuft unabhängig von der App weiter.
 pub fn start_serve() -> Result<(), String> {
-    Command::new("ollama")
+    ollama_command()
         .arg("serve")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -142,7 +187,7 @@ pub fn start_serve() -> Result<(), String> {
 /// Listet installierte Modelle über die CLI („ollama list“).
 /// Funktioniert auch ohne laufenden Server. Rückgabe: (Name, Größe)-Paare.
 pub fn list_models_cli() -> Result<Vec<(String, String)>, String> {
-    let out = Command::new("ollama")
+    let out = ollama_command()
         .arg("list")
         .output()
         .map_err(|e| format!("„ollama list“ fehlgeschlagen: {e}"))?;
@@ -187,7 +232,7 @@ fn parse_ollama_list(text: &str) -> Vec<(String, String)> {
 /// Lädt ein Modell herunter („ollama pull“). Fortschrittszeilen der CLI
 /// werden zeilenweise an `log` gesendet. Blockiert bis zum Abschluss.
 pub fn pull_model(model: &str, log: &Sender<String>) -> Result<(), String> {
-    let mut child = Command::new("ollama")
+    let mut child = ollama_command()
         .arg("pull")
         .arg(model)
         .stdin(Stdio::null())
@@ -232,7 +277,7 @@ pub fn pull_model(model: &str, log: &Sender<String>) -> Result<(), String> {
 
 /// Löscht ein Modell („ollama rm“). Gibt die CLI-Ausgabe zurück.
 pub fn remove_model(model: &str) -> Result<String, String> {
-    let out = Command::new("ollama")
+    let out = ollama_command()
         .arg("rm")
         .arg(model)
         .output()
@@ -326,5 +371,24 @@ mod tests {
     fn ollama_list_empty_output_is_empty() {
         assert!(parse_ollama_list("NAME   ID   SIZE   MODIFIED\n").is_empty());
         assert!(parse_ollama_list("").is_empty());
+    }
+
+    #[test]
+    fn ollama_candidates_include_known_install_locations() {
+        let candidates = ollama_candidates();
+        // Auf Windows mit gesetztem LOCALAPPDATA muss der Standard-
+        // Installationsort unter den Kandidaten sein.
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let expected = std::path::Path::new(&local)
+                .join("Programs")
+                .join("Ollama")
+                .join("ollama.exe");
+            assert!(
+                candidates.contains(&expected),
+                "Standard-Installationsort fehlt in den Kandidaten"
+            );
+        }
+        // Und die Funktion darf niemals paniken.
+        let _ = ollama_command();
     }
 }
