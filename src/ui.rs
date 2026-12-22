@@ -3697,7 +3697,20 @@ impl MindGridApp {
             egui::TopBottomPanel::bottom("ki_chat_input")
                 .show_inside(ui, |ui| {
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    // Senden-Button zuerst in Right-to-left, dann das
+                    // TextEdit (gleiche Ueberlauf-Falle wie in der
+                    // Seitenleiste: desired_width(INFINITY) wuerde den
+                    // Button ueber den Rand schieben).
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new("Senden")
+                                    .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                            )
+                            .clicked()
+                        {
+                            send = true;
+                        }
                         let resp = ui.add(
                             egui::TextEdit::multiline(&mut self.ki_input)
                                 .desired_rows(2)
@@ -3710,15 +3723,6 @@ impl MindGridApp {
                             && ui.input(|i| {
                                 i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
                             })
-                        {
-                            send = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new("Senden")
-                                    .corner_radius(CornerRadius::same(RADIUS_BTN)),
-                            )
-                            .clicked()
                         {
                             send = true;
                         }
@@ -3757,17 +3761,25 @@ impl MindGridApp {
                                             .corner_radius(CornerRadius::same(10))
                                             .inner_margin(Margin::symmetric(10, 6))
                                             .show(ui, |ui| {
-                                                ui.set_max_width(
-                                                    (ui.available_width() * 0.7).max(260.0),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&msg.content)
-                                                            .size(13.5)
-                                                            .color(p.text_primary),
-                                                    )
-                                                    .wrap(),
-                                                );
+                                                // Frame erbt das horizontale
+                                                // Eltern-Layout — explizites
+                                                // vertical() fuer Umbruch und
+                                                // Stapelung, Max-Breite auf die
+                                                // verfuegbare Breite begrenzt.
+                                                ui.vertical(|ui| {
+                                                    let avail = ui.available_width();
+                                                    ui.set_max_width(
+                                                        (avail * 0.7).max(260.0).min(avail),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&msg.content)
+                                                                .size(13.5)
+                                                                .color(p.text_primary),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
                                             });
                                     },
                                 );
@@ -3778,33 +3790,41 @@ impl MindGridApp {
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
-                                        ui.set_max_width(
-                                            (ui.available_width() * 0.7).max(260.0),
-                                        );
-                                        ui.label(
-                                            RichText::new("Assistent")
-                                                .size(11.5)
-                                                .strong()
-                                                .color(p.accent_text),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&msg.content)
-                                                    .size(13.5)
-                                                    .color(p.text_primary),
-                                            )
-                                            .wrap(),
-                                        );
-                                        ui.add_space(3.0);
-                                        if ui
-                                            .small_button("💾 Als Notiz speichern")
-                                            .on_hover_text(
-                                                "Antwort als Notiz am ausgewählten Tag ablegen",
-                                            )
-                                            .clicked()
-                                        {
-                                            save_idx = Some(i);
-                                        }
+                                        // Wie oben: explizites vertical(), damit
+                                        // Assistent-Label, Text und Button
+                                        // untereinander stehen und der Text an
+                                        // die verfuegbare Breite angepasst
+                                        // umbricht.
+                                        ui.vertical(|ui| {
+                                            let avail = ui.available_width();
+                                            ui.set_max_width(
+                                                (avail * 0.7).max(260.0).min(avail),
+                                            );
+                                            ui.label(
+                                                RichText::new("Assistent")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(p.accent_text),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&msg.content)
+                                                        .size(13.5)
+                                                        .color(p.text_primary),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(3.0);
+                                            if ui
+                                                .small_button("💾 Als Notiz speichern")
+                                                .on_hover_text(
+                                                    "Antwort als Notiz am ausgewählten Tag ablegen",
+                                                )
+                                                .clicked()
+                                            {
+                                                save_idx = Some(i);
+                                            }
+                                        });
                                     });
                             }
                         });
@@ -3920,8 +3940,19 @@ impl MindGridApp {
                 });
                 ui.add_space(2.0);
 
-                // Modellwahl + Nachladen.
-                ui.horizontal(|ui| {
+                // Modellwahl + Nachladen. Right-to-left mit Button zuerst:
+                // die ComboBox fuellt exakt den Rest der Zeile. Bei fester
+                // Breitenreserve (available - 80) war die Zeile konstant ein
+                // paar Pixel breiter als das Panel — egui persistiert diese
+                // Ueberbreite als Panelbreite, dann springt das Resize zurueck.
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button("Neu laden")
+                        .on_hover_text("Modellliste neu laden")
+                        .clicked()
+                    {
+                        reload_models = true;
+                    }
                     let selected = if self.config.ollama_model.is_empty() {
                         "— Modell wählen —".to_string()
                     } else {
@@ -3929,7 +3960,7 @@ impl MindGridApp {
                     };
                     egui::ComboBox::from_id_salt("ki_sidebar_model_combo")
                         .selected_text(selected)
-                        .width((ui.available_width() - 80.0).max(120.0))
+                        .width(ui.available_width())
                         .show_ui(ui, |ui| {
                             for m in &self.ki_models {
                                 ui.selectable_value(
@@ -3939,15 +3970,10 @@ impl MindGridApp {
                                 );
                             }
                         });
-                    if ui
-                        .small_button("Neu laden")
-                        .on_hover_text("Modellliste neu laden")
-                        .clicked()
-                    {
-                        reload_models = true;
-                    }
                 });
-                ui.horizontal(|ui| {
+                // Umbrechende Zeile: bei schmalem Panel werden die Buttons
+                // umgebrochen statt ueber den Panelrand hinauszuwachsen.
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .small_button("Tag zusammenfassen")
                         .on_hover_text("Zusammenfassung der Tagesnotizen erzeugen")
@@ -3975,7 +4001,21 @@ impl MindGridApp {
                 egui::TopBottomPanel::bottom("ki_sidebar_input")
                     .show_inside(ui, |ui| {
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        // Senden-Button zuerst in Right-to-left, dann das
+                        // TextEdit: desired_width(INFINITY) nimmt in einer
+                        // Links-nach-rechts-Zeile die volle Breite und
+                        // schiebt den Button ueber den Panelrand hinaus
+                        // (Ueberbreite -> Resize springt zurueck).
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new("Senden")
+                                        .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                                )
+                                .clicked()
+                            {
+                                send = true;
+                            }
                             let resp = ui.add(
                                 egui::TextEdit::multiline(&mut self.ki_input)
                                     .desired_rows(2)
@@ -3986,15 +4026,6 @@ impl MindGridApp {
                                 && ui.input(|i| {
                                     i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
                                 })
-                            {
-                                send = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new("Senden")
-                                        .corner_radius(CornerRadius::same(RADIUS_BTN)),
-                                )
-                                .clicked()
                             {
                                 send = true;
                             }
@@ -4032,17 +4063,33 @@ impl MindGridApp {
                                                 .corner_radius(CornerRadius::same(8))
                                                 .inner_margin(Margin::symmetric(8, 5))
                                                 .show(ui, |ui| {
-                                                    ui.set_max_width(
-                                                        (ui.available_width() * 0.85).max(140.0),
-                                                    );
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&msg.content)
-                                                                .size(12.5)
-                                                                .color(p.text_primary),
-                                                        )
-                                                        .wrap(),
-                                                    );
+                                                    // Frame erbt das Layout des
+                                                    // Eltern-Ui (hier horizontal) —
+                                                    // ohne explizites vertical()
+                                                    // lägen die Inhalte nebeneinander
+                                                    // und der Text wuerde nur in der
+                                                    // Restbreite umbrechen. Die
+                                                    // Max-Breite ist auf die
+                                                    // verfuegbare Breite begrenzt,
+                                                    // damit die Bubble nie ueber die
+                                                    // Panelbreite hinauswächst (egui
+                                                    // persistiert die Ueberbreite als
+                                                    // Panelbreite -> Resize springt
+                                                    // zurueck).
+                                                    ui.vertical(|ui| {
+                                                        let avail = ui.available_width();
+                                                        ui.set_max_width(
+                                                            (avail * 0.85).max(140.0).min(avail),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&msg.content)
+                                                                    .size(12.5)
+                                                                    .color(p.text_primary),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    });
                                                 });
                                         },
                                     );
@@ -4053,33 +4100,41 @@ impl MindGridApp {
                                         .corner_radius(CornerRadius::same(8))
                                         .inner_margin(Margin::symmetric(8, 5))
                                         .show(ui, |ui| {
-                                            ui.set_max_width(
-                                                (ui.available_width() * 0.85).max(140.0),
-                                            );
-                                            ui.label(
-                                                RichText::new("Assistent")
-                                                    .size(10.5)
-                                                    .strong()
-                                                    .color(p.accent_text),
-                                            );
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&msg.content)
-                                                        .size(12.5)
-                                                        .color(p.text_primary),
-                                                )
-                                                .wrap(),
-                                            );
-                                            ui.add_space(3.0);
-                                            if ui
-                                                .small_button("Als Notiz speichern")
-                                                .on_hover_text(
-                                                    "Antwort als Notiz am ausgewählten Tag ablegen",
-                                                )
-                                                .clicked()
-                                            {
-                                                save_idx = Some(i);
-                                            }
+                                            // Wie oben: explizites vertical(),
+                                            // damit Assistent-Label, Text und
+                                            // Button untereinander stehen und
+                                            // der Text an die Panelbreite
+                                            // angepasst umbricht.
+                                            ui.vertical(|ui| {
+                                                let avail = ui.available_width();
+                                                ui.set_max_width(
+                                                    (avail * 0.85).max(140.0).min(avail),
+                                                );
+                                                ui.label(
+                                                    RichText::new("Assistent")
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(p.accent_text),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&msg.content)
+                                                            .size(12.5)
+                                                            .color(p.text_primary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.add_space(3.0);
+                                                if ui
+                                                    .small_button("Als Notiz speichern")
+                                                    .on_hover_text(
+                                                        "Antwort als Notiz am ausgewählten Tag ablegen",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    save_idx = Some(i);
+                                                }
+                                            });
                                         });
                                 }
                             });
