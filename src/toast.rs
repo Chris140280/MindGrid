@@ -3,7 +3,7 @@
 //! damit die übrige Erinnerungslogik plattformunabhängig testbar bleibt.
 
 #[cfg(windows)]
-use winrt_notification::{Duration, Sound, Toast};
+use tauri_winrt_notification::{Duration, Sound, Toast};
 
 /// Zeigt einen Toast mit Titel und zwei Textzeilen.
 /// Bei Misserfolg wird eine Fehlermeldung zurückgegeben, damit die UI
