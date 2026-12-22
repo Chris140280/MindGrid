@@ -3760,10 +3760,13 @@ impl MindGridApp {
                                                 ui.set_max_width(
                                                     (ui.available_width() * 0.7).max(260.0),
                                                 );
-                                                ui.label(
-                                                    RichText::new(&msg.content)
-                                                        .size(13.5)
-                                                        .color(p.text_primary),
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&msg.content)
+                                                            .size(13.5)
+                                                            .color(p.text_primary),
+                                                    )
+                                                    .wrap(),
                                                 );
                                             });
                                     },
@@ -3784,10 +3787,13 @@ impl MindGridApp {
                                                 .strong()
                                                 .color(p.accent_text),
                                         );
-                                        ui.label(
-                                            RichText::new(&msg.content)
-                                                .size(13.5)
-                                                .color(p.text_primary),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&msg.content)
+                                                    .size(13.5)
+                                                    .color(p.text_primary),
+                                            )
+                                            .wrap(),
                                         );
                                         ui.add_space(3.0);
                                         if ui
@@ -3885,6 +3891,12 @@ impl MindGridApp {
                     .inner_margin(Margin::same(14)),
             )
             .show(ctx, |ui| {
+                // Inhalt auf volle Panelbreite spannen: egui persistiert die
+                // Panelbreite über den Frame-Rect, der ohne diesen Fix auf
+                // Inhaltsbreite schrumpft — dann springt die gezogene Breite
+                // im nächsten Frame sofort zurück.
+                ui.set_min_width(ui.available_width());
+
                 // Kopfzeile.
                 ui.horizontal(|ui| {
                     draw_ui_icon(ui, 18.0, UiIcon::Smile, Some(p.accent));
@@ -4023,10 +4035,13 @@ impl MindGridApp {
                                                     ui.set_max_width(
                                                         (ui.available_width() * 0.85).max(140.0),
                                                     );
-                                                    ui.label(
-                                                        RichText::new(&msg.content)
-                                                            .size(12.5)
-                                                            .color(p.text_primary),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&msg.content)
+                                                                .size(12.5)
+                                                                .color(p.text_primary),
+                                                        )
+                                                        .wrap(),
                                                     );
                                                 });
                                         },
@@ -4047,10 +4062,13 @@ impl MindGridApp {
                                                     .strong()
                                                     .color(p.accent_text),
                                             );
-                                            ui.label(
-                                                RichText::new(&msg.content)
-                                                    .size(12.5)
-                                                    .color(p.text_primary),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&msg.content)
+                                                        .size(12.5)
+                                                        .color(p.text_primary),
+                                                )
+                                                .wrap(),
                                             );
                                             ui.add_space(3.0);
                                             if ui
