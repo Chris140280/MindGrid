@@ -3617,7 +3617,6 @@ impl MindGridApp {
             self.ki_load_history();
             self.ki_load_models();
         }
-        let mut clear_confirmed = false;
         let mut summarize = false;
         let mut reload_models = false;
         let mut send = false;
@@ -3821,37 +3820,267 @@ impl MindGridApp {
         if send {
             self.ki_send();
         }
-        // Bestätigungsdialog zum Löschen des Verlaufs.
-        if self.ki_confirm_clear {
-            let mut confirmed = false;
-            let mut cancelled = false;
-            egui::Window::new("Verlauf löschen?")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label("Der gesamte KI-Chat-Verlauf wird endgültig gelöscht.");
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Löschen").clicked() {
-                            confirmed = true;
-                        }
-                        if ui.button("Abbrechen").clicked() {
-                            cancelled = true;
+        self.render_ki_clear_confirm_window(ctx);
+    }
+
+    /// Bestätigungsdialog zum Löschen des KI-Verlaufs. Wird von der großen
+    /// KI-Chat-Ansicht und der Seitenleiste auf der Startseite genutzt.
+    fn render_ki_clear_confirm_window(&mut self, ctx: &egui::Context) {
+        if !self.ki_confirm_clear {
+            return;
+        }
+        let mut confirmed = false;
+        let mut cancelled = false;
+        egui::Window::new("Verlauf löschen?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label("Der gesamte KI-Chat-Verlauf wird endgültig gelöscht.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Löschen").clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Abbrechen").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.ki_confirm_clear = false;
+            self.ki_clear_history();
+        }
+        if cancelled {
+            self.ki_confirm_clear = false;
+        }
+    }
+
+    // ---------- KI-Chat als linke Seitenleiste (Startseite) ----------
+
+    /// Rendert den KI-Chat als kompakte linke Seitenleiste auf der
+    /// Startseite. Nutzt denselben Zustand wie die große KI-Chat-Ansicht
+    /// (Verlauf, Eingabe, Modellwahl) — beide Sichten teilen sich das
+    /// Gespräch und den Versand über `ki_send`.
+    fn render_ki_sidebar(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.ki_loaded {
+            self.ki_loaded = true;
+            self.ki_load_history();
+            self.ki_load_models();
+        }
+        let mut send = false;
+        let mut summarize = false;
+        let mut reload_models = false;
+        let mut hide = false;
+
+        egui::SidePanel::left("ki_sidebar_panel")
+            .default_width(300.0)
+            .width_range(230.0..=520.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                // Kopfzeile.
+                ui.horizontal(|ui| {
+                    draw_ui_icon(ui, 18.0, UiIcon::Smile, Some(p.accent));
+                    ui.label(
+                        RichText::new("KI-Chat")
+                            .size(14.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("Ausblenden")
+                            .on_hover_text(
+                                "Seitenleiste ausblenden (über den KI-Knopf in der obersten Leiste wieder einblendbar)",
+                            )
+                            .clicked()
+                        {
+                            hide = true;
                         }
                     });
                 });
-            if confirmed {
-                self.ki_confirm_clear = false;
-                clear_confirmed = true;
-            }
-            if cancelled {
-                self.ki_confirm_clear = false;
-            }
+                ui.add_space(2.0);
+
+                // Modellwahl + Nachladen.
+                ui.horizontal(|ui| {
+                    let selected = if self.config.ollama_model.is_empty() {
+                        "— Modell wählen —".to_string()
+                    } else {
+                        self.config.ollama_model.clone()
+                    };
+                    egui::ComboBox::from_id_salt("ki_sidebar_model_combo")
+                        .selected_text(selected)
+                        .width((ui.available_width() - 80.0).max(120.0))
+                        .show_ui(ui, |ui| {
+                            for m in &self.ki_models {
+                                ui.selectable_value(
+                                    &mut self.config.ollama_model,
+                                    m.clone(),
+                                    m,
+                                );
+                            }
+                        });
+                    if ui
+                        .small_button("Neu laden")
+                        .on_hover_text("Modellliste neu laden")
+                        .clicked()
+                    {
+                        reload_models = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("Tag zusammenfassen")
+                        .on_hover_text("Zusammenfassung der Tagesnotizen erzeugen")
+                        .clicked()
+                    {
+                        summarize = true;
+                    }
+                    if ui.small_button("Verlauf löschen").clicked() {
+                        self.ki_confirm_clear = true;
+                    }
+                });
+
+                if !self.ki_status.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(&self.ki_status)
+                            .size(11.0)
+                            .color(if self.ki_busy { p.accent } else { p.danger }),
+                    );
+                }
+                ui.add_space(2.0);
+                ui.separator();
+
+                // Eingabebereich unten (fest).
+                egui::TopBottomPanel::bottom("ki_sidebar_input")
+                    .show_inside(ui, |ui| {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut self.ki_input)
+                                    .desired_rows(2)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Nachricht … (Enter = senden, Shift+Enter = neue Zeile)"),
+                            );
+                            if resp.has_focus()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                })
+                            {
+                                send = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("Senden")
+                                        .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                                )
+                                .clicked()
+                            {
+                                send = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                    });
+
+                // Nachrichtenverlauf.
+                egui::ScrollArea::vertical()
+                    .id_salt("ki_sidebar_scroll")
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.ki_messages.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(
+                                    "Noch keine Nachrichten. Stelle eine Frage an dein lokales Modell.",
+                                )
+                                .size(12.0)
+                                .color(p.text_muted),
+                            );
+                        }
+                        let mut save_idx: Option<usize> = None;
+                        for (i, msg) in self.ki_messages.iter().enumerate() {
+                            let own = msg.role == "user";
+                            ui.horizontal(|ui| {
+                                if own {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(Align::TOP),
+                                        |ui| {
+                                            Frame::new()
+                                                .fill(p.accent_soft)
+                                                .stroke(Stroke::new(1.0_f32, p.accent_border))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(8, 5))
+                                                .show(ui, |ui| {
+                                                    ui.set_max_width(
+                                                        (ui.available_width() * 0.85).max(140.0),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(&msg.content)
+                                                            .size(12.5)
+                                                            .color(p.text_primary),
+                                                    );
+                                                });
+                                        },
+                                    );
+                                } else {
+                                    Frame::new()
+                                        .fill(p.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.set_max_width(
+                                                (ui.available_width() * 0.85).max(140.0),
+                                            );
+                                            ui.label(
+                                                RichText::new("Assistent")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(p.accent_text),
+                                            );
+                                            ui.label(
+                                                RichText::new(&msg.content)
+                                                    .size(12.5)
+                                                    .color(p.text_primary),
+                                            );
+                                            ui.add_space(3.0);
+                                            if ui
+                                                .small_button("Als Notiz speichern")
+                                                .on_hover_text(
+                                                    "Antwort als Notiz am ausgewählten Tag ablegen",
+                                                )
+                                                .clicked()
+                                            {
+                                                save_idx = Some(i);
+                                            }
+                                        });
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                        if let Some(i) = save_idx {
+                            let content = self.ki_messages[i].content.clone();
+                            self.ki_save_message_as_note(&content);
+                        }
+                    });
+            });
+
+        if hide {
+            self.config.ki_sidebar = false;
+            self.save_config_with_status();
         }
-        if clear_confirmed {
-            self.ki_clear_history();
+        if summarize {
+            self.ki_summarize_day();
         }
+        if reload_models {
+            self.ki_load_models();
+        }
+        if send {
+            self.ki_send();
+        }
+        self.render_ki_clear_confirm_window(ctx);
     }
 
     // ---------- KI-Einstellungen (Tab „KI“) ----------
@@ -5068,6 +5297,32 @@ impl MindGridApp {
                     }
                     // Icon des aktuellen Views neben dem Dropdown anzeigen
                     draw_ui_icon(ui, 16.0, cur_icon, Some(p.text_muted));
+
+                    // Toggle für die KI-Seitenleiste (nur in der Notizen-Ansicht).
+                    if current_view == ViewMode::Notes {
+                        let tint = if self.config.ki_sidebar {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("KI").size(12.0).strong().color(tint),
+                                )
+                                .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                            )
+                            .on_hover_text(if self.config.ki_sidebar {
+                                "KI-Seitenleiste ausblenden"
+                            } else {
+                                "KI-Seitenleiste einblenden"
+                            })
+                            .clicked()
+                        {
+                            self.config.ki_sidebar = !self.config.ki_sidebar;
+                            self.save_config_with_status();
+                        }
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         // Suche in der Top-Bar (nur in Notizen-/Kalender-Ansicht)
@@ -10427,6 +10682,9 @@ impl eframe::App for MindGridApp {
         } else if self.config.show_terminal {
             // Terminal laeuft im eigenen Fenster; das Hauptfenster zeigt die
             // klassische Notiz-Ansicht.
+            if self.config.ki_sidebar {
+                self.render_ki_sidebar(ctx, &p);
+            }
             self.render_left_panel(ctx, &p);
             self.render_right_panel(ctx, &p);
         } else if self.config.show_wiki {
@@ -10435,6 +10693,9 @@ impl eframe::App for MindGridApp {
             self.render_calendar_day_panel(ctx, &p);
             self.render_calendar_view(ctx, &p);
         } else {
+            if self.config.ki_sidebar {
+                self.render_ki_sidebar(ctx, &p);
+            }
             self.render_left_panel(ctx, &p);
             self.render_right_panel(ctx, &p);
         }

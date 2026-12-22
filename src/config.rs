@@ -87,6 +87,10 @@ fn default_show_author() -> bool {
     true
 }
 
+fn default_ki_sidebar() -> bool {
+    true
+}
+
 fn default_backup_time() -> String {
     "12:00".to_string()
 }
@@ -284,6 +288,9 @@ pub struct AppConfig {
     /// true = KI-Chat-Ansicht (lokales Ollama-Modell).
     #[serde(default)]
     pub show_ki: bool,
+    /// true = KI-Chat zusätzlich als linke Seitenleiste auf der Startseite.
+    #[serde(default = "default_ki_sidebar")]
+    pub ki_sidebar: bool,
     /// TCP-Port des Team-Chats (Host und Client-Verbindungen).
     #[serde(default = "default_chat_port")]
     pub chat_port: u16,
@@ -355,6 +362,7 @@ impl Default for AppConfig {
             show_terminal: false,
             show_mindmap: false,
             show_ki: false,
+            ki_sidebar: default_ki_sidebar(),
             chat_port: default_chat_port(),
             chat_last_host: String::new(),
             ollama_url: default_ollama_url(),
