@@ -3700,32 +3700,36 @@ impl MindGridApp {
                     // Senden-Button zuerst in Right-to-left, dann das
                     // TextEdit (gleiche Ueberlauf-Falle wie in der
                     // Seitenleiste: desired_width(INFINITY) wuerde den
-                    // Button ueber den Rand schieben).
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new("Senden")
-                                    .corner_radius(CornerRadius::same(RADIUS_BTN)),
-                            )
-                            .clicked()
-                        {
-                            send = true;
-                        }
-                        let resp = ui.add(
-                            egui::TextEdit::multiline(&mut self.ki_input)
-                                .desired_rows(2)
-                                .desired_width(f32::INFINITY)
-                                .hint_text(
-                                    "Nachricht an das lokale Modell … (Enter = senden, Shift+Enter = neue Zeile)",
-                                ),
-                        );
-                        if resp.has_focus()
-                            && ui.input(|i| {
-                                i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
-                            })
-                        {
-                            send = true;
-                        }
+                    // Button ueber den Rand schieben). with_layout in
+                    // ui.horizontal einbetten, damit das Kind-UI
+                    // hoehenbegrenzt bleibt.
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new("Senden")
+                                        .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                                )
+                                .clicked()
+                            {
+                                send = true;
+                            }
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut self.ki_input)
+                                    .desired_rows(2)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(
+                                        "Nachricht an das lokale Modell … (Enter = senden, Shift+Enter = neue Zeile)",
+                                    ),
+                            );
+                            if resp.has_focus()
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                })
+                            {
+                                send = true;
+                            }
+                        });
                     });
                     ui.add_space(4.0);
                 });
@@ -3945,31 +3949,38 @@ impl MindGridApp {
                 // Breitenreserve (available - 80) war die Zeile konstant ein
                 // paar Pixel breiter als das Panel — egui persistiert diese
                 // Ueberbreite als Panelbreite, dann springt das Resize zurueck.
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button("Neu laden")
-                        .on_hover_text("Modellliste neu laden")
-                        .clicked()
-                    {
-                        reload_models = true;
-                    }
-                    let selected = if self.config.ollama_model.is_empty() {
-                        "— Modell wählen —".to_string()
-                    } else {
-                        self.config.ollama_model.clone()
-                    };
-                    egui::ComboBox::from_id_salt("ki_sidebar_model_combo")
-                        .selected_text(selected)
-                        .width(ui.available_width())
-                        .show_ui(ui, |ui| {
-                            for m in &self.ki_models {
-                                ui.selectable_value(
-                                    &mut self.config.ollama_model,
-                                    m.clone(),
-                                    m,
-                                );
-                            }
-                        });
+                // Wichtig: das with_layout MUSS in ui.horizontal stecken —
+                // direkt im vertikalen Kontext bekäme das Kind-UI den vollen
+                // verbleibenden Height-Rect und wuerde durch die vertikale
+                // Zentrierung die ganze Resthöhe belegen (alle folgenden
+                // Inhalte inkl. ScrollArea wuerden aus dem Panel geschoben).
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("Neu laden")
+                            .on_hover_text("Modellliste neu laden")
+                            .clicked()
+                        {
+                            reload_models = true;
+                        }
+                        let selected = if self.config.ollama_model.is_empty() {
+                            "— Modell wählen —".to_string()
+                        } else {
+                            self.config.ollama_model.clone()
+                        };
+                        egui::ComboBox::from_id_salt("ki_sidebar_model_combo")
+                            .selected_text(selected)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for m in &self.ki_models {
+                                    ui.selectable_value(
+                                        &mut self.config.ollama_model,
+                                        m.clone(),
+                                        m,
+                                    );
+                                }
+                            });
+                    });
                 });
                 // Umbrechende Zeile: bei schmalem Panel werden die Buttons
                 // umgebrochen statt ueber den Panelrand hinauszuwachsen.
@@ -4006,29 +4017,34 @@ impl MindGridApp {
                         // Links-nach-rechts-Zeile die volle Breite und
                         // schiebt den Button ueber den Panelrand hinaus
                         // (Ueberbreite -> Resize springt zurueck).
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new("Senden")
-                                        .corner_radius(CornerRadius::same(RADIUS_BTN)),
-                                )
-                                .clicked()
-                            {
-                                send = true;
-                            }
-                            let resp = ui.add(
-                                egui::TextEdit::multiline(&mut self.ki_input)
-                                    .desired_rows(2)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("Nachricht … (Enter = senden, Shift+Enter = neue Zeile)"),
-                            );
-                            if resp.has_focus()
-                                && ui.input(|i| {
-                                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
-                                })
-                            {
-                                send = true;
-                            }
+                        // with_layout in ui.horizontal einbetten, damit das
+                        // Kind-UI hoehenbegrenzt bleibt (sonst belegt es die
+                        // volle Resthöhe, siehe Modell-Zeile).
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new("Senden")
+                                            .corner_radius(CornerRadius::same(RADIUS_BTN)),
+                                    )
+                                    .clicked()
+                                {
+                                    send = true;
+                                }
+                                let resp = ui.add(
+                                    egui::TextEdit::multiline(&mut self.ki_input)
+                                        .desired_rows(2)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Nachricht … (Enter = senden, Shift+Enter = neue Zeile)"),
+                                );
+                                if resp.has_focus()
+                                    && ui.input(|i| {
+                                        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                    })
+                                {
+                                    send = true;
+                                }
+                            });
                         });
                         ui.add_space(4.0);
                     });
