@@ -2,6 +2,8 @@
 
 Erstellt mit `cargo-license 0.7.0` (`cargo license --avoid-build-deps --avoid-dev-deps`) für MindGrid v1.1.11 — App und Installer, alle direkten und transitiven Abhängigkeiten.
 
+> **Nachtrag (v1.5.3+):** Mit den Features PDF-Export und Globaler Hotkey kamen die direkten Abhängigkeiten `printpdf 0.14` (Lizenz: MIT AND BSD-3-Clause) und `global-hotkey 0.11` (Lizenz: Apache-2.0 OR MIT) sowie deren transitive Abhängigkeiten hinzu. Eine erneute Prüfung mit `cargo license --avoid-build-deps --avoid-dev-deps` ergab **keine starken Copyleft-Lizenzen (GPL/AGPL)**; neu hinzu gekommen ist `azul-simplecss` unter MPL-2.0 (dateiweises Copyleft, gleiche Kategorie wie das bereits erwähnte `option-ext`) sowie über `printpdf` einige permissive Lizenzen (u. a. CDLA-Permissive-2.0, BSD-3-Clause). `r-efi` bleibt bei der MIT-Option. Der vollständige Bericht unten sollte bei Gelegenheit mit `cargo-license` neu generiert werden.
+
 **425 Crates** insgesamt. Die Verteilung ist unten nach Lizenz gruppiert; es gibt keine starken Copyleft-Lizenzen (GPL/AGPL). Details zur Einordnung: `r-efi` bietet optional LGPL-2.1 an, steht aber alternativ unter MIT/Apache-2.0 (gewählt wird hier die MIT-Option); `option-ext` und `webpki-roots` stehen unter MPL-2.0 (dateiweises Copyleft, uneingeschränkte Nutzung und Weitergabe erlaubt); `epaint_default_fonts` bündelt Schriften unter OFL-1.1 und Ubuntu-font-1.0.
 
 
