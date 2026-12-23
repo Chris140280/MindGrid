@@ -267,6 +267,14 @@ pub fn paint_symbol_icon(painter: &Painter, rect: Rect, symbol: &str, tint: Colo
         "🔍" => ('\u{e151}', Color32::from_rgb(100, 116, 139)), // search
         "⭐" => ('\u{e176}', Color32::from_rgb(251, 191, 36)), // star
         "🎯" => ('\u{e180}', Color32::from_rgb(239, 68, 68)),  // target
+        "🚀" => ('\u{e416}', Color32::from_rgb(139, 92, 246)), // sparkles
+        "📚" => ('\u{e05f}', Color32::from_rgb(16, 185, 129)), // book-open
+        "📁" => ('\u{e247}', Color32::from_rgb(245, 158, 11)), // folder-open
+        "⏰" => ('\u{e087}', Color32::from_rgb(14, 165, 233)), // clock
+        "👥" => ('\u{e1a4}', Color32::from_rgb(20, 184, 166)), // users
+        "💻" => ('\u{e20a}', Color32::from_rgb(100, 116, 139)), // square-terminal
+        "📎" => ('\u{e12d}', Color32::from_rgb(249, 115, 22)), // paperclip
+        "😊" => ('\u{e168}', Color32::from_rgb(236, 72, 153)), // smile
         _ => ('\u{e59a}', Color32::from_rgb(59, 130, 246)),    // notebook-pen
     };
     // Theme-abhängig auf Kontrast gegen den Kartengrund bringen (helles

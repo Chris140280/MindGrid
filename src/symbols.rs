@@ -59,12 +59,30 @@ impl SymbolSetId {
     }
 }
 
-/// Dateinamen der 12 Symbol-Slots — Reihenfolge identisch zu `models::SYMBOLS`.
+/// Dateinamen der 20 Symbol-Slots — Reihenfolge identisch zu `models::SYMBOLS`.
 /// (Dient als Doku/Test-Anker; die SVGs selbst werden per `include_str!` geladen.)
 #[allow(dead_code)]
-pub const SLOT_FILES: [&str; 12] = [
-    "notiz", "idee", "aufgabe", "wichtig", "dringend", "gepinnt", "termin", "chat", "bug", "suche",
-    "stern", "ziel",
+pub const SLOT_FILES: [&str; 20] = [
+    "notiz",
+    "idee",
+    "aufgabe",
+    "wichtig",
+    "dringend",
+    "gepinnt",
+    "termin",
+    "chat",
+    "bug",
+    "suche",
+    "stern",
+    "ziel",
+    "start",
+    "lernen",
+    "projekt",
+    "erinnerung",
+    "team",
+    "code",
+    "anhang",
+    "stimmung",
 ];
 
 macro_rules! include_slots {
@@ -82,6 +100,14 @@ macro_rules! include_slots {
             include_str!(concat!("../assets/symbols/", $dir, "/suche.svg")),
             include_str!(concat!("../assets/symbols/", $dir, "/stern.svg")),
             include_str!(concat!("../assets/symbols/", $dir, "/ziel.svg")),
+            include_str!(concat!("../assets/symbols/", $dir, "/start.svg")),
+            include_str!(concat!("../assets/symbols/", $dir, "/lernen.svg")),
+            include_str!(concat!("../assets/symbols/", $dir, "/projekt.svg")),
+            include_str!(concat!("../assets/symbols/", $dir, "/erinnerung.svg")),
+            include_str!(concat!("../assets/symbols/", $dir, "/team.svg")),
+            include_str!(concat!("../assets/symbols/", $dir, "/code.svg")),
+            include_str!(concat!("../assets/symbols/", $dir, "/anhang.svg")),
+            include_str!(concat!("../assets/symbols/", $dir, "/stimmung.svg")),
         ]
     };
 }

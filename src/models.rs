@@ -182,6 +182,38 @@ pub const SYMBOLS: &[SymbolDef] = &[
         icon: "🎯",
         label: "Ziel",
     },
+    SymbolDef {
+        icon: "🚀",
+        label: "Start",
+    },
+    SymbolDef {
+        icon: "📚",
+        label: "Lernen",
+    },
+    SymbolDef {
+        icon: "📁",
+        label: "Projekt",
+    },
+    SymbolDef {
+        icon: "⏰",
+        label: "Erinnerung",
+    },
+    SymbolDef {
+        icon: "👥",
+        label: "Team",
+    },
+    SymbolDef {
+        icon: "💻",
+        label: "Code",
+    },
+    SymbolDef {
+        icon: "📎",
+        label: "Anhang",
+    },
+    SymbolDef {
+        icon: "😊",
+        label: "Stimmung",
+    },
 ];
 
 /// Gibt den deutschen Monatsnamen zurück.
@@ -268,7 +300,7 @@ mod tests {
 
     #[test]
     fn symbols_are_unique_and_nonempty() {
-        assert_eq!(SYMBOLS.len(), 12);
+        assert_eq!(SYMBOLS.len(), 20);
         let mut icons: Vec<_> = SYMBOLS.iter().map(|s| s.icon).collect();
         icons.sort_unstable();
         icons.dedup();
