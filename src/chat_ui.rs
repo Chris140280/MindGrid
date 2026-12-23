@@ -131,7 +131,7 @@ impl MindGridApp {
             // starten.
             if self.chat_client.is_none() {
                 let port = self.config.chat_port;
-                let loopback: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                let loopback = SocketAddr::from(([127, 0, 0, 1], port));
                 self.chat_connect_to(loopback);
             }
             return;
@@ -142,7 +142,7 @@ impl MindGridApp {
             Ok(handle) => {
                 self.chat_server = Some(handle);
                 self.chat_state.is_hosting = true;
-                let loopback: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                let loopback = SocketAddr::from(([127, 0, 0, 1], port));
                 self.chat_connect_to(loopback);
                 self.chat_state.status = Some(format!(
                     "Host aktiv auf Port {port} — andere Clients können sich jetzt verbinden."
@@ -417,8 +417,7 @@ impl MindGridApp {
     /// Nimmt Discovery-Ergebnisse und Chat-Events vom Netz entgegen.
     pub fn chat_poll(&mut self, ctx: &egui::Context) {
         // Discovery-Ergebnis (Kurzzeit-Kanal) einsammeln.
-        if self.chat_discovery_rx.is_some() {
-            let rx = self.chat_discovery_rx.take().unwrap();
+        if let Some(rx) = self.chat_discovery_rx.take() {
             match rx.try_recv() {
                 Ok(hosts) => {
                     self.chat_state.discovering = false;

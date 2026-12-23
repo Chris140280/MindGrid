@@ -2990,6 +2990,103 @@ impl MindGridApp {
         }
     }
 
+    /// Exportiert alle Termine als iCal-Datei (.ics) über einen Speichern-Dialog.
+    fn handle_ical_export(&mut self) {
+        let Some(db) = self.db.as_ref() else {
+            self.set_status("Keine Datenbankverbindung aktiv.", true);
+            return;
+        };
+        let appointments = match db.get_appointments_between(
+            NaiveDate::from_ymd_opt(1970, 1, 1).unwrap_or(NaiveDate::MIN),
+            NaiveDate::from_ymd_opt(2999, 12, 31).unwrap_or(NaiveDate::MAX),
+        ) {
+            Ok(list) => list,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+        if appointments.is_empty() {
+            self.set_status("Keine Termine zum Exportieren vorhanden.", false);
+            return;
+        }
+        let count = appointments.len();
+        let ics = crate::ical::export_appointments_ical(&appointments);
+        let default_name = format!("MindGrid_Termine_{}.ics", Local::now().format("%Y-%m-%d"));
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("iCal-Kalender", &["ics"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        match fs::write(&path, ics) {
+            Ok(_) => self.set_status(
+                format!("{count} Termine exportiert: {}", path.display()),
+                false,
+            ),
+            Err(e) => self.set_status(format!("Export fehlgeschlagen: {e}"), true),
+        }
+    }
+
+    /// Importiert Termine aus einer iCal-Datei (.ics) in die Datenbank.
+    fn handle_ical_import(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("iCal-Kalender", &["ics"])
+            .pick_file()
+        else {
+            return;
+        };
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_status(format!("Datei konnte nicht gelesen werden: {e}"), true);
+                return;
+            }
+        };
+        let parsed = match crate::ical::parse_ical(&content) {
+            Ok(list) => list,
+            Err(e) => {
+                self.set_status(format!("iCal-Import fehlgeschlagen: {e}"), true);
+                return;
+            }
+        };
+        if parsed.is_empty() {
+            self.set_status("Keine importierbaren Termine in der Datei gefunden.", false);
+            return;
+        }
+        let Some(db) = self.db.as_mut() else {
+            self.set_status("Keine Datenbankverbindung aktiv.", true);
+            return;
+        };
+        let mut imported = 0usize;
+        let mut failed = 0usize;
+        for appt in &parsed {
+            match db.insert_appointment(
+                appt.date,
+                appt.start_time,
+                appt.end_time,
+                &appt.title,
+                &appt.details,
+            ) {
+                Ok(_) => imported += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        self.refresh_appointments();
+        if failed > 0 {
+            self.set_status(
+                format!("{imported} Termine importiert, {failed} fehlgeschlagen."),
+                true,
+            );
+        } else {
+            self.set_status(
+                format!("{imported} Termine aus {} importiert.", path.display()),
+                false,
+            );
+        }
+    }
+
     /// Exportiert eine einzelne Notiz als Markdown oder HTML über einen
     /// Speichern-Dialog (Kontextmenü der Notizkarte).
     fn handle_export_single_note(&mut self, note: &Note, format: NoteExportFormat) {
@@ -8444,6 +8541,8 @@ impl MindGridApp {
         let mut action_new_note = false;
         let mut action_new_appt_on: Option<NaiveDate> = None;
         let mut action_new_note_on: Option<NaiveDate> = None;
+        let mut action_ical_export = false;
+        let mut action_ical_import = false;
 
         egui::CentralPanel::default()
             .frame(
@@ -8499,6 +8598,18 @@ impl MindGridApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, p, UiIcon::Import, 16.5, "iCal Import", false)
+                            .on_hover_text("Termine aus einer .ics-Datei importieren")
+                            .clicked()
+                        {
+                            action_ical_import = true;
+                        }
+                        if icon_button(ui, p, UiIcon::ExportDay, 16.5, "iCal Export", false)
+                            .on_hover_text("Alle Termine als .ics-Datei exportieren")
+                            .clicked()
+                        {
+                            action_ical_export = true;
+                        }
                         if icon_button(ui, p, UiIcon::PlusNew, 16.5, "Notiz", false)
                             .on_hover_text("Neue Notiz für den ausgewählten Tag im Editor-Fenster")
                             .clicked()
@@ -8817,6 +8928,12 @@ impl MindGridApp {
         }
         if action_new_note {
             self.open_editor_window(EditorWindowTarget::Composer);
+        }
+        if action_ical_export {
+            self.handle_ical_export();
+        }
+        if action_ical_import {
+            self.handle_ical_import();
         }
         if let Some(d) = action_new_appt_on {
             self.select_date(d);

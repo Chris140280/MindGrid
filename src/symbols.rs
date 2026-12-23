@@ -120,11 +120,11 @@ pub fn slot_index(symbol: &str) -> usize {
 static ACTIVE_SET: RwLock<SymbolSetId> = RwLock::new(SymbolSetId::Modern);
 
 pub fn set_active_symbol_set(set: SymbolSetId) {
-    *ACTIVE_SET.write().unwrap() = set;
+    *ACTIVE_SET.write().unwrap_or_else(|e| e.into_inner()) = set;
 }
 
 pub fn active_symbol_set() -> SymbolSetId {
-    *ACTIVE_SET.read().unwrap()
+    *ACTIVE_SET.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Cache-Schlüssel: (Set, Slot, Farbe, Größe).
@@ -146,7 +146,7 @@ pub fn symbol_texture(
     let svg = slot_svg(set, slot)?;
     let key = (set, slot, color, px);
     let cache = TEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(tex) = cache.lock().unwrap().get(&key) {
+    if let Some(tex) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Some(tex.clone());
     }
     // `currentColor` durch die Zielfarbe ersetzen, dann mit resvg rendern.
@@ -164,7 +164,10 @@ pub fn symbol_texture(
     let img = egui::ColorImage::from_rgba_unmultiplied([px as usize, px as usize], pixmap.data());
     let name = format!("symbol_{:?}_{slot}_{:08x}_{px}", set, color.to_array()[0]);
     let tex = ctx.load_texture(name, img, TextureOptions::LINEAR);
-    cache.lock().unwrap().insert(key, tex.clone());
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, tex.clone());
     Some(tex)
 }
 
