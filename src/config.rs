@@ -315,6 +315,16 @@ pub struct AppConfig {
     /// Notiz-Vorlagen für den Composer (Platzhalter: {datum}, {zeit}).
     #[serde(default = "default_note_templates")]
     pub note_templates: Vec<NoteTemplate>,
+    /// Gespeicherte Suchen für die Volltextsuche.
+    #[serde(default)]
+    pub saved_searches: Vec<SavedSearch>,
+}
+
+/// Eine gespeicherte Suche (Anzeigename + Suchbegriff).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedSearch {
+    pub name: String,
+    pub query: String,
 }
 
 /// Eine Notiz-Vorlage (Name + Markdown-Text mit Platzhaltern).
@@ -372,6 +382,7 @@ impl Default for AppConfig {
             gdrive: GDriveConfig::default(),
             update_check: UpdateCheckMode::default(),
             note_templates: default_note_templates(),
+            saved_searches: Vec::new(),
         }
     }
 }
@@ -554,6 +565,22 @@ mod tests {
         assert_eq!(back.backup.schedule, cfg.backup.schedule);
         assert_eq!(back.backup.include_db, cfg.backup.include_db);
         assert_eq!(back.backup.include_settings, cfg.backup.include_settings);
+    }
+
+    #[test]
+    fn saved_searches_serde_roundtrip_and_default() {
+        // Alte Configs ohne das Feld müssen weiterhin ladbar sein.
+        let legacy: AppConfig = serde_json::from_str("{}").expect("Legacy-Config ladbar");
+        assert!(legacy.saved_searches.is_empty());
+
+        let mut cfg = AppConfig::default();
+        cfg.saved_searches.push(SavedSearch {
+            name: "Offene Projekte".to_string(),
+            query: "projekt".to_string(),
+        });
+        let json = serde_json::to_string(&cfg).expect("Serialisierung fehlgeschlagen");
+        let back: AppConfig = serde_json::from_str(&json).expect("Deserialisierung fehlgeschlagen");
+        assert_eq!(back.saved_searches, cfg.saved_searches);
     }
 
     #[test]

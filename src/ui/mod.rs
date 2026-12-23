@@ -15,7 +15,8 @@ use crate::chat_ui::ChatState;
 use crate::code_editor::{self, CodeColors};
 use crate::command_palette::{CommandPalette, PaletteGroup, PaletteItem, PaletteSelection};
 use crate::config::{
-    config_file_path, AppConfig, BackupSchedule, OverviewSort, SearchSort, UpdateCheckMode,
+    config_file_path, AppConfig, BackupSchedule, OverviewSort, SavedSearch, SearchSort,
+    UpdateCheckMode,
 };
 use crate::db::NoteDb;
 use crate::gdrive::{GDriveTokens, RemoteFile};
@@ -82,6 +83,9 @@ pub struct MindGridApp {
     search_query: String,
     symbol_filter: Option<String>,
     search_results: Vec<Note>,
+    // Gespeicherte Suchen
+    saved_searches_open: bool,
+    saved_search_name: String,
 
     // „An diesem Tag“: Notizen aus vergangenen Jahren zum ausgewählten Datum
     on_this_day: Vec<Note>,
@@ -426,6 +430,8 @@ impl MindGridApp {
             search_query: String::new(),
             symbol_filter: None,
             search_results: Vec::new(),
+            saved_searches_open: false,
+            saved_search_name: String::new(),
             on_this_day: Vec::new(),
             active_tag: None,
             tag_cloud: Vec::new(),
@@ -3090,6 +3096,125 @@ impl MindGridApp {
         }
     }
 
+    /// Rendert das Fenster für gespeicherte Suchen: aktuelle Suche unter
+    /// einem Namen ablegen, gespeicherte Suchen laden und löschen.
+    fn render_saved_searches_window(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        if !self.saved_searches_open {
+            return;
+        }
+        let mut open = true;
+        let mut load_query: Option<String> = None;
+        let mut delete_idx: Option<usize> = None;
+        let mut save_clicked = false;
+        egui::Window::new(RichText::new("Gespeicherte Suchen").strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(400.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Name:").size(12.5));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.saved_search_name)
+                            .hint_text("z. B. Offene Projekte")
+                            .desired_width(140.0),
+                    );
+                    let can_save = !self.saved_search_name.trim().is_empty()
+                        && !self.search_query.trim().is_empty();
+                    if ui
+                        .add_enabled(
+                            can_save,
+                            egui::Button::new(RichText::new("Aktuelle Suche speichern").size(12.5)),
+                        )
+                        .on_hover_text("Speichert den aktuellen Suchbegriff unter diesem Namen")
+                        .clicked()
+                    {
+                        save_clicked = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+                if self.config.saved_searches.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Noch keine Suchen gespeichert — Suchbegriff oben eingeben "
+                                .to_string()
+                                + "und einen Namen vergeben.",
+                        )
+                        .size(12.5)
+                        .color(p.text_muted),
+                    );
+                }
+                for (idx, s) in self.config.saved_searches.clone().iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(
+                                RichText::new(s.name.clone()).size(12.5).strong(),
+                            ))
+                            .on_hover_text(format!("Suchen nach: {}", s.query))
+                            .clicked()
+                        {
+                            load_query = Some(s.query.clone());
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(s.query.clone())
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            )
+                            .truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if icon_only_button(
+                                ui,
+                                p,
+                                UiIcon::Delete,
+                                13.0,
+                                Vec2::splat(22.0),
+                                Some(p.text_muted),
+                                p.bg_hover,
+                                "Gespeicherte Suche löschen",
+                            )
+                            .clicked()
+                            {
+                                delete_idx = Some(idx);
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                }
+            });
+        if let Some(q) = load_query {
+            self.search_query = q;
+            self.active_tag = None;
+            self.symbol_filter = None;
+            self.refresh_search_results();
+        }
+        if let Some(idx) = delete_idx {
+            self.config.saved_searches.remove(idx);
+            self.save_config_with_status();
+        }
+        if save_clicked {
+            let name = self.saved_search_name.trim().to_string();
+            let query = self.search_query.trim().to_string();
+            // Gleiche Namen überschreiben statt duplizieren.
+            if let Some(existing) = self
+                .config
+                .saved_searches
+                .iter_mut()
+                .find(|s| s.name == name)
+            {
+                existing.query = query;
+            } else {
+                self.config.saved_searches.push(SavedSearch { name, query });
+            }
+            self.saved_search_name.clear();
+            self.save_config_with_status();
+        }
+        self.saved_searches_open = open;
+    }
+
     /// Rendert das Wissensgraph-Fenster (Force-directed Graph der
     /// [[Wikilink]]-Verknüpfungen zwischen Artikeln und Notizen).
     fn render_graph_window(&mut self, ctx: &egui::Context, p: &ThemePalette) {
@@ -5477,6 +5602,20 @@ impl MindGridApp {
                                             self.search_refresh_pending = true;
                                             self.search_last_input = Instant::now();
                                             ctx.request_repaint_after(Duration::from_millis(300));
+                                        }
+                                        if icon_only_button(
+                                            ui,
+                                            p,
+                                            UiIcon::Save,
+                                            13.0,
+                                            Vec2::splat(22.0),
+                                            Some(p.text_muted),
+                                            p.bg_hover,
+                                            "Gespeicherte Suchen",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.saved_searches_open = true;
                                         }
                                     });
                                 });
@@ -10829,6 +10968,7 @@ impl eframe::App for MindGridApp {
         self.render_history_window(ctx, &p);
         self.render_graph_window(ctx, &p);
         self.render_lansync_window(ctx, &p);
+        self.render_saved_searches_window(ctx, &p);
         self.render_drop_hint(ctx, &p);
     }
 
