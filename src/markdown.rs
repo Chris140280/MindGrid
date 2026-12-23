@@ -61,6 +61,39 @@ pub fn export_note_to_html(note: &Note) -> String {
     )
 }
 
+/// Exportiert alle Notizen eines Tages als HTML-Seite.
+pub fn export_day_to_html(date: NaiveDate, notes: &[Note]) -> String {
+    fn esc(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+    let weekday = german_weekday_name(date.weekday());
+    let date_de = date.format("%d.%m.%Y").to_string();
+    let mut body = String::new();
+    for note in notes {
+        let author = if note.author.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", esc(&note.author))
+        };
+        body.push_str(&format!(
+            "<div class=\"note\">\n<div class=\"meta\">{} {}{}</div>\n<div class=\"content\">{}</div>\n</div>\n",
+            note.note_time.format("%H:%M"),
+            esc(&note.symbol),
+            author,
+            esc(note.content.trim())
+        ));
+    }
+    if body.is_empty() {
+        body.push_str("<p><em>Keine Notizen an diesem Tag.</em></p>\n");
+    }
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"de\">\n<head>\n<meta charset=\"utf-8\">\n<title>MindGrid – {date_de}</title>\n<style>\nbody {{ font-family: 'Segoe UI', sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; color: #1a1a1a; line-height: 1.6; }}\nh1 {{ font-size: 20px; color: #555; }}\n.note {{ margin-bottom: 28px; }}\n.meta {{ color: #777; font-size: 14px; margin-bottom: 6px; }}\n.content {{ white-space: pre-wrap; }}\n</style>\n</head>\n<body>\n<h1>Notizen vom {date_de} ({weekday})</h1>\n{body}</body>\n</html>\n"
+    )
+}
+
 /// Kern der Tagesexport-Formatierung, funktioniert mit geliehenen Notizen.
 fn write_day_markdown(date: NaiveDate, notes: &[&Note]) -> String {
     let mut out = String::new();
@@ -1329,5 +1362,34 @@ Tagesnotiz.
         let parsed_none = import_markdown("## 13:00 📌\n\nOhne Autor.", d, t);
         assert_eq!(parsed_none[0].author, "");
         assert_eq!(parsed_none[0].body, "Ohne Autor.");
+    }
+
+    #[test]
+    fn test_export_day_to_html_escapes_and_lists_notes() {
+        let d = NaiveDate::from_ymd_opt(2024, 3, 15).unwrap();
+        let t = NaiveTime::from_hms_opt(9, 30, 0).unwrap();
+        let note = Note {
+            id: 1,
+            note_date: d,
+            note_time: t,
+            symbol: "📝".into(),
+            content: "Text mit <b>HTML</b> & \"Quotes\"".into(),
+            author: "Ada".into(),
+            code_language: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let html = export_day_to_html(d, &[note]);
+        assert!(html.contains("<html lang=\"de\">"));
+        assert!(html.contains("15.03.2024"));
+        assert!(html.contains("09:30"));
+        assert!(html.contains("Ada"));
+        // HTML-Sonderzeichen müssen escaped sein.
+        assert!(html.contains("&lt;b&gt;HTML&lt;/b&gt; &amp; &quot;Quotes&quot;"));
+        assert!(!html.contains("<b>HTML</b>"));
+
+        // Leerer Tag bekommt einen Hinweis statt leerer Seite.
+        let empty = export_day_to_html(d, &[]);
+        assert!(empty.contains("Keine Notizen"));
     }
 }

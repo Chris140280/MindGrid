@@ -26,8 +26,9 @@ use crate::input_parse;
 use crate::knowledgegraph::{GraphAction, KnowledgeGraph};
 use crate::lansync::{SyncEvent, DEFAULT_SYNC_PORT};
 use crate::markdown::{
-    export_all_to_markdown, export_day_to_markdown, export_note_to_html, export_note_to_markdown,
-    export_notes_to_zip_bytes, import_markdown, import_markdown_zip, ImportedNote,
+    export_all_to_markdown, export_day_to_html, export_day_to_markdown, export_note_to_html,
+    export_note_to_markdown, export_notes_to_zip_bytes, import_markdown, import_markdown_zip,
+    ImportedNote,
 };
 use crate::models::{
     german_month_name, german_weekday_name, Appointment, Article, ArticleSummary, Attachment,
@@ -376,6 +377,7 @@ enum PasteTarget {
 enum NoteExportFormat {
     Markdown,
     Html,
+    Pdf,
 }
 
 impl MindGridApp {
@@ -2990,6 +2992,45 @@ impl MindGridApp {
         }
     }
 
+    /// Exportiert die Notizen des ausgewählten Tages als HTML-Seite.
+    fn handle_export_day_html(&mut self) {
+        let default_name = format!("MindGrid_{}.html", self.selected_date.format("%Y-%m-%d"));
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("HTML", &["html"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let html = export_day_to_html(self.selected_date, &self.day_notes);
+        match fs::write(&path, html) {
+            Ok(_) => self.set_status(format!("Exportiert: {}", path.display()), false),
+            Err(e) => self.set_status(format!("Export fehlgeschlagen: {e}"), true),
+        }
+    }
+
+    /// Exportiert die Notizen des ausgewählten Tages als PDF-Dokument.
+    fn handle_export_day_pdf(&mut self) {
+        let default_name = format!("MindGrid_{}.pdf", self.selected_date.format("%Y-%m-%d"));
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let title = format!(
+            "MindGrid – Notizen vom {} ({})",
+            self.selected_date.format("%d.%m.%Y"),
+            german_weekday_name(self.selected_date.weekday())
+        );
+        let bytes = crate::pdf_export::export_notes_to_pdf(&title, &self.day_notes);
+        match fs::write(&path, bytes) {
+            Ok(_) => self.set_status(format!("Exportiert: {}", path.display()), false),
+            Err(e) => self.set_status(format!("Export fehlgeschlagen: {e}"), true),
+        }
+    }
+
     /// Exportiert alle Termine als iCal-Datei (.ics) über einen Speichern-Dialog.
     fn handle_ical_export(&mut self) {
         let Some(db) = self.db.as_ref() else {
@@ -3090,9 +3131,20 @@ impl MindGridApp {
     /// Exportiert eine einzelne Notiz als Markdown oder HTML über einen
     /// Speichern-Dialog (Kontextmenü der Notizkarte).
     fn handle_export_single_note(&mut self, note: &Note, format: NoteExportFormat) {
-        let (ext, filter, data) = match format {
-            NoteExportFormat::Markdown => ("md", "Markdown-Datei", export_note_to_markdown(note)),
-            NoteExportFormat::Html => ("html", "HTML-Datei", export_note_to_html(note)),
+        let (ext, filter, data): (&str, &str, Vec<u8>) = match format {
+            NoteExportFormat::Markdown => (
+                "md",
+                "Markdown-Datei",
+                export_note_to_markdown(note).into_bytes(),
+            ),
+            NoteExportFormat::Html => {
+                ("html", "HTML-Datei", export_note_to_html(note).into_bytes())
+            }
+            NoteExportFormat::Pdf => (
+                "pdf",
+                "PDF-Datei",
+                crate::pdf_export::export_note_to_pdf(note),
+            ),
         };
         let default_name = format!(
             "Notiz_{}_{}.{ext}",
@@ -7272,6 +7324,26 @@ impl MindGridApp {
                                     if custom_icon_button(
                                         ui,
                                         p,
+                                        UiIcon::Document,
+                                        16.0,
+                                        None,
+                                        "Als PDF exportieren (.pdf)",
+                                        Color32::TRANSPARENT,
+                                        p.bg_hover,
+                                        Stroke::NONE,
+                                        Stroke::NONE,
+                                        p.text_primary,
+                                        8,
+                                    )
+                                    .clicked()
+                                    {
+                                        action_export_note =
+                                            Some((note.clone(), NoteExportFormat::Pdf));
+                                        ui.close_menu();
+                                    }
+                                    if custom_icon_button(
+                                        ui,
+                                        p,
                                         UiIcon::Clock,
                                         16.0,
                                         None,
@@ -10280,6 +10352,22 @@ impl MindGridApp {
                                 .clicked()
                             {
                                 self.handle_export_day();
+                            }
+                            if icon_button(ui, p, UiIcon::ExportDay, 17.0, "Tag .html", false)
+                                .on_hover_text(
+                                    "Notizen des ausgewählten Tages als HTML-Seite exportieren",
+                                )
+                                .clicked()
+                            {
+                                self.handle_export_day_html();
+                            }
+                            if icon_button(ui, p, UiIcon::ExportDay, 17.0, "Tag .pdf", false)
+                                .on_hover_text(
+                                    "Notizen des ausgewählten Tages als PDF-Dokument exportieren",
+                                )
+                                .clicked()
+                            {
+                                self.handle_export_day_pdf();
                             }
                             if icon_button(ui, p, UiIcon::ExportAll, 17.0, "Alle .md", false)
                                 .on_hover_text(

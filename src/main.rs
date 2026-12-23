@@ -19,6 +19,7 @@ mod markdown;
 mod mindmap;
 mod models;
 mod ollama;
+mod pdf_export;
 #[cfg(test)]
 mod repro_tests;
 mod symbols;

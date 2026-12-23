@@ -27,6 +27,7 @@ portable-pty = "0.8"
 resvg = "0.45"
 usvg = "0.45"
 tiny-skia = "0.11"
+printpdf = "0.14"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8.1"
