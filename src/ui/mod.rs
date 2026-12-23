@@ -88,6 +88,10 @@ pub struct MindGridApp {
     saved_searches_open: bool,
     saved_search_name: String,
 
+    // Globaler Schnell-Notiz-Hotkey (Win+Shift+N)
+    _quick_note_hotkey: Option<crate::hotkey::QuickNoteHotkey>,
+    hotkey_init_error: Option<String>,
+
     // „An diesem Tag“: Notizen aus vergangenen Jahren zum ausgewählten Datum
     on_this_day: Vec<Note>,
 
@@ -383,6 +387,7 @@ enum NoteExportFormat {
 impl MindGridApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         cleanup_stale_attachment_temp_dirs();
+        let mut hotkey_init_error: Option<String> = None;
         let config = AppConfig::load();
         let today = Local::now().date_naive();
         let now_time = Local::now().time();
@@ -434,6 +439,14 @@ impl MindGridApp {
             search_results: Vec::new(),
             saved_searches_open: false,
             saved_search_name: String::new(),
+            _quick_note_hotkey: match crate::hotkey::QuickNoteHotkey::register() {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    hotkey_init_error = Some(e);
+                    None
+                }
+            },
+            hotkey_init_error,
             on_this_day: Vec::new(),
             active_tag: None,
             tag_cloud: Vec::new(),
@@ -11103,6 +11116,14 @@ Die jeweiligen Lizenztexte liegen den Bibliotheken in den CRATE-Ordnern von Carg
 
 impl eframe::App for MindGridApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Globaler Hotkey: Fenster fokussieren und Schnell-Notiz öffnen.
+        if crate::hotkey::quick_note_hotkey_pressed() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.open_editor_window(EditorWindowTarget::Composer);
+        }
+        if let Some(e) = self.hotkey_init_error.take() {
+            self.set_status(e, true);
+        }
         self.check_periodic_sync(ctx);
         self.check_scheduled_backup();
         self.check_due_reminders();

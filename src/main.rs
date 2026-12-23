@@ -10,6 +10,7 @@ mod db;
 mod diff;
 mod gdrive;
 mod gdrive_ui;
+mod hotkey;
 mod ical;
 mod icons;
 mod input_parse;
