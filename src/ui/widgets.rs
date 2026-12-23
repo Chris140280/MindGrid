@@ -612,3 +612,49 @@ pub(crate) fn small_toolbar_button(
             .corner_radius(CornerRadius::same(6)),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn month_end_handles_leap_years_and_year_boundary() {
+        assert_eq!(
+            month_end(2024, 2),
+            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
+        );
+        assert_eq!(
+            month_end(2023, 2),
+            NaiveDate::from_ymd_opt(2023, 2, 28).unwrap()
+        );
+        assert_eq!(
+            month_end(2024, 12),
+            NaiveDate::from_ymd_opt(2024, 12, 31).unwrap()
+        );
+        assert_eq!(
+            month_end(2024, 4),
+            NaiveDate::from_ymd_opt(2024, 4, 30).unwrap()
+        );
+    }
+
+    #[test]
+    fn symbol_label_known_and_unknown() {
+        assert_eq!(symbol_label(SYMBOLS[0].icon), SYMBOLS[0].label);
+        assert_eq!(symbol_label("gibt-es-nicht"), "Notiz");
+    }
+
+    #[test]
+    fn with_alpha_color_sets_alpha() {
+        // Color32 speichert vormultipliziertes Alpha; bei vollem Alpha
+        // bleiben die RGB-Werte exakt erhalten.
+        let opaque = with_alpha_color(Color32::from_rgb(10, 20, 30), 255);
+        assert_eq!(opaque.r(), 10);
+        assert_eq!(opaque.g(), 20);
+        assert_eq!(opaque.b(), 30);
+        assert_eq!(opaque.a(), 255);
+        // Entspricht exakt der egui-Semantik fuer unmultippliziertes RGBA.
+        let c = with_alpha_color(Color32::from_rgb(10, 20, 30), 128);
+        assert_eq!(c, Color32::from_rgba_unmultiplied(10, 20, 30, 128));
+        assert_eq!(c.a(), 128);
+    }
+}

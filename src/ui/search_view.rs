@@ -178,3 +178,146 @@ pub(crate) fn symbol_order(symbol: &str) -> usize {
         .position(|s| s.icon == symbol)
         .unwrap_or(usize::MAX)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{NaiveDate, NaiveTime};
+
+    fn note(id: i64, date: &str, time: &str, symbol: &str, content: &str, author: &str) -> Note {
+        Note {
+            id,
+            note_date: NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
+            note_time: NaiveTime::parse_from_str(time, "%H:%M").unwrap(),
+            symbol: symbol.to_string(),
+            content: content.to_string(),
+            code_language: String::new(),
+            author: author.to_string(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn snippet_short_line_returned_unchanged() {
+        assert_eq!(
+            build_search_snippet("kurze Zeile", "such", 100),
+            "kurze Zeile"
+        );
+    }
+
+    #[test]
+    fn snippet_long_line_without_term_truncates_from_start() {
+        let line = "a".repeat(50);
+        let s = build_search_snippet(&line, "", 10);
+        assert_eq!(s, format!("{}…", "a".repeat(10)));
+    }
+
+    #[test]
+    fn snippet_centers_around_first_term_occurrence() {
+        let line = format!("{}TREFFER{}", "a".repeat(30), "b".repeat(30));
+        let s = build_search_snippet(&line, "treffer", 10);
+        // 10 Zeichen Kontext vor dem Treffer, mit Ellipsen an beiden Enden.
+        assert_eq!(s, format!("…{}…", "a".repeat(10)));
+    }
+
+    #[test]
+    fn snippet_term_not_found_truncates_from_start() {
+        let line = "x".repeat(50);
+        let s = build_search_snippet(&line, "nix", 10);
+        assert_eq!(s, format!("{}…", "x".repeat(10)));
+    }
+
+    #[test]
+    fn case_insensitive_range_basic_match() {
+        let (s, e) = find_case_insensitive_range("Hallo Welt", "welt").unwrap();
+        assert_eq!(&"Hallo Welt"[s..e], "Welt");
+    }
+
+    #[test]
+    fn case_insensitive_range_umlauts() {
+        let hay = "Äpfel und Birnen";
+        let (s, e) = find_case_insensitive_range(hay, "ÄPFEL").unwrap();
+        assert_eq!(&hay[s..e], "Äpfel");
+    }
+
+    #[test]
+    fn case_insensitive_range_no_match_and_empty_needle() {
+        assert!(find_case_insensitive_range("Hallo", "xyz").is_none());
+        assert!(find_case_insensitive_range("Hallo", "").is_none());
+    }
+
+    #[test]
+    fn case_insensitive_range_offsets_stay_on_char_boundaries() {
+        // 'İ' expandiert beim Lowercasing zu zwei Zeichen; die Offsets
+        // muessen trotzdem auf UTF-8-Grenzen des Originals liegen.
+        let hay = "İstanbul";
+        let (s, e) = find_case_insensitive_range(hay, "i").unwrap();
+        assert_eq!(&hay[s..e], "İ");
+    }
+
+    #[test]
+    fn sort_date_desc_and_asc() {
+        let mut notes = vec![
+            note(1, "2024-01-01", "09:00", "", "a", "x"),
+            note(2, "2024-03-01", "09:00", "", "b", "x"),
+            note(3, "2024-02-01", "09:00", "", "c", "x"),
+        ];
+        sort_search_results(&mut notes, SearchSort::DateDesc);
+        assert_eq!(
+            notes.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
+        sort_search_results(&mut notes, SearchSort::DateAsc);
+        assert_eq!(
+            notes.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+    }
+
+    #[test]
+    fn sort_content_az_ignores_case() {
+        let mut notes = vec![
+            note(1, "2024-01-01", "09:00", "", "banana", "x"),
+            note(2, "2024-01-01", "09:00", "", "Apple", "x"),
+            note(3, "2024-01-01", "09:00", "", "cherry", "x"),
+        ];
+        sort_search_results(&mut notes, SearchSort::ContentAZ);
+        assert_eq!(
+            notes.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![2, 1, 3]
+        );
+    }
+
+    #[test]
+    fn sort_symbol_uses_symbol_order_and_unknown_last() {
+        let first = SYMBOLS[0].icon;
+        let second = SYMBOLS[1].icon;
+        let mut notes = vec![
+            note(1, "2024-01-01", "09:00", second, "a", "x"),
+            note(2, "2024-01-01", "09:00", "unbekannt", "b", "x"),
+            note(3, "2024-01-01", "09:00", first, "c", "x"),
+        ];
+        sort_search_results(&mut notes, SearchSort::Symbol);
+        assert_eq!(
+            notes.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+    }
+
+    #[test]
+    fn sort_author_az_ignores_case() {
+        let mut notes = vec![
+            note(1, "2024-01-01", "09:00", "", "a", "zeta"),
+            note(2, "2024-01-01", "09:00", "", "b", "Alpha"),
+        ];
+        sort_search_results(&mut notes, SearchSort::AuthorAZ);
+        assert_eq!(notes.iter().map(|n| n.id).collect::<Vec<_>>(), vec![2, 1]);
+    }
+
+    #[test]
+    fn symbol_order_known_and_unknown() {
+        assert_eq!(symbol_order(SYMBOLS[0].icon), 0);
+        assert_eq!(symbol_order("gibt-es-nicht"), usize::MAX);
+    }
+}

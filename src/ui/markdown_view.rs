@@ -693,14 +693,17 @@ pub(crate) fn strip_attachment_ref(content: &str, attachment_id: i64) -> String 
     while let Some(pos) = rest.find(&needle) {
         let before = &rest[..pos];
         // Nur die Klammer entfernen, die tatsaechlich zum Muster
-        // `[name](attachment:N)` gehoert: zwischen `[` und `(attachment:`
-        // darf kein weiteres `[` oder `]` liegen. Andernfalls wuerde ein
-        // Freitext-Klammer-Paar wie `Siehe [Kapitel 1] ... (attachment:5)`
-        // den gesamten Artikelinhalt dazwischen abschneiden.
-        match before
-            .rfind('[')
-            .filter(|&o| !before[o + 1..].contains('[') && !before[o + 1..].contains(']'))
-        {
+        // `[name](attachment:N)` gehoert: `before` muss mit `]` enden und
+        // zwischen `[` und diesem abschließenden `]` darf kein weiteres
+        // `[` oder `]` liegen (analog zu find_attachment_ref, das die `](`
+        // bereits abschneidet). Andernfalls wuerde ein Freitext-Klammer-Paar
+        // wie `Siehe [Kapitel 1] ... (attachment:5)` den gesamten
+        // Artikelinhalt dazwischen abschneiden.
+        match before.rfind('[').filter(|&o| {
+            before.ends_with(']')
+                && !before[o + 1..before.len() - 1].contains('[')
+                && !before[o + 1..before.len() - 1].contains(']')
+        }) {
             Some(open) => {
                 // "!"-Präfix von Bildern mitsamt Klammer entfernen.
                 let cut = if open > 0 && before.as_bytes()[open - 1] == b'!' {
@@ -913,3 +916,139 @@ pub(crate) const WIKI_FONTS: &[&str] = &[
 ];
 
 pub(crate) const WIKI_SIZES: &[f32] = &[10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 36.0];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wikilinks_extracted_deduplicated_and_trimmed() {
+        assert_eq!(
+            extract_wikilinks(" Siehe [[Artikel A]] und [[Artikel B]] sowie [[Artikel A]] "),
+            vec!["Artikel A".to_string(), "Artikel B".to_string()]
+        );
+    }
+
+    #[test]
+    fn wikilinks_skip_empty_and_unclosed() {
+        assert!(extract_wikilinks("[[]] und [[offen").is_empty());
+        assert!(extract_wikilinks("kein Link").is_empty());
+    }
+
+    #[test]
+    fn table_row_parsing() {
+        assert_eq!(
+            parse_table_row("| a | b |"),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(
+            parse_table_row("|a|b|"),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert!(parse_table_row("keine Tabelle").is_none());
+        assert!(parse_table_row("| offen").is_none());
+    }
+
+    #[test]
+    fn table_separator_detection() {
+        assert!(is_table_separator(&["---".to_string(), ":--".to_string()]));
+        assert!(is_table_separator(&["-".to_string()]));
+        assert!(!is_table_separator(&["abc".to_string()]));
+        assert!(!is_table_separator(&[]));
+        assert!(!is_table_separator(&["".to_string()]));
+    }
+
+    #[test]
+    fn strip_attachment_ref_removes_image_ref() {
+        // Regression: Der Filter pruefte frueher inkl. der schließenden `]`,
+        // wodurch kanonische Refs nie entfernt wurden.
+        let content = "Artikeltext\n![bild.png](attachment:5)\nAbsatz";
+        assert_eq!(strip_attachment_ref(content, 5), "Artikeltext\nAbsatz");
+    }
+
+    #[test]
+    fn strip_attachment_ref_removes_document_ref() {
+        let content = "Siehe [dok.pdf](attachment:7) für Details";
+        assert_eq!(strip_attachment_ref(content, 7), "Siehe  für Details");
+    }
+
+    #[test]
+    fn strip_attachment_ref_keeps_free_text() {
+        // Freitext mit Marker: Der Text zwischen den Klammern darf nicht
+        // abgeschnitten werden; nur der Marker selbst wird entfernt.
+        let content = "Siehe [Kapitel 1] im Handbuch (attachment:5) nachlesen";
+        assert_eq!(
+            strip_attachment_ref(content, 5),
+            "Siehe [Kapitel 1] im Handbuch  nachlesen"
+        );
+    }
+
+    #[test]
+    fn strip_attachment_ref_ignores_other_ids() {
+        let content = "![a](attachment:5) und ![b](attachment:6)";
+        assert_eq!(strip_attachment_ref(content, 5), " und ![b](attachment:6)");
+    }
+
+    #[test]
+    fn font_span_found_with_positions() {
+        let text = "A {{f:Arial|s:20}}B{{/f}} C";
+        let (open, spec, open_end, close_start, close_end) = find_font_span(text).unwrap();
+        assert_eq!(&text[open..open_end], "{{f:Arial|s:20}}");
+        assert_eq!(spec, "f:Arial|s:20");
+        assert_eq!(&text[close_start..close_end], "{{/f}}");
+        assert_eq!(&text[open_end..close_start], "B");
+    }
+
+    #[test]
+    fn font_span_rejects_invalid_specs() {
+        assert!(find_font_span("{{x:1}}B{{/f}}").is_none());
+        assert!(find_font_span("{{f:Arial}}B ohne Ende").is_none());
+        assert!(find_font_span("normaler Text").is_none());
+    }
+
+    #[test]
+    fn font_span_format_applies_known_font_and_size() {
+        let (family, size) = font_span_format("f:arial|s:20", 14.0);
+        assert_eq!(family, egui::FontFamily::Name("Arial".into()));
+        assert_eq!(size, 20.0);
+    }
+
+    #[test]
+    fn font_span_format_falls_back_for_unknown_font_and_bad_size() {
+        let (family, size) = font_span_format("f:GibtEsNicht|s:5000", 14.0);
+        assert_eq!(family, egui::FontFamily::Proportional);
+        assert_eq!(size, 14.0);
+        // Size außerhalb 6..=96 wird ignoriert.
+        let (_, size) = font_span_format("s:5", 14.0);
+        assert_eq!(size, 14.0);
+    }
+
+    #[test]
+    fn parse_attachment_image_accepts_only_pure_image_ref() {
+        assert_eq!(
+            parse_attachment_image("![bild](attachment:5)"),
+            Some(("bild".to_string(), 5))
+        );
+        // Dokument-Ref ist kein Bild.
+        assert!(parse_attachment_image("[dok](attachment:7)").is_none());
+        // Ref mitten im Text ist kein reines Bild-Ref.
+        assert!(parse_attachment_image("vor ![bild](attachment:5)").is_none());
+        assert!(parse_attachment_image("normaler Text").is_none());
+    }
+
+    #[test]
+    fn preview_toggle_key_is_deterministic_and_distinct() {
+        assert_eq!(
+            preview_toggle_key("note", 42),
+            preview_toggle_key("note", 42)
+        );
+        assert_ne!(
+            preview_toggle_key("note", 42),
+            preview_toggle_key("note", 43)
+        );
+        assert_ne!(
+            preview_toggle_key("note", 42),
+            preview_toggle_key("article", 42)
+        );
+    }
+}

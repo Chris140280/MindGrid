@@ -382,3 +382,24 @@ pub(crate) fn render_document_chip(
             });
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_size_uses_bytes_kb_and_mb() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1_048_576), "1.0 MB");
+        assert_eq!(format_size(2_621_440), "2.5 MB");
+    }
+
+    #[test]
+    fn image_size_label_rounds_dimensions() {
+        assert_eq!(image_size_label(&egui::Vec2::new(100.4, 50.6)), "100×51 px");
+        assert_eq!(image_size_label(&egui::Vec2::new(0.0, 0.0)), "0×0 px");
+    }
+}
