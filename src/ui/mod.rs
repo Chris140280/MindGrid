@@ -4749,6 +4749,84 @@ impl MindGridApp {
             ui.add(egui::TextEdit::singleline(&mut self.config.ollama_url).desired_width(240.0));
         });
         ui.add_space(8.0);
+
+        // Installations-Anleitung mit Terminal-Befehl (aufklappbar).
+        egui::CollapsingHeader::new(
+            RichText::new("Anleitung: Ollama herunterladen und installieren")
+                .size(13.0)
+                .strong()
+                .color(p.text_primary),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("1. Terminal öffnen (Win + R, „cmd“ eingeben, Enter drücken).")
+                    .size(12.0)
+                    .color(p.text_primary),
+            );
+            ui.label(
+                RichText::new("2. Den folgenden Befehl im Terminal ausführen:")
+                    .size(12.0)
+                    .color(p.text_primary),
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.monospace("winget install Ollama.Ollama");
+                if ui.small_button("Kopieren").clicked() {
+                    ui.ctx()
+                        .copy_text("winget install Ollama.Ollama".to_string());
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "3. Installation abwarten, danach hier auf „Erneut prüfen“ klicken \
+                     und bei Bedarf „Ollama starten“ wählen.",
+                )
+                .size(12.0)
+                .color(p.text_primary),
+            );
+            ui.label(
+                RichText::new(
+                    "Alternativ: Installer von https://ollama.com/download/windows \
+                     herunterladen und ausführen.",
+                )
+                .size(12.0)
+                .color(p.text_muted),
+            );
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Modell llama3.2:3b installieren (nach der Ollama-Installation):")
+                    .size(12.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.label(
+                RichText::new("4. Den folgenden Befehl im Terminal ausführen:")
+                    .size(12.0)
+                    .color(p.text_primary),
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.monospace("ollama pull llama3.2:3b");
+                if ui.small_button("Kopieren").clicked() {
+                    ui.ctx().copy_text("ollama pull llama3.2:3b".to_string());
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "5. Danach erscheint das Modell unter „Installierte Modelle“ — \
+                     dort bei Bedarf mit „Als Standard“ auswählen.",
+                )
+                .size(12.0)
+                .color(p.text_primary),
+            );
+        });
+
+        ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
 
