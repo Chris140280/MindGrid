@@ -1,0 +1,12 @@
+Package: mindgrid
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: amd64
+Depends: libgl1, libx11-6, libxcb1, libxkbcommon0
+Maintainer: CHFDev (Christian Franke) <https://github.com/Chris140280/MindGrid>
+Homepage: https://github.com/Chris140280/MindGrid
+Description: MindGrid – modernes Open-Source-Notizprogramm
+ Tägliche Notizen mit Datums-Hierarchie, Theming, Symbolen,
+ Markdown-Import/Export, Wiki, Kalender, lokalem KI-Chat (Ollama),
+ Team-Chat im LAN und Netzlaufwerk-SQLite-Datenbank.

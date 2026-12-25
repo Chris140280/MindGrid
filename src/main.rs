@@ -1,4 +1,7 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 mod backup;
 mod chat;
@@ -37,14 +40,44 @@ use eframe::egui;
 use std::fs;
 use ui::MindGridApp;
 
-fn configure_windows_fonts(ctx: &egui::Context) {
+/// Name der Basis-UI-Schrift (plattformabhängig).
+#[cfg(windows)]
+const BASE_FONT: &str = "segoe_ui";
+#[cfg(not(windows))]
+const BASE_FONT: &str = "dejavu_sans";
+
+/// Fallback-Schriften für Umlaute/Symbole (plattformabhängig).
+#[cfg(windows)]
+const FALLBACK_FONTS: [&str; 2] = ["segoe_emoji", "segoe_symbol"];
+#[cfg(not(windows))]
+const FALLBACK_FONTS: [&str; 2] = ["liberation_sans", "dejavu_sans_mono"];
+
+fn configure_platform_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    // Load native Windows 11 UI + Emoji + Symbol fonts so German umlauts and note symbols render crisply.
+    // Native System-Schriften laden, damit deutsche Umlaute und Notiz-Symbole
+    // sauber rendern. Unter Linux gängige DejaVu/Liberation-Pfade; fehlende
+    // Dateien werden still übersprungen (egui-Defaults greifen dann).
+    #[cfg(windows)]
     let font_candidates = [
         ("segoe_ui", r"C:\Windows\Fonts\segoeui.ttf"),
         ("segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
         ("segoe_symbol", r"C:\Windows\Fonts\seguisym.ttf"),
+    ];
+    #[cfg(not(windows))]
+    let font_candidates = [
+        (
+            "dejavu_sans",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ),
+        (
+            "dejavu_sans_mono",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ),
+        (
+            "liberation_sans",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ),
     ];
 
     let mut prop_idx = 0usize;
@@ -64,8 +97,10 @@ fn configure_windows_fonts(ctx: &egui::Context) {
     }
 
     // Benannte Schriftarten für die Wiki-Textgestaltung (Schriftart-Auswahl).
-    // Jede Familie enthält die Windows-Schrift + Segoe-Fallbacks, damit
-    // Umlaute und Symbole in jeder Schriftart darstellbar bleiben.
+    // Jede Familie enthält die System-Schrift + Fallbacks, damit Umlaute und
+    // Symbole in jeder Schriftart darstellbar bleiben. Unter Linux werden
+    // metrisch kompatible bzw. gängige Ersatzschriften verwendet.
+    #[cfg(windows)]
     let named_fonts = [
         ("Arial", r"C:\Windows\Fonts\arial.ttf"),
         ("Calibri", r"C:\Windows\Fonts\calibri.ttf"),
@@ -81,7 +116,50 @@ fn configure_windows_fonts(ctx: &egui::Context) {
         ("Courier New", r"C:\Windows\Fonts\cour.ttf"),
         ("Consolas", r"C:\Windows\Fonts\consola.ttf"),
     ];
-    let fallbacks: Vec<String> = vec!["segoe_emoji".to_string(), "segoe_symbol".to_string()];
+    #[cfg(not(windows))]
+    let named_fonts = [
+        (
+            "Arial",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ),
+        (
+            "Calibri",
+            "/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf",
+        ),
+        ("Candara", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ("Corbel", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        (
+            "Georgia",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+        ),
+        (
+            "Impact",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ),
+        (
+            "Segoe UI",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ),
+        ("Tahoma", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        (
+            "Times New Roman",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+        ),
+        (
+            "Trebuchet MS",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ),
+        ("Verdana", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        (
+            "Courier New",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        ),
+        (
+            "Consolas",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ),
+    ];
+    let fallbacks: Vec<String> = FALLBACK_FONTS.iter().map(|s| s.to_string()).collect();
     for (family_name, path) in named_fonts {
         let Ok(bytes) = fs::read(path) else {
             continue;
@@ -91,21 +169,21 @@ fn configure_windows_fonts(ctx: &egui::Context) {
             .font_data
             .insert(data_name.clone(), egui::FontData::from_owned(bytes).into());
         let family = egui::FontFamily::Name(family_name.into());
-        let mut chain = vec![data_name, "segoe_ui".into()];
+        let mut chain = vec![data_name, BASE_FONT.into()];
         chain.extend(fallbacks.iter().cloned());
         chain.retain(|n| fonts.font_data.contains_key(n));
         // Leere Familien niemals registrieren (egui panikiert sonst), wenn
-        // keine der Windows-Schriften lesbar war.
+        // keine der System-Schriften lesbar war.
         if chain.is_empty() {
             continue;
         }
         fonts.families.insert(family, chain);
     }
 
-    // Familen ohne Datei (z. B. nicht installierte Schrift) auf Segoe UI
-    // zurückführen, damit die Auswahl trotzdem rendert.
+    // Familien ohne Datei (z. B. nicht installierte Schrift) auf die
+    // Basis-Schrift zurückführen, damit die Auswahl trotzdem rendert.
     let base_chain: Vec<String> = {
-        let mut c = vec!["segoe_ui".to_string()];
+        let mut c = vec![BASE_FONT.to_string()];
         c.extend(fallbacks.iter().cloned());
         c
     };
@@ -155,7 +233,7 @@ fn main() -> eframe::Result<()> {
         "MindGrid",
         options,
         Box::new(|cc| {
-            configure_windows_fonts(&cc.egui_ctx);
+            configure_platform_fonts(&cc.egui_ctx);
             Ok(Box::new(MindGridApp::new(cc)))
         }),
     )

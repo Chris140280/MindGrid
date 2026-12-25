@@ -15,8 +15,21 @@ const RELEASES_API: &str = "https://api.github.com/repos/Chris140280/MindGrid/re
 /// HTTP-Timeout für die Abfrage.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Dateiname des Inno-Setup-Installers im Release.
+/// Dateiname des Inno-Setup-Installers im Release (nur Windows).
+#[cfg(windows)]
 pub const SETUP_ASSET_NAME: &str = "mindgrid-setup.exe";
+
+/// Erkennt das Installationspaket unter den Release-Assets (plattformabhängig):
+/// unter Windows das Inno-Setup, unter Linux das Debian-Paket.
+#[cfg(windows)]
+fn is_setup_asset(name: &str) -> bool {
+    name == SETUP_ASSET_NAME
+}
+
+#[cfg(not(windows))]
+fn is_setup_asset(name: &str) -> bool {
+    name.starts_with("mindgrid_") && name.ends_with("_amd64.deb")
+}
 
 /// Version des laufenden Programms (aus Cargo.toml).
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -50,8 +63,8 @@ pub struct ReleaseInfo {
     pub name: String,
     /// URL der Release-Seite im Browser.
     pub url: String,
-    /// Download-URL des Inno-Setup-Installers (mindgrid-setup.exe), falls im
-    /// Release vorhanden.
+    /// Download-URL des Installationspakets (Windows: mindgrid-setup.exe,
+    /// Linux: Debian-Paket), falls im Release vorhanden.
     pub setup_download_url: Option<String>,
     /// Größe des Setup-Installers in Bytes (für den Fortschrittsbalken).
     pub setup_size: Option<u64>,
@@ -76,13 +89,87 @@ pub struct GhAsset {
     pub browser_download_url: Option<String>,
 }
 
-/// Wählt aus den Release-Assets das Setup-Installationspaket aus.
+/// Wählt aus den Release-Assets das plattformabhängige Installationspaket aus.
 pub fn select_setup_asset(assets: &[GhAsset]) -> Option<(String, u64)> {
     assets
         .iter()
-        .find(|a| a.name == SETUP_ASSET_NAME)
+        .find(|a| is_setup_asset(&a.name))
         .and_then(|a| a.browser_download_url.clone().map(|url| (url, a.size)))
 }
+
+/// Dateiname für den heruntergeladenen Installer im Temp-Ordner
+/// (plattformabhängig).
+pub fn setup_download_filename(version: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("mindgrid-setup-{version}.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("mindgrid-{version}_amd64.deb")
+    }
+}
+
+/// Ob eine neue Version nach der Update-Prüfung selbstständig heruntergeladen
+/// wird. Unter Windows ja (stiller Inno-Setup-Upgrade), unter Linux nein —
+/// dort lädt der Nutzer das Debian-Paket auf Knopfdruck und installiert es
+/// über den Paketmanager.
+pub const AUTO_DOWNLOAD: bool = cfg!(windows);
+
+/// Ergebnis des Installer-Starts: ob die App dafür beendet werden soll.
+/// Beide Varianten existieren auf allen Plattformen, damit die UI sie
+/// unverändert matchen kann; je nach Plattform wird nur eine konstruiert.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallLaunch {
+    /// Setup läuft silent im Hintergrund, die App wird beendet.
+    SilentUpgrade,
+    /// Paket wurde zur manuellen Installation geöffnet, die App bleibt offen.
+    ManualInstall,
+}
+
+/// Startet den heruntergeladenen Installer plattformabhängig: unter Windows
+/// den Inno-Setup-Upgrade im Silent-Modus, unter Linux das Debian-Paket im
+/// Paketmanager (dort bestätigt der Nutzer die Installation selbst).
+#[cfg(windows)]
+pub fn launch_installer(setup: &Path) -> Result<InstallLaunch, String> {
+    std::process::Command::new(setup)
+        .args([
+            "/VERYSILENT",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+            "/SUPPRESSMSGBOXES",
+        ])
+        .spawn()
+        .map(|_| InstallLaunch::SilentUpgrade)
+        .map_err(|e| format!("Setup konnte nicht gestartet werden: {e}"))
+}
+
+#[cfg(not(windows))]
+pub fn launch_installer(setup: &Path) -> Result<InstallLaunch, String> {
+    open::that(setup)
+        .map(|_| InstallLaunch::ManualInstall)
+        .map_err(|e| format!("Paketmanager konnte nicht geöffnet werden: {e}"))
+}
+
+/// Hinweisestext im Update-Dialog vor dem Download (plattformabhängig).
+#[cfg(windows)]
+pub const INSTALL_HINT: &str = "Die neue Version wird als Inno-Setup-Paket heruntergeladen und danach automatisch installiert.";
+#[cfg(not(windows))]
+pub const INSTALL_HINT: &str = "Die neue Version wird als Debian-Paket (.deb) heruntergeladen und zur Installation im Paketmanager geöffnet.";
+
+/// Hinweisestext im Update-Dialog nach abgeschlossenem Download.
+#[cfg(windows)]
+pub const DOWNLOADED_HINT: &str = "Update heruntergeladen – Installation startet, MindGrid wird dafür beendet (offene Eingaben werden gespeichert).";
+#[cfg(not(windows))]
+pub const DOWNLOADED_HINT: &str =
+    "Update heruntergeladen – bitte die Installation im Paketmanager bestätigen.";
+
+/// Beschriftung des Download-Buttons im Update-Dialog (plattformabhängig).
+#[cfg(windows)]
+pub const DOWNLOAD_BUTTON: &str = "Jetzt herunterladen & installieren";
+#[cfg(not(windows))]
+pub const DOWNLOAD_BUTTON: &str = "Jetzt herunterladen";
 
 /// Fehler der Release-Abfrage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,16 +318,39 @@ mod tests {
                 browser_download_url: Some("https://example.com/mindgrid.exe".into()),
             },
             GhAsset {
-                name: SETUP_ASSET_NAME.into(),
+                name: "mindgrid-setup.exe".into(),
                 size: 42,
                 browser_download_url: Some("https://example.com/mindgrid-setup.exe".into()),
             },
+            GhAsset {
+                name: "mindgrid_1.7.0_amd64.deb".into(),
+                size: 43,
+                browser_download_url: Some("https://example.com/mindgrid_1.7.0_amd64.deb".into()),
+            },
         ];
+        #[cfg(windows)]
         assert_eq!(
             select_setup_asset(&assets),
             Some(("https://example.com/mindgrid-setup.exe".to_string(), 42))
         );
+        #[cfg(not(windows))]
+        assert_eq!(
+            select_setup_asset(&assets),
+            Some((
+                "https://example.com/mindgrid_1.7.0_amd64.deb".to_string(),
+                43
+            ))
+        );
         assert_eq!(select_setup_asset(&assets[..1]), None);
         assert_eq!(select_setup_asset(&[]), None);
+    }
+
+    #[test]
+    fn setup_download_filename_matches_platform() {
+        let name = setup_download_filename("1.7.0");
+        #[cfg(windows)]
+        assert_eq!(name, "mindgrid-setup-1.7.0.exe");
+        #[cfg(not(windows))]
+        assert_eq!(name, "mindgrid-1.7.0_amd64.deb");
     }
 }

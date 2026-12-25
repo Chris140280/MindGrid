@@ -227,7 +227,8 @@ pub struct TerminalBackend {
 }
 
 impl TerminalBackend {
-    /// Startet eine neue Shell-Sitzung im Pseudoterminal (PowerShell, sonst cmd).
+    /// Startet eine neue Shell-Sitzung im Pseudoterminal (plattformabhängig:
+    /// PowerShell/cmd unter Windows, $SHELL unter Unix).
     pub fn spawn(columns: usize, screen_lines: usize) -> Result<Self, String> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -239,15 +240,28 @@ impl TerminalBackend {
             })
             .map_err(|e| format!("Pseudoterminal konnte nicht geöffnet werden: {e}"))?;
 
-        // Bevorzugt PowerShell (immer unter Windows vorhanden), sonst cmd.
-        let mut ps_cmd = CommandBuilder::new("powershell.exe");
-        ps_cmd.arg("-NoLogo");
-        let child = match pair.slave.spawn_command(ps_cmd) {
-            Ok(child) => child,
-            Err(_) => pair
-                .slave
-                .spawn_command(CommandBuilder::new("cmd.exe"))
-                .map_err(|e| format!("Shell konnte nicht gestartet werden: {e}"))?,
+        // Shell plattformabhängig starten: unter Windows zuerst PowerShell,
+        // sonst cmd; unter Unix $SHELL (Fallback /bin/bash).
+        let child = {
+            #[cfg(windows)]
+            {
+                let mut ps_cmd = CommandBuilder::new("powershell.exe");
+                ps_cmd.arg("-NoLogo");
+                match pair.slave.spawn_command(ps_cmd) {
+                    Ok(child) => child,
+                    Err(_) => pair
+                        .slave
+                        .spawn_command(CommandBuilder::new("cmd.exe"))
+                        .map_err(|e| format!("Shell konnte nicht gestartet werden: {e}"))?,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+                pair.slave
+                    .spawn_command(CommandBuilder::new(&shell))
+                    .map_err(|e| format!("Shell „{shell}“ konnte nicht gestartet werden: {e}"))?
+            }
         };
 
         let mut reader = pair

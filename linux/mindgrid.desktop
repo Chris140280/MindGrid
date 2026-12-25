@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MindGrid
+GenericName=Notizprogramm
+Comment=Tägliche Notizen, Wissen und lokaler KI-Chat an einem Ort
+Exec=mindgrid
+Icon=mindgrid
+Terminal=false
+Categories=Utility;Office;
+StartupNotify=true

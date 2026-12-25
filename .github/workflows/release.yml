@@ -5,7 +5,9 @@
 #
 # Der Workflow baut die App im Release-Modus, führt die Tests aus, kompiliert
 # den Inno-Setup-Installer (installer/MindGrid.iss) und erstellt eine GitHub
-# Release mit mindgrid-setup.exe und mindgrid.exe.
+# Release mit mindgrid-setup.exe und mindgrid.exe. Der Job release-linux baut
+# zusätzlich unter Ubuntu das Debian-Paket (dist/mindgrid_<version>_amd64.deb)
+# und hängt es an dasselbe Release an.
 
 name: Release
 
@@ -80,4 +82,48 @@ jobs:
           files: |
             dist/mindgrid-setup.exe
             dist/mindgrid.exe
+          generate_release_notes: true
+
+  release-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust-Toolchain installieren
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo-Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Version gegen Tag prüfen
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [[ "${tag}" != v* ]]; then
+            echo "Tag '${tag}' entspricht nicht dem erwarteten Format 'v*'."
+            exit 1
+          fi
+          cargo_version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          expected="${tag#v}"
+          if [[ "${cargo_version}" != "${expected}" ]]; then
+            echo "Tag (${tag}) passt nicht zur Version in Cargo.toml (${cargo_version})."
+            exit 1
+          fi
+          echo "Version stimmt mit Tag ueberein: ${cargo_version}"
+
+      - name: Tests ausführen
+        run: cargo test --locked
+
+      - name: App bauen (mindgrid, Linux)
+        run: cargo build --release --locked
+
+      - name: Debian-Paket bauen
+        run: bash linux/build-deb.sh
+
+      - name: GitHub Release erweitern (.deb)
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mindgrid_*_amd64.deb
           generate_release_notes: true

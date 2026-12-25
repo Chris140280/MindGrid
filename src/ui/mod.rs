@@ -643,8 +643,12 @@ impl MindGridApp {
                             false,
                         );
                         // Neue Version selbstständig herunterladen, sofern das
-                        // Release ein Setup-Installationspaket mitliefert.
-                        if !self.update_dismissed && release.setup_download_url.is_some() {
+                        // Release ein Installationspaket mitliefert (unter
+                        // Linux nur auf ausdrücklichen Knopfdruck).
+                        if !self.update_dismissed
+                            && update::AUTO_DOWNLOAD
+                            && release.setup_download_url.is_some()
+                        {
                             self.start_update_download(release);
                         }
                     } else {
@@ -676,7 +680,7 @@ impl MindGridApp {
         let Some(url) = release.setup_download_url.clone() else {
             return;
         };
-        let dest = std::env::temp_dir().join(format!("mindgrid-setup-{}.exe", release.version));
+        let dest = std::env::temp_dir().join(update::setup_download_filename(&release.version));
         let (sender, receiver) = std::sync::mpsc::channel();
         self.update_downloading = true;
         self.update_dl_receiver = Some(receiver);
@@ -734,28 +738,24 @@ impl MindGridApp {
         }
     }
 
-    /// Startet das heruntergeladene Setup still und schließt die App; alle
-    /// offenen Fenster/Eingaben werden dabei über on_exit -> save_all_on_exit
-    /// gespeichert.
+    /// Startet den heruntergeladenen Installer plattformabhängig (Details in
+    /// update::launch_installer): unter Windows silent mit anschließendem
+    /// App-Ende (offene Eingaben werden über on_exit -> save_all_on_exit
+    /// gespeichert), unter Linux im Paketmanager bei laufender App.
     fn begin_update_install(&mut self, ctx: &egui::Context) {
         let Some(setup) = self.pending_update_setup.take() else {
             return;
         };
-        match std::process::Command::new(&setup)
-            .args([
-                "/VERYSILENT",
-                "/NORESTART",
-                "/CLOSEAPPLICATIONS",
-                "/SUPPRESSMSGBOXES",
-            ])
-            .spawn()
-        {
-            Ok(_) => {
+        match update::launch_installer(&setup) {
+            Ok(update::InstallLaunch::SilentUpgrade) => {
                 self.set_status("Update wird installiert – MindGrid wird beendet.", false);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Ok(update::InstallLaunch::ManualInstall) => {
+                self.set_status(update::DOWNLOADED_HINT, false);
+            }
             Err(e) => {
-                self.set_status(format!("Setup konnte nicht gestartet werden: {e}"), true);
+                self.set_status(e, true);
             }
         }
     }
@@ -10019,19 +10019,15 @@ impl MindGridApp {
                             }
                         } else if self.pending_update_setup.is_some() {
                             ui.label(
-                                RichText::new(
-                                    "Update heruntergeladen – Installation startet, MindGrid wird dafür beendet (offene Eingaben werden gespeichert).",
-                                )
-                                .size(12.0)
-                                .color(p.text_muted),
+                                RichText::new(update::DOWNLOADED_HINT)
+                                    .size(12.0)
+                                    .color(p.text_muted),
                             );
                         } else if release.setup_download_url.is_some() {
                             ui.label(
-                                RichText::new(
-                                    "Die neue Version wird als Inno-Setup-Paket heruntergeladen und danach automatisch installiert.",
-                                )
-                                .size(12.0)
-                                .color(p.text_muted),
+                                RichText::new(update::INSTALL_HINT)
+                                    .size(12.0)
+                                    .color(p.text_muted),
                             );
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
@@ -10040,7 +10036,7 @@ impl MindGridApp {
                                     p,
                                     UiIcon::Import,
                                     17.0,
-                                    "Jetzt herunterladen & installieren",
+                                    update::DOWNLOAD_BUTTON,
                                 )
                                 .clicked()
                                 {
