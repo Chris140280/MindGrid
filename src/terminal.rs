@@ -226,9 +226,41 @@ pub struct TerminalBackend {
     screen_lines: usize,
 }
 
+/// Ermittelt die Login-Shell des Nutzers (Unix): zuerst `$SHELL`, dann der
+/// `/etc/passwd`-Eintrag, zuletzt der Plattform-Standard. GUI-Apps erben
+/// typischerweise kein `$SHELL` (unter macOS stehen Nutzer-Accounts außerdem
+/// nicht in `/etc/passwd`, sondern im Open Directory).
+#[cfg(not(windows))]
+fn default_shell() -> String {
+    if let Ok(shell) = std::env::var("SHELL") {
+        if !shell.is_empty() {
+            return shell;
+        }
+    }
+    if let Ok(user) = std::env::var("USER") {
+        if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+            for line in passwd.lines() {
+                let parts: Vec<&str> = line.split(':').collect();
+                if parts.len() >= 7 && parts[0] == user && !parts[6].is_empty() {
+                    return parts[6].to_string();
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Standard-Shell unter macOS seit Catalina.
+        "/bin/zsh".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "/bin/bash".to_string()
+    }
+}
+
 impl TerminalBackend {
     /// Startet eine neue Shell-Sitzung im Pseudoterminal (plattformabhängig:
-    /// PowerShell/cmd unter Windows, $SHELL unter Unix).
+    /// PowerShell/cmd unter Windows, Login-Shell des Nutzers unter Unix).
     pub fn spawn(columns: usize, screen_lines: usize) -> Result<Self, String> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -241,7 +273,7 @@ impl TerminalBackend {
             .map_err(|e| format!("Pseudoterminal konnte nicht geöffnet werden: {e}"))?;
 
         // Shell plattformabhängig starten: unter Windows zuerst PowerShell,
-        // sonst cmd; unter Unix $SHELL (Fallback /bin/bash).
+        // sonst cmd; unter Unix die Login-Shell des Nutzers (default_shell).
         let child = {
             #[cfg(windows)]
             {
@@ -257,7 +289,7 @@ impl TerminalBackend {
             }
             #[cfg(not(windows))]
             {
-                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+                let shell = default_shell();
                 pair.slave
                     .spawn_command(CommandBuilder::new(&shell))
                     .map_err(|e| format!("Shell „{shell}“ konnte nicht gestartet werden: {e}"))?

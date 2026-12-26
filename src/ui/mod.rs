@@ -44,7 +44,7 @@ use crate::theme::{
 use crate::update::{self, ReleaseInfo, UpdateError};
 
 mod attachments;
-mod markdown_view;
+pub(crate) mod markdown_view;
 mod search_view;
 mod widgets;
 
@@ -52,6 +52,17 @@ pub(crate) use attachments::*;
 pub(crate) use markdown_view::*;
 pub(crate) use search_view::*;
 pub(crate) use widgets::*;
+
+/// Plattformabhängige Bezeichnung der Modifikator-Taste für Hinweistexte:
+/// „Cmd“ auf macOS (dort löst `modifiers.command` die Cmd-Taste aus), sonst
+/// „Strg“.
+pub(crate) fn mod_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Strg"
+    }
+}
 
 pub struct MindGridApp {
     pub(crate) config: AppConfig,
@@ -2224,7 +2235,8 @@ impl MindGridApp {
         }
     }
 
-    /// Globale Tastaturkürzel: Strg+F (Suche fokussieren), F5 (Aktualisieren).
+    /// Globale Tastaturkürzel: Strg+F bzw. Cmd+F (macOS) fokussiert die
+    /// Suche, Strg+K bzw. Cmd+K die Befehlspalette, F5 aktualisiert.
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         // Nicht eingreifen, solange ein Bestätigungs- oder Einstellungsdialog offen ist.
         let modal_open = self.pending_day_delete.is_some()
@@ -2243,8 +2255,8 @@ impl MindGridApp {
 
         let (ctrl_f, ctrl_k, f5, esc) = ctx.input(|i| {
             (
-                i.modifiers.ctrl && i.key_pressed(egui::Key::F),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::K),
+                i.modifiers.command && i.key_pressed(egui::Key::F),
+                i.modifiers.command && i.key_pressed(egui::Key::K),
                 i.key_pressed(egui::Key::F5),
                 i.key_pressed(egui::Key::Escape),
             )
@@ -5815,7 +5827,7 @@ impl MindGridApp {
                                             egui::TextEdit::singleline(&mut self.search_query)
                                                 .id(egui::Id::new("left_search_input"))
                                                 .frame(false)
-                                                .hint_text("Suchen... (Strg+F)")
+                                                .hint_text(format!("Suchen... ({}+F)", mod_label()))
                                                 .desired_width(160.0),
                                         );
                                         if resp.changed() {
@@ -6715,12 +6727,15 @@ impl MindGridApp {
                                             .frame(false)
                                             .desired_rows(3)
                                             .desired_width(f32::INFINITY)
-                                            .hint_text("Neue Tagesnotiz schreiben... (Markdown unterstützt, Strg+Enter zum Speichern)"),
+                                            .hint_text(format!(
+                                                "Neue Tagesnotiz schreiben... (Markdown unterstützt, {}+Enter zum Speichern)",
+                                                mod_label()
+                                            )),
                                     );
 
                                     if editor_resp.has_focus()
                                         && ui.input(|i| {
-                                            i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                                            i.modifiers.command && i.key_pressed(egui::Key::Enter)
                                         })
                                     {
                                         self.save_new_note();
@@ -6741,11 +6756,11 @@ impl MindGridApp {
                                 &mut self.new_content,
                                 &colors,
                                 8,
-                                "Code einfügen... (Strg+Enter zum Speichern)",
+                                &format!("Code einfügen... ({}+Enter zum Speichern)", mod_label()),
                             );
                             if code_resp.has_focus()
                                 && ui.input(|i| {
-                                    i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                                    i.modifiers.command && i.key_pressed(egui::Key::Enter)
                                 })
                             {
                                 self.save_new_note();
@@ -7205,7 +7220,7 @@ impl MindGridApp {
                                                     }
                                                     if edit_resp.has_focus()
                                                         && ui.input(|i| {
-                                                            i.modifiers.ctrl
+                                                            i.modifiers.command
                                                                 && i.key_pressed(egui::Key::Enter)
                                                         })
                                                     {
@@ -7227,14 +7242,14 @@ impl MindGridApp {
                                                 &mut self.edit_content,
                                                 &colors,
                                                 10,
-                                                "Code bearbeiten... (Strg+Enter zum Speichern)",
+                                                &format!("Code bearbeiten... ({}+Enter zum Speichern)", mod_label()),
                                             );
                                             if code_resp.changed() {
                                                 self.note_edit_dirty = true;
                                             }
                                             if code_resp.has_focus()
                                                 && ui.input(|i| {
-                                                    i.modifiers.ctrl
+                                                    i.modifiers.command
                                                         && i.key_pressed(egui::Key::Enter)
                                                 })
                                             {
@@ -7663,7 +7678,10 @@ impl MindGridApp {
                                 egui::TextEdit::singleline(&mut self.wiki_query)
                                     .id(egui::Id::new("wiki_search_input"))
                                     .frame(false)
-                                    .hint_text("Artikel durchsuchen (Strg+F)...")
+                                    .hint_text(format!(
+                                        "Artikel durchsuchen ({}+F)...",
+                                        mod_label()
+                                    ))
                                     .desired_width(ui.available_width() - clear_reserve),
                             );
                             if resp.changed() {
@@ -7858,7 +7876,7 @@ impl MindGridApp {
             // Wie in den Notiz-Editoren: Strg+Enter speichert nur, wenn der
             // Body-Editor den Fokus hat.
             save_shortcut = editor_resp.has_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl);
+                && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
         });
         ui.add_space(10.0);
 
@@ -7875,7 +7893,7 @@ impl MindGridApp {
                     .corner_radius(CornerRadius::same(8))
                     .min_size(Vec2::new(110.0, 30.0)),
                 )
-                .on_hover_text("Strg+Enter speichert ebenfalls");
+                .on_hover_text(format!("{}+Enter speichert ebenfalls", mod_label()));
             if save.clicked() || save_shortcut {
                 self.wiki_save();
             }
@@ -9636,13 +9654,14 @@ impl MindGridApp {
                                 .frame(false)
                                 .desired_rows(16)
                                 .desired_width(f32::INFINITY)
-                                .hint_text(
-                                    "Neue Tagesnotiz schreiben... (Markdown unterstützt, Strg+Enter zum Speichern)",
-                                ),
+                                .hint_text(format!(
+                                    "Neue Tagesnotiz schreiben... (Markdown unterstützt, {}+Enter zum Speichern)",
+                                    mod_label()
+                                )),
                         );
                         if resp.has_focus()
                             && ui.input(|i| {
-                                i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                                i.modifiers.command && i.key_pressed(egui::Key::Enter)
                             })
                         {
                             save.set(true);
@@ -9662,11 +9681,11 @@ impl MindGridApp {
                             &mut self.new_content,
                             &colors,
                             20,
-                            "Code einfügen... (Strg+Enter zum Speichern)",
+                            &format!("Code einfügen... ({}+Enter zum Speichern)", mod_label()),
                         );
                         if resp.has_focus()
                             && ui.input(|i| {
-                                i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                                i.modifiers.command && i.key_pressed(egui::Key::Enter)
                             })
                         {
                             save.set(true);
@@ -9736,13 +9755,14 @@ impl MindGridApp {
                                 .frame(false)
                                 .desired_rows(16)
                                 .desired_width(f32::INFINITY)
-                                .hint_text(
-                                    "Notiz bearbeiten... (Markdown unterstützt, Strg+Enter zum Speichern)",
-                                ),
+                                .hint_text(format!(
+                                    "Notiz bearbeiten... (Markdown unterstützt, {}+Enter zum Speichern)",
+                                    mod_label()
+                                )),
                         );
                         if resp.has_focus()
                             && ui.input(|i| {
-                                i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                                i.modifiers.command && i.key_pressed(egui::Key::Enter)
                             })
                         {
                             save.set(true);
@@ -9765,11 +9785,11 @@ impl MindGridApp {
                             &mut self.edit_content,
                             &colors,
                             20,
-                            "Code bearbeiten... (Strg+Enter zum Speichern)",
+                            &format!("Code bearbeiten... ({}+Enter zum Speichern)", mod_label()),
                         );
                         if resp.has_focus()
                             && ui.input(|i| {
-                                i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)
+                                i.modifiers.command && i.key_pressed(egui::Key::Enter)
                             })
                         {
                             save.set(true);
@@ -10152,10 +10172,17 @@ impl MindGridApp {
                                     .strong()
                                     .color(p.text_primary),
                                 );
+                                let db_path_example = if cfg!(target_os = "macos") {
+                                    "/Volumes/MindGrid/mindgrid.db (SMB-Freigabe)"
+                                } else if cfg!(windows) {
+                                    "Z:\\MindGrid\\mindgrid.db"
+                                } else {
+                                    "/mnt/mindgrid/mindgrid.db"
+                                };
                                 ui.label(
-                                    RichText::new(
-                                        "Für mehrere Clients: Netzlaufwerk-Pfad wählen (z. B. Z:\\MindGrid\\mindgrid.db). Nutzt den netzwerksicheren SQLite-Journal-Modus (DELETE) mit 5s Lock-Timeout.",
-                                    )
+                                    RichText::new(format!(
+                                        "Für mehrere Clients: Netzlaufwerk-Pfad wählen (z. B. {db_path_example}). Nutzt den netzwerksicheren SQLite-Journal-Modus (DELETE) mit 5s Lock-Timeout."
+                                    ))
                                     .size(12.0)
                                     .color(p.text_muted),
                                 );
@@ -10889,8 +10916,10 @@ impl MindGridApp {
             ),
             (
                 "Datenbank und Multi-Client-Sync",
-                "Standardmäßig liegt die SQLite-Datenbank im Anwendungsprofil \
-                 (AppData\\Roaming\\MindGrid). Über \u{201e}Datenbank & Sync\u{201c} lässt sich \
+                "Standardmäßig liegt die SQLite-Datenbank im Anwendungsprofil des Nutzers \
+                 (Windows: AppData\\Roaming\\MindGrid, macOS: \
+                 ~/Library/Application Support/org.MindGrid.MindGrid, Linux: \
+                 ~/.local/share/mindgrid). Über \u{201e}Datenbank & Sync\u{201c} lässt sich \
                  ein anderer Speicherort (z. B. Netzlaufwerk) wählen; mit \
                  Auto-Sync-Intervall > 0 erkennt MindGrid Änderungen anderer Clients und \
                  lädt sie automatisch nach.",

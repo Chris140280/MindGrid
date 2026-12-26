@@ -16,7 +16,7 @@ Modernes **Open-Source-Notizprogramm (MIT)** für **Windows 11 (x64 / AMD64)**, 
 - **Auto-Speichern beim Beenden**: Beim Schließen der App werden offene Eingaben automatisch in die Datenbank geschrieben — eine angefangene neue Notiz (inkl. angehängter Dateien), eine laufende Notiz-Bearbeitung und ein offener Termin-Entwurf gehen so nicht verloren. Nicht auswertbare Felder (z. B. ungültige Uhrzeit) werden mit sinnvollen Fallbacks gesichert bzw. übersprungen.
 - **Zwischenablage**: Notiz-Inhalte kopieren (Schaltfläche, Rechtsklick-Menü oder `Strg+C` in Textfeldern) und per Schaltfläche oder `Strg+V` einfügen — ein Bild in der Zwischenablage wird automatisch als Anhang übernommen.
 - **Gespeicherte Suchen**: Wiederkehrende Suchbegriffe lassen sich über den Speichern-Button am Suchfeld benennen und ablegen; gespeicherte Suchen werden per Klick geladen oder gelöscht (in der Konfiguration persistiert).
-- **Globaler Hotkey**: `Win+Shift+N` fokussiert MindGrid von überall und öffnet direkt den Notiz-Composer für eine Schnell-Notiz.
+- **Globaler Hotkey**: `Win+Shift+N` (Windows) bzw. `Cmd+Alt+N` (macOS) fokussiert MindGrid von überall und öffnet direkt den Notiz-Composer für eine Schnell-Notiz.
 - **Anhänge**: Bilder (PNG, JPG, GIF, WebP, BMP), PDFs und andere Dokumente pro Notiz ablegen (Symbolleisten-Button oder Rechtsklick-Menü). Bilder erscheinen als Vorschau, Dokumente als Karteikarte; Öffnen mit dem jeweils verknüpften Windows-Programm. Anhänge werden als BLOB in der SQLite-Datenbank gespeichert und mit der Notiz (inkl. Tageslöschung) automatisch mitgelöscht.
 - **Code-Editor**: Pro Notiz eine von 16 Sprachen wählbar (Rust, Python, JavaScript, TypeScript, Java, C, C++, C#, Go, SQL, Bash/Shell, HTML, XML, CSS, JSON, YAML). Der Editor bietet monospaced Eingabe mit live gesetzter Syntax-Hervorhebung (Schlüsselwörter, Typen, Strings, Zahlen, Kommentare, HTML-Tags, JSON-/YAML-Schlüssel) und horizontalem Scrollen statt Zeilenumbruch; die Notiz-Karte zeigt den Code als farbige Vorschau mit Zeilennummern. Sprachauswahl über ComboBox (`Text (Markdown)` = normales Textverhalten); die Sprache wird in der Datenbank (`notes.code_language`) gespeichert und beim Markdown-Export/Import als leeres Feld behandelt.
 - **Theming**: 24 integrierte Themes (*Dunkel (Slate)*, *Hell (Modern)*, *Nord*, *Sepia*, *Tokyo Night*, *Catppuccin Mocha*, *Dracula*, *Solarized Light*, *Gruvbox (hell/dunkel)*, *Solarized Dark*, *One Dark*, *Monokai*, *Rosé Pine*, *Everforest*, *GitHub Hell*, *Transparent dunkel/hell*, *Kanagawa*, *Night Owl*, *Ayu Mirage*, *Palenight*, *Synthwave '84*, *Ayu (Hell)*) sowie 17 wählbare Akzentfarben (*Indigo*, *Smaragd*, *Bernstein*, *Rose*, *Himmelblau*, *Teal*, *Orange*, *Fuchsia*, *Limette*, *Rot*, *Cyan*, *Violett*, *Pink*, *Koralle*, *Gold*, *Petrol*, *Schiefer*) — 408 Kombinationen. Alle Themes erfüllen WCAG AA (Kontrast ≥ 4.5:1, per Test geprüft).
@@ -44,6 +44,29 @@ cargo build --release
 
 Die fertige native x64-Datei liegt anschließend unter:
 `target\release\mindgrid.exe`
+
+## Kompilieren (macOS Apple Silicon)
+
+```bash
+cargo test
+cargo build --release
+```
+
+Die fertige native arm64-Datei liegt anschließend unter:
+`target/release/mindgrid`
+
+Als macOS-App-Bundle paketieren (Info.plist + Icon nach `dist/MindGrid.app`,
+Binary nach `Contents/MacOS/mindgrid`, ad-hoc signieren) und optional als DMG:
+
+```bash
+codesign --force --deep --sign - dist/MindGrid.app
+hdiutil create -volname "MindGrid" -srcfolder dist/MindGrid.app -ov -format UDZO dist/MindGrid-arm64.dmg
+```
+
+Hinweise zur macOS-Variante: Tastenkürzel nutzen die Cmd-Taste (z. B.
+`Cmd+Enter` zum Speichern), Erinnerungen erscheinen als native
+Benachrichtigungen, der Updater lädt Disk-Images (`.dmg`). Ohne
+Apple-Developer-Signatur beim ersten Start Rechtsklick → *Öffnen* wählen.
 
 ## Setup-Installer bauen (Inno Setup)
 

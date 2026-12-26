@@ -1448,7 +1448,11 @@ impl NoteDb {
     }
 
     fn now_str() -> String {
-        Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+        // Mikrosekunden-Auflösung: Bei Millisekunden können zwei schnelle
+        // aufeinanderfolgende Updates denselben Zeitstempel erzeugen, wodurch
+        // die optimistische Sperre (updated_at als Lock-Token) einen Konflikt
+        // nicht erkennt.
+        Local::now().format("%Y-%m-%d %H:%M:%S%.6f").to_string()
     }
 
     /// Legt einen neuen Artikel an. Der Titel ist eindeutig (wie in Wikipedia).
@@ -3624,8 +3628,8 @@ mod tests {
         stamps.push(article.updated_at.clone());
 
         for stamp in &stamps {
-            chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S%.3f")
-                .unwrap_or_else(|e| panic!("Zeitstempel nicht im %.3f-Format: '{stamp}' ({e})"));
+            chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S%.6f")
+                .unwrap_or_else(|e| panic!("Zeitstempel nicht im %.6f-Format: '{stamp}' ({e})"));
         }
 
         let _ = fs::remove_file(&path);

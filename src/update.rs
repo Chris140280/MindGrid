@@ -20,13 +20,19 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SETUP_ASSET_NAME: &str = "mindgrid-setup.exe";
 
 /// Erkennt das Installationspaket unter den Release-Assets (plattformabhängig):
-/// unter Windows das Inno-Setup, unter Linux das Debian-Paket.
+/// unter Windows das Inno-Setup, unter macOS das Disk-Image, unter Linux das
+/// Debian-Paket.
 #[cfg(windows)]
 fn is_setup_asset(name: &str) -> bool {
     name == SETUP_ASSET_NAME
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn is_setup_asset(name: &str) -> bool {
+    name.starts_with("MindGrid-") && name.ends_with("-arm64.dmg")
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn is_setup_asset(name: &str) -> bool {
     name.starts_with("mindgrid_") && name.ends_with("_amd64.deb")
 }
@@ -64,7 +70,8 @@ pub struct ReleaseInfo {
     /// URL der Release-Seite im Browser.
     pub url: String,
     /// Download-URL des Installationspakets (Windows: mindgrid-setup.exe,
-    /// Linux: Debian-Paket), falls im Release vorhanden.
+    /// macOS: MindGrid-<version>-arm64.dmg, Linux: Debian-Paket), falls im
+    /// Release vorhanden.
     pub setup_download_url: Option<String>,
     /// Größe des Setup-Installers in Bytes (für den Fortschrittsbalken).
     pub setup_size: Option<u64>,
@@ -104,7 +111,11 @@ pub fn setup_download_filename(version: &str) -> String {
     {
         format!("mindgrid-setup-{version}.exe")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        format!("MindGrid-{version}-arm64.dmg")
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         format!("mindgrid-{version}_amd64.deb")
     }
@@ -129,8 +140,8 @@ pub enum InstallLaunch {
 }
 
 /// Startet den heruntergeladenen Installer plattformabhängig: unter Windows
-/// den Inno-Setup-Upgrade im Silent-Modus, unter Linux das Debian-Paket im
-/// Paketmanager (dort bestätigt der Nutzer die Installation selbst).
+/// den Inno-Setup-Upgrade im Silent-Modus, unter macOS/Linux das Paket im
+/// Datei-Manager (dort bestätigt der Nutzer die Installation selbst).
 #[cfg(windows)]
 pub fn launch_installer(setup: &Path) -> Result<InstallLaunch, String> {
     std::process::Command::new(setup)
@@ -149,19 +160,24 @@ pub fn launch_installer(setup: &Path) -> Result<InstallLaunch, String> {
 pub fn launch_installer(setup: &Path) -> Result<InstallLaunch, String> {
     open::that(setup)
         .map(|_| InstallLaunch::ManualInstall)
-        .map_err(|e| format!("Paketmanager konnte nicht geöffnet werden: {e}"))
+        .map_err(|e| format!("Installer konnte nicht geöffnet werden: {e}"))
 }
 
 /// Hinweisestext im Update-Dialog vor dem Download (plattformabhängig).
 #[cfg(windows)]
 pub const INSTALL_HINT: &str = "Die neue Version wird als Inno-Setup-Paket heruntergeladen und danach automatisch installiert.";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub const INSTALL_HINT: &str = "Die neue Version wird als Disk-Image (.dmg) heruntergeladen und geöffnet — bitte MindGrid.app daraus in den Programme-Ordner ziehen.";
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub const INSTALL_HINT: &str = "Die neue Version wird als Debian-Paket (.deb) heruntergeladen und zur Installation im Paketmanager geöffnet.";
 
 /// Hinweisestext im Update-Dialog nach abgeschlossenem Download.
 #[cfg(windows)]
 pub const DOWNLOADED_HINT: &str = "Update heruntergeladen – Installation startet, MindGrid wird dafür beendet (offene Eingaben werden gespeichert).";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub const DOWNLOADED_HINT: &str =
+    "Update heruntergeladen – Disk-Image wurde geöffnet. Bitte MindGrid.app in den Programme-Ordner ziehen.";
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub const DOWNLOADED_HINT: &str =
     "Update heruntergeladen – bitte die Installation im Paketmanager bestätigen.";
 
@@ -327,13 +343,26 @@ mod tests {
                 size: 43,
                 browser_download_url: Some("https://example.com/mindgrid_1.7.0_amd64.deb".into()),
             },
+            GhAsset {
+                name: "MindGrid-1.7.0-arm64.dmg".into(),
+                size: 44,
+                browser_download_url: Some("https://example.com/MindGrid-1.7.0-arm64.dmg".into()),
+            },
         ];
         #[cfg(windows)]
         assert_eq!(
             select_setup_asset(&assets),
             Some(("https://example.com/mindgrid-setup.exe".to_string(), 42))
         );
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            select_setup_asset(&assets),
+            Some((
+                "https://example.com/MindGrid-1.7.0-arm64.dmg".to_string(),
+                44
+            ))
+        );
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         assert_eq!(
             select_setup_asset(&assets),
             Some((
@@ -350,7 +379,9 @@ mod tests {
         let name = setup_download_filename("1.7.0");
         #[cfg(windows)]
         assert_eq!(name, "mindgrid-setup-1.7.0.exe");
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        assert_eq!(name, "MindGrid-1.7.0-arm64.dmg");
+        #[cfg(all(not(windows), not(target_os = "macos")))]
         assert_eq!(name, "mindgrid-1.7.0_amd64.deb");
     }
 }

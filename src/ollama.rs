@@ -139,8 +139,10 @@ fn ollama_command() -> Command {
     Command::new("ollama")
 }
 
-/// Kandidaten für die ollama.exe: erst PATH-Einträge, dann bekannte
-/// Installationsorte unter Windows.
+/// Kandidaten für die ollama-Executable: erst PATH-Einträge, dann bekannte
+/// Installationsorte (Windows: LOCALAPPDATA/PROGRAMFILES; macOS: Homebrew und
+/// Ollama-App). GUI-Prozesse haben unter macOS typischerweise keinen
+/// Homebrew-PATH, daher sind die expliziten Pfade dort entscheidend.
 fn ollama_candidates() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let exe_name = format!("ollama{}", std::env::consts::EXE_SUFFIX);
@@ -157,6 +159,13 @@ fn ollama_candidates() -> Vec<std::path::PathBuf> {
     }
     if let Ok(pf) = std::env::var("PROGRAMFILES") {
         out.push(std::path::Path::new(&pf).join("Ollama").join(&exe_name));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Homebrew auf Apple Silicon bzw. Intel sowie die Ollama-App
+        // (legt einen Symlink nach /usr/local/bin).
+        out.push(std::path::PathBuf::from("/opt/homebrew/bin/ollama"));
+        out.push(std::path::PathBuf::from("/usr/local/bin/ollama"));
     }
     out
 }

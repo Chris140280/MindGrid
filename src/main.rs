@@ -43,13 +43,17 @@ use ui::MindGridApp;
 /// Name der Basis-UI-Schrift (plattformabhängig).
 #[cfg(windows)]
 const BASE_FONT: &str = "segoe_ui";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const BASE_FONT: &str = "arial";
+#[cfg(all(not(windows), not(target_os = "macos")))]
 const BASE_FONT: &str = "dejavu_sans";
 
 /// Fallback-Schriften für Umlaute/Symbole (plattformabhängig).
 #[cfg(windows)]
 const FALLBACK_FONTS: [&str; 2] = ["segoe_emoji", "segoe_symbol"];
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const FALLBACK_FONTS: [&str; 2] = ["verdana", "georgia"];
+#[cfg(all(not(windows), not(target_os = "macos")))]
 const FALLBACK_FONTS: [&str; 2] = ["liberation_sans", "dejavu_sans_mono"];
 
 fn configure_platform_fonts(ctx: &egui::Context) {
@@ -64,7 +68,13 @@ fn configure_platform_fonts(ctx: &egui::Context) {
         ("segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
         ("segoe_symbol", r"C:\Windows\Fonts\seguisym.ttf"),
     ];
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let font_candidates = [
+        ("arial", "/System/Library/Fonts/Supplemental/Arial.ttf"),
+        ("verdana", "/System/Library/Fonts/Supplemental/Verdana.ttf"),
+        ("georgia", "/System/Library/Fonts/Supplemental/Georgia.ttf"),
+    ];
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let font_candidates = [
         (
             "dejavu_sans",
@@ -116,7 +126,32 @@ fn configure_platform_fonts(ctx: &egui::Context) {
         ("Courier New", r"C:\Windows\Fonts\cour.ttf"),
         ("Consolas", r"C:\Windows\Fonts\consola.ttf"),
     ];
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let named_fonts = [
+        ("Arial", "/System/Library/Fonts/Supplemental/Arial.ttf"),
+        ("Calibri", "/Library/Fonts/Microsoft/Calibri.ttf"),
+        ("Candara", "/Library/Fonts/Microsoft/Candara.ttf"),
+        ("Corbel", "/Library/Fonts/Microsoft/Corbel.ttf"),
+        ("Georgia", "/System/Library/Fonts/Supplemental/Georgia.ttf"),
+        ("Impact", "/System/Library/Fonts/Supplemental/Impact.ttf"),
+        ("Segoe UI", "/Library/Fonts/Microsoft/Segoe UI.ttf"),
+        ("Tahoma", "/System/Library/Fonts/Supplemental/Tahoma.ttf"),
+        (
+            "Times New Roman",
+            "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+        ),
+        (
+            "Trebuchet MS",
+            "/System/Library/Fonts/Supplemental/Trebuchet MS.ttf",
+        ),
+        ("Verdana", "/System/Library/Fonts/Supplemental/Verdana.ttf"),
+        (
+            "Courier New",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        ),
+        ("Consolas", "/Library/Fonts/Microsoft/Consolas.ttf"),
+    ];
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let named_fonts = [
         (
             "Arial",
@@ -180,26 +215,21 @@ fn configure_platform_fonts(ctx: &egui::Context) {
         fonts.families.insert(family, chain);
     }
 
-    // Familien ohne Datei (z. B. nicht installierte Schrift) auf die
-    // Basis-Schrift zurückführen, damit die Auswahl trotzdem rendert.
-    let base_chain: Vec<String> = {
-        let mut c = vec![BASE_FONT.to_string()];
-        c.extend(fallbacks.iter().cloned());
-        c
-    };
-    // Nur tatsächlich registrierte Schriften referenzieren.
-    let base_chain: Vec<String> = base_chain
-        .into_iter()
-        .filter(|n| fonts.font_data.contains_key(n))
-        .collect();
-    // Leere Fallback-Kette nicht registrieren (sonst Panik in egui).
-    if !base_chain.is_empty() {
-        for name in ["Arial", "Calibri", "Segoe UI"] {
-            fonts
-                .families
-                .entry(egui::FontFamily::Name(name.into()))
-                .or_insert(base_chain.clone());
-        }
+    // Sicherheitnetz: Jede in WIKI_FONTS angebotene Schriftart muss in
+    // `families` registriert sein — epaint panikt sonst beim Layout
+    // ("FontFamily ... is not bound to any fonts") und reißt die ganze App.
+    // Fehlt die Zieldatei auf der Plattform (z. B. Microsoft-Schriften unter
+    // macOS ohne Office), wird die Standard-Schriftkette eingetragen.
+    let default_chain: Vec<String> = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for name in crate::ui::markdown_view::WIKI_FONTS {
+        fonts
+            .families
+            .entry(egui::FontFamily::Name((*name).into()))
+            .or_insert_with(|| default_chain.clone());
     }
 
     // Icon-Font (Lucide-Subset) für die UI-Symbole registrieren.
